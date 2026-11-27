@@ -188,6 +188,22 @@ enum FinalReviewControl: Equatable {
 
 /// Everything the app shows from the store, read in one go off the main thread
 /// (`PiRunner.refresh`) and published on it.
+struct ReportRevision: Identifiable, Hashable, Sendable {
+    let version: Int
+    let stage: String
+    let markdown: String
+
+    var id: Int { version }
+    var title: String { "v\(version) · \(stage == "completed" ? "Final report" : "Attorney review draft")" }
+
+    static func displayed(in revisions: [Self], selectedVersion: Int?, stage: String?) -> Self? {
+        if let selectedVersion, let revision = revisions.first(where: { $0.version == selectedVersion }) {
+            return revision
+        }
+        return revisions.last { $0.stage == stage }
+    }
+}
+
 struct RunSnapshot: Sendable {
     var runs: [RunRecord] = []
     var checkpointsByRun: [String: [CheckpointRecord]] = [:]
@@ -199,6 +215,7 @@ struct RunSnapshot: Sendable {
     var liveText: [RunStore.LiveText] = []
     var evaluations: [EvaluationRecord] = []
     var reviewChecks: [String: Bool] = [:]
+    var reportRevisions: [ReportRevision] = []
 
     /// A fixed number of queries whatever the number of runs (checkpoints come in one SELECT).
     static func load(from store: RunStore, selectedRunId: String?) -> RunSnapshot {
@@ -214,6 +231,7 @@ struct RunSnapshot: Sendable {
             snapshot.liveText = store.liveText(runId: selectedRunId)
             snapshot.evaluations = store.evaluations(runId: selectedRunId)
             snapshot.reviewChecks = store.reviewChecks(runId: selectedRunId)
+            snapshot.reportRevisions = store.reportRevisions(runId: selectedRunId)
         }
         return snapshot
     }
@@ -343,6 +361,21 @@ final class RunStore: @unchecked Sendable {
       run_id TEXT NOT NULL, item_id TEXT NOT NULL, checked INTEGER NOT NULL, at TEXT NOT NULL,
       PRIMARY KEY (run_id, item_id)
     );
+    CREATE TABLE IF NOT EXISTS follow_up_requests (
+      run_id TEXT NOT NULL, request_id TEXT NOT NULL, requested_by TEXT NOT NULL,
+      requested_at TEXT NOT NULL, topics_json TEXT NOT NULL, token TEXT,
+      lease_until INTEGER NOT NULL, result_version INTEGER,
+      PRIMARY KEY (run_id, request_id)
+    );
+    CREATE TABLE IF NOT EXISTS report_revisions (
+      run_id TEXT NOT NULL, version INTEGER NOT NULL, stage TEXT NOT NULL,
+      created_at TEXT NOT NULL, markdown TEXT NOT NULL, pass_json TEXT,
+      PRIMARY KEY (run_id, version)
+    );
+    CREATE TRIGGER IF NOT EXISTS report_revisions_immutable
+    BEFORE UPDATE ON report_revisions BEGIN
+      SELECT RAISE(ABORT, 'Report revisions are immutable');
+    END;
     """
 
     // MARK: Reads
@@ -353,6 +386,16 @@ final class RunStore: @unchecked Sendable {
 
     func run(id: String) -> RunRecord? {
         query("SELECT * FROM runs WHERE id = ?", bind: [id]) { Self.run(from: $0) }.first
+    }
+
+    func reportRevisions(runId: String) -> [ReportRevision] {
+        query("SELECT version, stage, markdown FROM report_revisions WHERE run_id = ? ORDER BY version", bind: [runId]) { stmt in
+            ReportRevision(
+                version: Int(sqlite3_column_int64(stmt, 0)),
+                stage: Self.text(stmt, 1) ?? "",
+                markdown: Self.text(stmt, 2) ?? ""
+            )
+        }
     }
 
     func events(runId: String) -> [RunEventRecord] {
@@ -485,7 +528,7 @@ final class RunStore: @unchecked Sendable {
     /// `SessionFiles.remove` (the caller collects them with `sessionFiles(runId:)` first).
     @discardableResult
     func deleteRun(id: String) -> Bool {
-        exec("BEGIN IMMEDIATE;")
+        guard exec("BEGIN IMMEDIATE;") else { return false }
         let ok = execute(
             "DELETE FROM run_progress WHERE session_file IN (SELECT detail FROM run_events WHERE run_id = ? AND type = 'node_session' AND detail IS NOT NULL)",
             bind: [id]
@@ -496,9 +539,12 @@ final class RunStore: @unchecked Sendable {
             && execute("DELETE FROM run_events WHERE run_id = ?", bind: [id])
             && execute("DELETE FROM checkpoints WHERE run_id = ?", bind: [id])
             && execute("DELETE FROM evaluations WHERE run_id = ?", bind: [id])
+            && execute("DELETE FROM follow_up_requests WHERE run_id = ?", bind: [id])
+            && execute("DELETE FROM report_revisions WHERE run_id = ?", bind: [id])
             && execute("DELETE FROM runs WHERE id = ?", bind: [id])
-        exec(ok ? "COMMIT;" : "ROLLBACK;")
-        return ok
+        if ok, exec("COMMIT;") { return true }
+        exec("ROLLBACK;")
+        return false
     }
 
     /// Marks a queued/running run as stopped when the Pi process died underneath it.

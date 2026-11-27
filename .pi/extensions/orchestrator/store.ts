@@ -11,6 +11,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import { renderRevision, type FollowUpPass } from "./follow-up-report.ts";
 
 export const STORE_RELATIVE_PATH = "data/orchestrator.sqlite";
 /** Title of the attorney's final-review checkpoint (RunStore.swift uses the same). */
@@ -81,6 +83,23 @@ export interface CheckpointRow {
   requested_at: string;
   decided_at: string | null;
   node_instance: string | null;
+}
+
+interface FollowUpScope {
+  stage: string;
+  base: string;
+  run: RunRow;
+}
+
+export interface FollowUpReservation extends FollowUpScope {
+  token: string;
+  requestedAt: string;
+}
+
+interface ReportRevisionRow {
+  version: number;
+  stage: string;
+  pass_json: string | null;
 }
 
 export interface EventInsert {
@@ -202,6 +221,32 @@ CREATE TABLE IF NOT EXISTS review_checks (
   at TEXT NOT NULL,
   PRIMARY KEY (run_id, item_id)
 );
+
+CREATE TABLE IF NOT EXISTS follow_up_requests (
+  run_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  requested_by TEXT NOT NULL,
+  requested_at TEXT NOT NULL,
+  topics_json TEXT NOT NULL,
+  token TEXT,
+  lease_until INTEGER NOT NULL,
+  result_version INTEGER,
+  PRIMARY KEY (run_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS report_revisions (
+  run_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  stage TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  markdown TEXT NOT NULL,
+  pass_json TEXT,
+  PRIMARY KEY (run_id, version)
+);
+CREATE TRIGGER IF NOT EXISTS report_revisions_immutable
+BEFORE UPDATE ON report_revisions BEGIN
+  SELECT RAISE(ABORT, 'Report revisions are immutable');
+END;
+
 `;
 
 /** Columns added after the first release; applied idempotently at open. */
@@ -421,6 +466,11 @@ export class RunStore {
     this.transaction(() => {
       this.markFinished(id, input);
       if (input.status === "completed") {
+        const revisions = this.reportRevisionRows(id);
+        if (revisions.length && revisions.at(-1)?.stage !== "completed") {
+          this.insertRevision(id, revisions.at(-1)!.version + 1, "completed",
+            renderRevision(input.resultMarkdown ?? "", this.followUpPasses(revisions)));
+        }
         this.createCheckpoint({
           id: finalReview.checkpointId,
           runId: id,
@@ -432,6 +482,97 @@ export class RunStore {
         this.cancelPendingCheckpoints(id, `Workflow ${input.status}.`);
       }
     });
+  }
+
+  // ----------------------------------------------------- partner follow-up
+
+  private followUpScope(runId: string): FollowUpScope | undefined {
+    const run = this.getRun(runId);
+    if (!run) throw new Error("The run is unavailable.");
+    if (run.status === "completed") return { stage: "completed", base: run.result_markdown ?? "", run };
+    if (run.status !== "running") return;
+    const gate = this.db.prepare(
+      `SELECT * FROM checkpoints WHERE run_id = ? AND kind = 'gate' AND status = 'pending'
+       ORDER BY requested_at DESC, rowid DESC LIMIT 1`,
+    ).get(runId) as CheckpointRow | undefined;
+    if (gate) return { stage: gate.id, base: gate.summary_markdown ?? "", run };
+  }
+
+  reserveFollowUp(runId: string, requestId: string, requestedBy: string, topics: string[], stage?: string):
+    { version: number } | FollowUpReservation {
+    return this.transaction(() => {
+      const previous = this.db.prepare(
+        "SELECT * FROM follow_up_requests WHERE run_id = ? AND request_id = ?",
+      ).get(runId, requestId) as { requested_by: string; topics_json: string; requested_at: string; result_version: number | null } | undefined;
+      const topicsJson = JSON.stringify(topics);
+      if (previous && (previous.requested_by !== requestedBy || previous.topics_json !== topicsJson)) {
+        throw new Error("This request ID is already bound to a different reviewer or set of topics.");
+      }
+      if (previous?.result_version != null) return { version: previous.result_version };
+      const scope = this.followUpScope(runId);
+      if (!scope || (stage && scope.stage !== stage)) {
+        throw new Error("Follow-up requires the current attorney review gate or a completed run.");
+      }
+
+      if (this.db.prepare("SELECT 1 FROM follow_up_requests WHERE run_id = ? AND lease_until > ?").get(runId, Date.now())) {
+        throw new Error("A follow-up is already in progress for this run. Retry shortly.");
+      }
+      const token = randomUUID();
+      const requestedAt = previous?.requested_at ?? nowIso();
+      this.db.prepare(
+        `INSERT INTO follow_up_requests (run_id, request_id, requested_by, topics_json, requested_at, token, lease_until)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (run_id, request_id) DO UPDATE SET token = excluded.token, lease_until = excluded.lease_until`,
+      ).run(runId, requestId, requestedBy, topicsJson, requestedAt, token, Date.now() + 180_000);
+      return { ...scope, token, requestedAt };
+    });
+  }
+
+  appendFollowUp(requestId: string, reservation: FollowUpReservation, pass: FollowUpPass): number {
+    return this.transaction(() => {
+      const runId = reservation.run.id;
+      const scope = this.followUpScope(runId);
+      if (!scope || scope.stage !== reservation.stage || scope.base !== reservation.base ||
+          scope.run.params_json !== reservation.run.params_json || scope.run.flow_json !== reservation.run.flow_json ||
+          scope.run.source_document !== reservation.run.source_document || scope.run.resumes !== reservation.run.resumes) {
+        throw new Error("The run changed during follow-up. Retry against its current report.");
+      }
+      const revisions = this.reportRevisionRows(runId);
+      const version = (revisions.at(-1)?.version ?? 1) + 1;
+      const consumed = this.db.prepare(
+        `UPDATE follow_up_requests SET result_version = ?, token = NULL, lease_until = 0
+         WHERE run_id = ? AND request_id = ? AND token = ? AND lease_until > ?`,
+      ).run(version, runId, requestId, reservation.token, Date.now());
+      if (!consumed.changes) throw new Error("The follow-up attempt expired. Retry this request.");
+
+      if (!revisions.length) this.insertRevision(runId, 1, scope.stage, scope.base);
+      const passes = [...this.followUpPasses(revisions), pass];
+      this.insertRevision(runId, version, scope.stage, renderRevision(scope.base, passes), pass);
+      this.appendEvent({ runId, type: "partner_follow_up", summary: `Partner follow-up pass #${passes.length} saved as report v${version}` });
+      return version;
+    });
+  }
+
+  releaseFollowUp(runId: string, requestId: string, token: string): void {
+    this.db.prepare(
+      "UPDATE follow_up_requests SET token = NULL, lease_until = 0 WHERE run_id = ? AND request_id = ? AND token = ?",
+    ).run(runId, requestId, token);
+  }
+
+  private reportRevisionRows(runId: string): ReportRevisionRow[] {
+    return this.db.prepare(
+      "SELECT version, stage, pass_json FROM report_revisions WHERE run_id = ? ORDER BY version",
+    ).all(runId) as unknown as ReportRevisionRow[];
+  }
+
+  private followUpPasses(revisions: ReportRevisionRow[]): FollowUpPass[] {
+    return revisions.flatMap(({ pass_json }) => pass_json ? [JSON.parse(pass_json) as FollowUpPass] : []);
+  }
+
+  private insertRevision(runId: string, version: number, stage: string, markdown: string, pass?: FollowUpPass): void {
+    this.db.prepare(
+      "INSERT INTO report_revisions (run_id, version, stage, created_at, markdown, pass_json) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run(runId, version, stage, nowIso(), markdown, pass ? JSON.stringify(pass) : null);
   }
 
   /** Persist the expanded flow and display path so the run can be resumed later. */

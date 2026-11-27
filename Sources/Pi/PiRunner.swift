@@ -18,6 +18,7 @@ final class PiRunner: ObservableObject {
             liveText = []
             evaluations = []
             reviewChecks = [:]
+            reportRevisions = []
         }
     }
     @Published var events: [RunEventRecord] = []
@@ -26,6 +27,16 @@ final class PiRunner: ObservableObject {
     @Published var liveText: [RunStore.LiveText] = []
     /// The selected run's saved checklist ticks (see `AttorneyReviewItem.reviewedIDs`).
     @Published var reviewChecks: [String: Bool] = [:]
+    @Published private(set) var reportRevisions: [ReportRevision] = []
+    @Published private(set) var followUpRunId: String?
+    @Published private(set) var followUpResults: [String: FollowUpResult] = [:]
+
+    struct FollowUpResult {
+        let requestID: UUID
+        let version: Int?
+        let error: String?
+    }
+
     @Published var evaluationCounts: [String: (block: Int, review: Int, pass: Int)] = [:]
     @Published var status = "Ready"
     @Published var isRunning = false
@@ -37,6 +48,9 @@ final class PiRunner: ObservableObject {
     private var process: Process?
     private var inputPipe: Pipe?
     private var outputPipe: Pipe?
+    private var followUpProcess: Process?
+    private var followUpOutput: Pipe?
+    private var followUpTimeout: Task<Void, Never>?
     private let lineBuffer = LineBuffer()
     private var activeRunId: String?
     /// Whether the active run has been observed live since this process launched it.
@@ -142,6 +156,7 @@ final class PiRunner: ObservableObject {
             liveText = snapshot.liveText
             evaluations = snapshot.evaluations
             reviewChecks = snapshot.reviewChecks
+            reportRevisions = snapshot.reportRevisions
         } else {
             readQueued = true
         }
@@ -263,20 +278,7 @@ final class PiRunner: ObservableObject {
         isRunning = true
         status = "Starting Pi…"
 
-        let process = Process()
-        let input = Pipe()
-        let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: piPath)
-        process.arguments = [
-            "--mode", "rpc",
-            "--approve",
-            "--no-session"
-        ] + LocalModelReference(model).arguments
-        process.currentDirectoryURL = projectDirectory
-        process.environment = PiEnvironment.processEnvironment(piExecutable: piPath, projectDirectory: projectDirectory)
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = output
+        let (process, input, output) = Self.makePiTransport(piPath: piPath, projectDirectory: projectDirectory, model: model)
 
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
@@ -320,6 +322,89 @@ final class PiRunner: ObservableObject {
             status = "Unavailable"
             errorMessage = "Could not start Pi: \(error.localizedDescription)"
         }
+        refresh()
+    }
+
+    private static func makePiTransport(piPath: String, projectDirectory: URL, model: String) -> (Process, Pipe, Pipe) {
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: piPath)
+        process.arguments = ["--mode", "rpc", "--approve", "--no-session"] + LocalModelReference(model).arguments
+        process.currentDirectoryURL = projectDirectory
+        process.environment = PiEnvironment.processEnvironment(piExecutable: piPath, projectDirectory: projectDirectory)
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = output
+        return (process, input, output)
+    }
+
+    /// The follow-up transport has its own process and never owns the workflow's run ID.
+    func followUp(run: RunRecord, stage: String, topics: String, requestID: UUID, model: String) {
+        guard followUpProcess == nil else { return }
+        followUpResults[run.id] = nil
+        guard let projectDirectory, let piPath = PiEnvironment.findPiExecutable() else {
+            followUpResults[run.id] = FollowUpResult(requestID: requestID, version: nil, error: "Could not find Pi.")
+            return
+        }
+
+        let (process, input, output) = Self.makePiTransport(piPath: piPath, projectDirectory: projectDirectory, model: model)
+        let buffer = LineBuffer()
+        followUpProcess = process
+        followUpOutput = output
+        followUpRunId = run.id
+        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            for line in buffer.append(data) {
+                Task { @MainActor in
+                    guard let self, self.followUpProcess === process,
+                          let reply = Self.orchestratorReply(line), reply["op"] as? String == "follow-up" else { return }
+                    self.finishFollowUp(
+                        runId: run.id, requestID: requestID, version: reply["version"] as? Int,
+                        error: reply["error"] as? String
+                    )
+                }
+            }
+        }
+        process.terminationHandler = { [weak self] process in
+            Task { @MainActor in
+                guard let self, self.followUpProcess === process else { return }
+                self.finishFollowUp(runId: run.id, requestID: requestID, error: "Pi exited before confirming the result. Retry this request.")
+            }
+        }
+
+        do {
+            let request: [String: String] = [
+                "runId": run.id, "stage": stage, "topics": topics, "requestId": requestID.uuidString.lowercased()
+            ]
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+            var data = try JSONSerialization.data(withJSONObject: ["type": "prompt", "message": "/orchestrator follow-up \(json)"])
+            data.append(0x0A)
+            try process.run()
+            try input.fileHandleForWriting.write(contentsOf: data)
+            followUpTimeout = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(150))
+                guard !Task.isCancelled, let self, self.followUpProcess === process else { return }
+                self.finishFollowUp(runId: run.id, requestID: requestID, error: "Pi did not confirm the result in time. Retry this request.")
+            }
+        } catch {
+            finishFollowUp(runId: run.id, requestID: requestID, error: "Could not send follow-up to Pi. \(error.localizedDescription)")
+        }
+    }
+
+    private func finishFollowUp(runId: String, requestID: UUID, version: Int? = nil, error: String? = nil) {
+        followUpTimeout?.cancel()
+        followUpTimeout = nil
+        followUpOutput?.fileHandleForReading.readabilityHandler = nil
+        if let followUpProcess, followUpProcess.isRunning { followUpProcess.terminate() }
+        followUpProcess = nil
+        followUpOutput = nil
+        followUpRunId = nil
+        followUpResults[runId] = FollowUpResult(
+            requestID: requestID, version: version,
+            error: error ?? (version == nil ? "Pi returned an incomplete follow-up reply. Retry this request." : nil)
+        )
         refresh()
     }
 
@@ -442,6 +527,7 @@ final class PiRunner: ObservableObject {
         // Collect the session files before the journal that names them is deleted.
         let files = store?.sessionFiles(runId: run.id) ?? []
         if store?.deleteRun(id: run.id) == true { SessionFiles.remove(files) }
+        followUpResults[run.id] = nil
         if selectedRunId == run.id { selectedRunId = nil }
         refresh()
     }
@@ -466,15 +552,25 @@ final class PiRunner: ObservableObject {
         }
     }
 
+    private static func orchestratorReply(_ line: Data) -> [String: Any]? {
+        guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
+        return orchestratorReply(event)
+    }
+
+    private static func orchestratorReply(_ event: [String: Any]) -> [String: Any]? {
+        guard event["type"] as? String == "message_start",
+              let message = event["message"] as? [String: Any],
+              message["customType"] as? String == "orchestrator:reply",
+              let content = message["content"] as? String else { return nil }
+        return try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any]
+    }
+
     private func handle(line: Data) {
         guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let type = event["type"] as? String else { return }
         switch type {
         case "message_start":
-            guard let message = event["message"] as? [String: Any],
-                  message["customType"] as? String == "orchestrator:reply",
-                  let content = message["content"] as? String,
-                  let reply = try? JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any] else { return }
+            guard let reply = Self.orchestratorReply(event) else { return }
             if ["start", "resume"].contains(reply["op"] as? String ?? "") {
                 launchReplied = true
                 launchWatchdog?.cancel()

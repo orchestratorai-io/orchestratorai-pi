@@ -53,6 +53,8 @@ final class VerbatimAndDeleteTests: XCTestCase {
             INSERT INTO run_progress (session_file, text, updated_at) VALUES ('/sessions/\(id).jsonl', 'privileged draft text', '2026-11-23T18:00:00Z');
             INSERT INTO run_state (run_id, key, value_json, reducer, updated_at) VALUES ('\(id)', 'k', '"v"', 'set', '2026-11-23T18:00:00Z');
             INSERT INTO step_overrides (run_id, step_index, value_json, at) VALUES ('\(id)', 0, '"edited"', '2026-11-23T18:00:00Z');
+            INSERT INTO follow_up_requests (run_id, request_id, requested_by, requested_at, topics_json, lease_until) VALUES ('\(id)', 'req', 'reviewer', '2026-11-23T18:00:00Z', '["Fees"]', 0);
+            INSERT INTO report_revisions (run_id, version, stage, created_at, markdown) VALUES ('\(id)', 1, 'completed', '2026-11-23T18:00:00Z', 'Report');
             """)
         }
         XCTAssertEqual(store.sessionFiles(runId: "gone"), ["/sessions/gone.jsonl"])
@@ -61,11 +63,42 @@ final class VerbatimAndDeleteTests: XCTestCase {
         let checks: [(String, String)] = [
             ("runs", "id"), ("run_events", "run_id"), ("checkpoints", "run_id"), ("evaluations", "run_id"),
             ("run_state", "run_id"), ("step_overrides", "run_id"),
+            ("follow_up_requests", "run_id"), ("report_revisions", "run_id"),
         ]
         for (table, column) in checks {
             XCTAssertEqual(try rows(store.path, "SELECT \(column) FROM \(table)"), ["kept"], table)
         }
         XCTAssertEqual(try rows(store.path, "SELECT session_file FROM run_progress"), ["/sessions/kept.jsonl"])
+    }
+
+    func testReportHistoryUsesCurrentStageAndRetainsTheOriginalDraft() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(store.path, sql: """
+        INSERT INTO report_revisions (run_id, version, stage, created_at, markdown)
+        VALUES ('run', 3, 'completed', '2026-11-23T18:00:00Z', 'Final report with follow-up'),
+               ('run', 1, 'gate', '2026-11-23T17:00:00Z', 'Original gate draft'),
+               ('run', 2, 'gate', '2026-11-23T17:30:00Z', 'Gate draft with follow-up'),
+               ('other-run', 1, 'completed', '2026-11-23T16:00:00Z', 'Another matter');
+        """)
+        let revisions = RunSnapshot.load(from: store, selectedRunId: "run").reportRevisions
+        XCTAssertEqual(revisions.map(\.version), [1, 2, 3])
+        XCTAssertEqual(ReportRevision.displayed(in: revisions, selectedVersion: nil, stage: "gate")?.version, 2)
+        XCTAssertEqual(ReportRevision.displayed(in: revisions, selectedVersion: nil, stage: "completed")?.version, 3)
+        XCTAssertEqual(ReportRevision.displayed(in: revisions, selectedVersion: 1, stage: "completed")?.markdown, "Original gate draft")
+        XCTAssertNil(ReportRevision.displayed(in: revisions, selectedVersion: nil, stage: "different-gate"))
+    }
+
+    func testFollowUpDraftRetainsTheRetryIDUntilTopicsChange() {
+        var draft = PartnerFollowUpDraft(text: "- Check control rights\n• Review the liability cap")
+        XCTAssertTrue(draft.hasValidTopics)
+        let first = draft.nextAttempt()
+        draft.attempt = first
+        XCTAssertEqual(draft.nextAttempt().requestID, first.requestID)
+        draft.text = "New topic"
+        XCTAssertNotEqual(draft.nextAttempt().requestID, first.requestID)
+        draft.text = (1...6).map(String.init).joined(separator: "\n")
+        XCTAssertFalse(draft.hasValidTopics)
     }
 
     func testSessionFilesOfTheDeletedRunAreRemovedAndNothingOutsidePiSessions() throws {

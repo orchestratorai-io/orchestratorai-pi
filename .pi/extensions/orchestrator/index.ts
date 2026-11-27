@@ -1,11 +1,11 @@
 /**
  * OrchestratorAI bridge for Pi.
  *
- * Five responsibilities, all deterministic (no chat model in the loop):
+ * Control commands, run journaling, and review tools:
  *
- * 1. `/orchestrator start|stop|ping <json>` — a slash command the macOS app
+ * 1. `/orchestrator start|resume|stop|follow-up|ping <json>` — a slash command the macOS app
  *    invokes over Pi RPC. `start` launches a saved pi-agents workflow by name
- *    with literal params. The root model never decides whether to run it.
+ *    with literal params. Follow-up calls the selected model with only ranked source passages.
  *
  * 2. Run journal — every pi-agents run event (workflow tree, node lifecycle,
  *    intermediate values, final result) is written to the on-device SQLite
@@ -43,6 +43,7 @@ import { guardBlock, validateSpec, runGuards, type GuardContext, type GuardSpec 
 import { attorneyGate, consoleAttached, gateRun, sleep, SKIPPED } from "./gate.ts";
 import { ollamaThinkingPayload } from "./ollama-thinking.ts";
 import { registerRequiredSource } from "./require-source.ts";
+import { runFollowUp } from "./follow-up.ts";
 import { registerDiligenceEvidence } from "./diligence-evidence.ts";
 
 const CALLER = "orchestratorai";
@@ -206,12 +207,11 @@ export default function orchestrator(pi: any) {
 
   pi.registerCommand("orchestrator", {
     description:
-      "OrchestratorAI control: start|stop|ping <json>. Used by the macOS app over RPC.",
+      "OrchestratorAI control: start|resume|stop|follow-up|ping <json>. Used by the macOS app over RPC.",
     handler: async (args: string, ctx: any) => {
-      const db = openStore(ctx.cwd);
-      const [sub, ...rest] = args.trim().split(/\s+/);
-      const rawJson = rest.join(" ");
+      const [, sub, rawJson = ""] = /^\s*(\S+)\s*([\s\S]*)$/.exec(args) ?? [];
       try {
+        const db = openStore(ctx.cwd);
         switch (sub) {
           case "ping": {
             reply({ ok: true, op: "ping", store: db.path, projectDir: rt.projectDir });
@@ -225,6 +225,13 @@ export default function orchestrator(pi: any) {
             reply(await journal.resume(db, parseJsonArg(rawJson)));
             return;
           }
+          case "follow-up": {
+            if (process.env.PI_AGENTS_DEPTH) throw new Error("Only the reviewing Pi session can run follow-up.");
+            const input = parseJsonArg(rawJson);
+            const result = await runFollowUp(db, findProjectDir(ctx.cwd), input, ctx);
+            reply({ ok: true, op: sub, requestId: input.requestId, runId: input.runId, ...result });
+            return;
+          }
           case "stop": {
             const input = parseJsonArg(rawJson);
             const runId = typeof input.runId === "string" ? input.runId : "";
@@ -236,7 +243,7 @@ export default function orchestrator(pi: any) {
             return;
           }
           default:
-            throw new Error("usage: /orchestrator start|resume|stop|ping <json>");
+            throw new Error("usage: /orchestrator start|resume|stop|follow-up|ping <json>");
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

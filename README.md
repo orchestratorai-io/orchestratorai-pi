@@ -22,7 +22,7 @@ Under the hood it is a local, Pi-native legal agent workspace, intentionally not
 knowledge/frameworks/     GDPR / HIPAA / SOX text the compliance evaluators cite
 .pi/rubrics/              decision rubrics jev_check runs (labelled cases in .pi/rubric-cases/)
 .pi/extensions/orchestrator/
-  index.ts                /orchestrator start|stop|ping, run journal, attorney_review + jev_check tools
+  index.ts                /orchestrator start|resume|stop|follow-up|ping, run journal, attorney_review + jev_check tools
   store.ts                SQLite schema + writer (node:sqlite, no native deps)
   decisions/              vendored /v1/systemone client and rubric loader (Clef on Ollama)
 data/orchestrator.sqlite  on-device run store (git-ignored); the app reads it
@@ -41,6 +41,14 @@ Two checkpoint kinds, both rows in the `checkpoints` table:
 
 - **Gate** (mid-flow). A workflow step uses the `attorney-gate` persona, whose only tool is `attorney_review`. The tool writes a pending checkpoint and blocks until the attorney approves or requests changes in the app; the decision and note are returned to the workflow verbatim and can steer later steps (contract-review feeds them into summary generation). From the Pi TUI, with no console attached, the gate is skipped automatically (and journalled as `gate_skipped`): the app marks the Pi it launches with `ORCHESTRATORAI_CONSOLE=1`, which delegated agents inherit, and only then does the gate wait (up to 12 hours). That includes `/orchestrator resume` typed in a terminal. To drive gates from a terminal while the app is open to decide them, export `ORCHESTRATORAI_CONSOLE=1` before starting `pi`. A gate also needs the run id from its task; it no longer attaches to whichever run is newest.
 - **Final review** (post-run). Created by the extension when a run completes. The app shows the report and the parsed "Attorney review focus" checklist, and records Approve / Request changes.
+
+## Partner follow-up
+
+At an attorney review gate or after completion, enter one to five topics in **Missed something? Tell your associate what to go find.** Pi searches the file, folder, or knowledge directory saved with that run. It ranks passages for the selected local model and verifies each proposed quote against the exact UTF-8 source. Locations use the source's heading and line numbers. Each pass lists the documents searched and flags inaccessible files, unsupported formats, and search limits.
+
+Use the **Report revision** menu to open or save an earlier version. Each successful pass adds findings and an executive summary risk table. Findings recorded at a gate carry forward when the final report is available. The gate remains available for a separate attorney decision. The journal records the local account, time, model, and source hashes for each pass.
+
+From the Pi terminal, use `/orchestrator follow-up {"runId":"<run-id>","requestId":"<uuid>","topics":["Check for a change-of-control termination right."]}`. Reuse the same request ID and topics to retry an interrupted request.
 
 ## Checkpointing and resume
 
