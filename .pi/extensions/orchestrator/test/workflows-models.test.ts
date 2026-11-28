@@ -179,7 +179,7 @@ test("deal-memo stays bounded and skips the app-only partner gate for terminal r
 
   const drafter = readRepo(".pi/agents/deal-memo-drafter.md");
   const synthesizer = readRepo(".pi/agents/deal-memo-synthesizer.md");
-  assert.match(drafter, /under 500 words/);
+  assert.match(drafter, /at most 250 words/);
   assert.match(drafter, /Do not invent dates, dollar amounts, percentages/);
   assert.match(synthesizer, /under 2,500 words/);
   assert.match(synthesizer, /Do not add dates, deal economics, legal requirements/);

@@ -41,6 +41,7 @@ flow:
     - kind: agent
       profile: deal-memo-drafter
       label: intake
+      tools: [read]
       task: |-
         Required source: {params.target}
         Use the primary source supplied by Pi, or read {params.target} completely if it was not
@@ -66,7 +67,7 @@ flow:
                 tools: []
                 label: reps-warranties
                 task: |-
-                  Start with `## Representations and Warranties`. Draft only this section in at most 2,600 characters.
+                  Start with `## Representations and Warranties`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover the reps the buyer should require given the diligence findings, the ones the record shows the seller cannot give, and survival periods.
 
@@ -74,7 +75,7 @@ flow:
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 2600, pattern: '^## Representations and Warranties\r?\n\s*\S' }
+                json: { type: string, maxLength: 4200, pattern: '^## Representations and Warranties\r?\n\s*\S' }
               indemnity:
                 kind: agent
                 profile: deal-memo-drafter
@@ -82,15 +83,18 @@ flow:
                 tools: []
                 label: indemnification
                 task: |-
-                  Start with `## Indemnification`. Draft only this section in at most 2,600 characters.
+                  Start with `## Indemnification`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
-                  Cover indemnity scope, caps, baskets, escrow or holdback sizing, and the specific indemnities the diligence findings justify.
+                  Explain the documented scope, caps, baskets, escrow or holdback, and material
+                  exposure that may warrant a specific indemnity. State which mechanics are open.
+                  The basket and insurance retention are separate. Treat a basket as deductible or
+                  first-dollar only if the record specifies its treatment.
 
                   DRAFTING CONTEXT (the only source you may cite):
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 2600, pattern: '^## Indemnification\r?\n\s*\S' }
+                json: { type: string, maxLength: 4200, pattern: '^## Indemnification\r?\n\s*\S' }
               schedules:
                 kind: agent
                 profile: deal-memo-drafter
@@ -98,7 +102,7 @@ flow:
                 tools: []
                 label: disclosure-schedules
                 task: |-
-                  Start with `## Disclosure Schedules`. Draft only this section in at most 2,600 characters.
+                  Start with `## Disclosure Schedules`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover what the seller must disclose, the schedules the findings imply, and any exceptions the record already reveals.
 
@@ -106,7 +110,7 @@ flow:
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 2600, pattern: '^## Disclosure Schedules\r?\n\s*\S' }
+                json: { type: string, maxLength: 4200, pattern: '^## Disclosure Schedules\r?\n\s*\S' }
               conditions:
                 kind: agent
                 profile: deal-memo-drafter
@@ -114,7 +118,7 @@ flow:
                 tools: []
                 label: conditions-precedent
                 task: |-
-                  Start with `## Conditions Precedent`. Draft only this section in at most 2,600 characters.
+                  Start with `## Conditions Precedent`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover closing conditions, consents and approvals the findings require (change of control, assignment, regulatory), and what must be cleared pre-signing.
 
@@ -122,7 +126,7 @@ flow:
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 2600, pattern: '^## Conditions Precedent\r?\n\s*\S' }
+                json: { type: string, maxLength: 4200, pattern: '^## Conditions Precedent\r?\n\s*\S' }
               covenants:
                 kind: agent
                 profile: deal-memo-drafter
@@ -130,7 +134,7 @@ flow:
                 tools: []
                 label: covenants
                 task: |-
-                  Start with `## Covenants`. Draft only this section in at most 2,600 characters.
+                  Start with `## Covenants`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover interim operating covenants, non-competes and non-solicits, and post-closing covenants the findings justify.
 
@@ -138,7 +142,7 @@ flow:
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 2600, pattern: '^## Covenants\r?\n\s*\S' }
+                json: { type: string, maxLength: 4200, pattern: '^## Covenants\r?\n\s*\S' }
       as: drafts
 
     - kind: agent

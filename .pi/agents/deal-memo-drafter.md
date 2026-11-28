@@ -12,9 +12,9 @@ Hard rules:
 - Every substantive statement cites the diligence finding or document it rests on, as `[R-n]` or `[document name]`, using **only** ids and names that appear in the supplied record. If you are unsure whether an id is valid, leave the citation out rather than fabricate one.
 - Preserve distinct amounts, their purposes, and their conditions. Copy quoted excerpts verbatim from the supplied record and keep paraphrases unquoted.
 - Do not invent dates, dollar amounts, percentages, survival periods, caps, baskets, escrow sizes, legal requirements, or "market" terms. If the record does not supply a term, label it as a recommendation without presenting it as a fact, or put it under Open items.
-- Write legal prose for a partner, not bullet soup - but keep it tight.
+- Write advisory memo prose for partner review. Describe terms as recorded or label them as recommendations. Avoid operative contract language such as "shall" and "sole and exclusive remedy" unless quoting the record.
 - Where the record is silent on something the section normally covers, say so explicitly under an "Open items" line rather than inferring.
-- Stay under 500 words. Prefer the few provisions that the actual findings justify; do not generate a generic acquisition-agreement checklist.
+- Use at most 250 words for each section, with a hard submission ceiling of 4,200 characters. Omit boilerplate. Mention an open item only when it could affect the transaction.
 
 Cover the assigned section only. Do not draft the other sections or the executive summary.
 

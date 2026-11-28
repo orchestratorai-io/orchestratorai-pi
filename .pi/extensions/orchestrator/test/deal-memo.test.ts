@@ -9,6 +9,7 @@ const [intake, sections, synthesis, review, finalizer, guards, exportStep] = wor
 test("Deal Memo uses a bounded source-backed handoff and requires all five sections", () => {
   assert.match(intake.task, /^Required source: \{params.target\}\n/);
   assert.equal(intake.json.maxLength, 7200);
+  assert.deepEqual(intake.tools, ["read"]);
   assert.equal(sections.onError, "fail");
   assert.equal(sections.concurrency, 2);
   assert.equal(Object.keys(sections.branches).length, 5);
@@ -18,7 +19,7 @@ test("Deal Memo uses a bounded source-backed handoff and requires all five secti
     assert.deepEqual(section.tools, []);
     assert.match(section.task, /\{record\}/);
     assert.doesNotMatch(section.task, /\{params.target\}/);
-    assert.equal(section.json.maxLength, 2600);
+    assert.equal(section.json.maxLength, 4200);
     const heading = /Start with `(## [^\x60]+)`/.exec(section.task)?.[1];
     assert.ok(heading, section.label);
     const pattern = new RegExp(section.json.pattern);
