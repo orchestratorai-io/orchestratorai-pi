@@ -1,0 +1,379 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { approvedEndpoint } from "../follow-up-endpoint.ts";
+import { DatabaseSync } from "node:sqlite";
+import { RunStore } from "../store.ts";
+import { parseTopics, runFollowUp } from "../follow-up.ts";
+
+const QUOTE = "Either party may terminate upon a change of control.";
+const SOURCE = `# Synthetic MSA\r\n\r\n## Section 8 · Assignment\r\n${QUOTE}\r\n`;
+const TOPICS = ["Change-of-control termination", "IP indemnity"];
+const MODEL = { provider: "ollama", id: "synthetic-chat", api: "openai-completions", baseUrl: "http://127.0.0.1/v1" };
+const BASE = "# Final report\n\nOriginal report.\n";
+const GATE_BASE = "# Draft\n\nAttorney gate draft.\n";
+
+type ReviewContext = Parameters<typeof runFollowUp>[2];
+
+function fixture(t: TestContext, { gate = false, workflow = "contract-review", params = { target: "matter" }, seed }: {
+  gate?: boolean; workflow?: string; params?: Record<string, string>; seed?: (root: string) => void;
+} = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-follow-up-"));
+  fs.mkdirSync(path.join(root, "matter"));
+  fs.writeFileSync(path.join(root, "matter", "agreement.md"), SOURCE);
+  fs.writeFileSync(path.join(root, "unrelated.txt"), "Unrelated matter. IP indemnification is excluded from the cap.");
+  seed?.(root);
+  const db = new RunStore(root);
+  const sql = new DatabaseSync(db.path);
+  t.after(() => {
+    sql.close();
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  db.createRun({ id: "run", workflow, title: "Synthetic contract", params, ownerPid: process.pid });
+  db.markStarted("run", "workflow-run", process.pid);
+  if (gate) {
+    db.createCheckpoint({ id: "gate", runId: "run", kind: "gate", title: "Review draft", summaryMarkdown: GATE_BASE });
+  } else {
+    db.finishRun("run", { status: "completed", resultMarkdown: BASE }, { checkpointId: "final" });
+  }
+  return {
+    root, db, sql,
+    request: { runId: "run", requestId: randomUUID(), topics: TOPICS, stage: gate ? "gate" : "completed" },
+    revisions: () => sql.prepare("SELECT * FROM report_revisions ORDER BY version").all() as {
+      version: number; stage: string; markdown: string; pass_json: string | null;
+    }[],
+  };
+}
+
+function fake(t: TestContext, review?: (input: any, answers: any[]) => unknown | Promise<unknown>): ReviewContext {
+  const server = createServer(async (req, res) => {
+    assert.equal(req.url, "/v1/chat/completions");
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const payload = JSON.parse(Buffer.concat(chunks).toString());
+    assert.equal(payload.model, MODEL.id);
+    assert.equal(payload.stream, false);
+    assert.equal(payload.messages.length, 2);
+    assert.ok(!("tools" in payload));
+    const input = JSON.parse(payload.messages[1].content);
+    const passageId = input.passages.find(({ text }: { text: string }) => text.includes(QUOTE))?.id;
+    const answers = input.questions.map(({ number }: { number: number }) => number === 1 && passageId ? {
+      number, status: "found", quotes: [{ passage_id: passageId, text: QUOTE }],
+      analysis: "A control transaction may trigger a termination right.",
+      suggested_action: "Consider requiring notice before exercise.", severity: "HIGH",
+    } : {
+      number, status: "not_found_in_record", quotes: [],
+      analysis: "Discard unsupported model commentary.", suggested_action: "", severity: "INFO",
+    });
+    const data = review ? await review(input, answers) : { answers };
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify(data) } }] }));
+  });
+  let listening: Promise<unknown> | undefined;
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  return {
+    model: MODEL,
+    modelRegistry: {
+      async getApiKeyAndHeaders(model) {
+        assert.deepEqual(model, MODEL);
+        if (!listening) {
+          listening = once(server, "listening");
+          server.listen(0, "127.0.0.1");
+        }
+        await listening;
+        const address = server.address();
+        assert.ok(address && typeof address === "object");
+        return { ok: true, baseUrl: `http://127.0.0.1:${address.port}/v1` };
+      },
+    },
+  };
+}
+
+test("parses one to five free-text or bulleted topics and preserves internal spaces", () => {
+  assert.deepEqual(parseTopics("1. First  topic\r\n\r\n• Second topic\n- Third topic"), ["First  topic", "Second topic", "Third topic"]);
+  assert.deepEqual(parseTopics("one\ntwo\nthree\nfour\nfive"), ["one", "two", "three", "four", "five"]);
+  for (const invalid of [" ", "a\nb\nc\nd\ne\nf", ["x".repeat(601)], ["a\nb"], "a\0b", [1]]) {
+    assert.throws(() => parseTopics(invalid), /one to five topics/);
+  }
+});
+
+test("completed run saves verified quotes, scoped no-match, audit and immutable cumulative revisions", async (t) => {
+  const { db, root, sql, request, revisions } = fixture(t);
+  let calls = 0;
+  const ctx = fake(t, (input, answers) => {
+    calls++;
+    assert.deepEqual(input.passages.map(({ document }: { document: string }) => document), ["matter/agreement.md"]);
+    return { answers };
+  });
+  const original = db.getRun("run");
+  assert.deepEqual(await runFollowUp(db, request, ctx), { version: 2, stage: "completed", historical: false });
+  assert.deepEqual(await runFollowUp(db, request, { ...ctx, model: undefined }), { version: 2, stage: "completed", historical: false });
+  assert.equal(calls, 1);
+  assert.deepEqual(db.getRun("run"), original);
+  const [v1, v2] = revisions();
+  assert.equal(v1.markdown, BASE);
+  assert.equal(v1.pass_json, null);
+  const audit = JSON.parse(v2.pass_json!);
+  assert.equal(audit.requestedBy, os.userInfo().username);
+  assert.equal(audit.model, "ollama/synthetic-chat");
+  assert.ok(Number.isFinite(Date.parse(audit.requestedAt)));
+  assert.match(audit.endpoint, /^http:\/\/127\.0\.0\.1:\d+\/v1\/chat\/completions$/);
+  assert.deepEqual(audit.modelPassages, TOPICS.map((topic) => ({ topic, documents: ["matter/agreement.md"], count: 1 })));
+  assert.deepEqual(audit.sources, [{
+    document: "matter/agreement.md", state: "searched",
+    sha256: createHash("sha256").update(SOURCE).digest("hex"),
+  }]);
+  assert.equal(audit.findings[0].status, "found");
+  assert.deepEqual(audit.findings[0].verbatim_quotes, [{
+    document: "matter/agreement.md", location: "Section 8 · Assignment · line 4",
+    start: SOURCE.indexOf(QUOTE), end: SOURCE.indexOf(QUOTE) + QUOTE.length, text: QUOTE,
+  }]);
+  assert.equal(audit.findings[1].status, "not_found_in_record");
+  assert.deepEqual(audit.findings[1].verbatim_quotes, []);
+  assert.match(v2.markdown, /Executive summary — partner follow-up risks/);
+  assert.match(v2.markdown, /Partner Follow-Up Findings \(Pass #1\)/);
+  assert.match(v2.markdown, /Documents searched.*matter\/agreement/);
+  assert.doesNotMatch(v2.markdown, /Discard unsupported|unrelated.txt/);
+  assert.throws(() => sql.exec("UPDATE report_revisions SET markdown = 'rewritten' WHERE version = 1"), /immutable/);
+  await assert.rejects(runFollowUp(db, { ...request, topics: "Changed topics" }, ctx), /already bound/);
+  assert.deepEqual(await runFollowUp(db, { ...request, requestId: randomUUID() }, ctx), { version: 3, stage: "completed", historical: false });
+  assert.deepEqual(revisions().slice(0, 2), [v1, v2]);
+  assert.match(revisions()[2].markdown, /Pass #2/);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM runs").get()?.n, 1);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM run_events WHERE type = 'partner_follow_up'").get()?.n, 2);
+});
+
+test("a gate pass neither decides nor advances the workflow and carries forward when it completes", async (t) => {
+  const { db, sql, request, revisions } = fixture(t, { gate: true });
+  const original = db.getRun("run");
+  await runFollowUp(db, request, fake(t));
+  assert.deepEqual(db.getRun("run"), original);
+  assert.equal(db.getCheckpoint("gate")?.status, "pending");
+  const [v1, v2] = revisions();
+  assert.equal(v1.markdown, GATE_BASE);
+  assert.equal(v2.stage, "gate");
+  assert.match(v2.markdown, /Attorney gate draft/);
+  db.finishRun("run", { status: "completed", resultMarkdown: BASE }, { checkpointId: "final" });
+  const v3 = revisions()[2];
+  assert.equal(v3.stage, "completed");
+  assert.match(v3.markdown, /Original report/);
+  assert.doesNotMatch(v3.markdown, /Attorney gate draft/);
+  assert.match(v3.markdown, /Pass #1/);
+  assert.deepEqual(await runFollowUp(db, request, fake(t)), { version: 2, stage: "gate", historical: true });
+  await assert.rejects(runFollowUp(db, { ...request, stage: "completed" }, fake(t)), /another review stage/);
+  await assert.rejects(runFollowUp(db, { ...request, stage: undefined }, fake(t)), /another review stage/);
+  // Existing completed requests recover their stage from the immutable revision.
+  sql.exec("UPDATE follow_up_requests SET stage = NULL WHERE result_version = 2");
+  assert.deepEqual(await runFollowUp(db, request, fake(t)), { version: 2, stage: "gate", historical: true });
+  await runFollowUp(db, { ...request, stage: "completed", requestId: randomUUID() }, fake(t));
+  assert.match(revisions()[3].markdown, /Pass #2/);
+  assert.deepEqual(revisions().slice(0, 3), [v1, v2, v3]);
+});
+
+test("concurrent requests are fenced across connections and a closed gate does not acquire a revision", async (t) => {
+  const { db, root, sql, request, revisions } = fixture(t, { gate: true });
+  let proceed!: () => void;
+  const pending = new Promise<void>((resolve) => { proceed = resolve; });
+  const first = runFollowUp(db, request, fake(t, async (_input, answers) => {
+    await pending;
+    return { answers };
+  }));
+  const other = new RunStore(root);
+  t.after(() => other.close());
+  await assert.rejects(runFollowUp(other, request, fake(t)), /already in progress/);
+  await assert.rejects(runFollowUp(other, { ...request, requestId: randomUUID() }, fake(t)), /already in progress/);
+  sql.exec("UPDATE checkpoints SET status = 'approved' WHERE id = 'gate'");
+  proceed();
+  await assert.rejects(first, /run changed/);
+  assert.deepEqual(revisions(), []);
+  assert.equal(sql.prepare("SELECT lease_until FROM follow_up_requests").get()?.lease_until, 0);
+  await assert.rejects(runFollowUp(other, request, fake(t)), /requires the current attorney review gate/);
+});
+
+test("an expired attempt cannot consume or release a subsequent reservation", async (t) => {
+  const { db, root, sql, request, revisions } = fixture(t);
+  let proceed!: () => void;
+  const pending = new Promise<void>((resolve) => { proceed = resolve; });
+  let started!: () => void;
+  const sent = new Promise<void>((resolve) => { started = resolve; });
+  const first = runFollowUp(db, request, fake(t, async (_input, answers) => {
+    started();
+    await pending;
+    return { answers };
+  }));
+  await sent;
+  sql.exec("UPDATE follow_up_requests SET lease_until = 0");
+  await runFollowUp(db, request, fake(t));
+  proceed();
+  await assert.rejects(first, /attempt expired/);
+  assert.equal(revisions().length, 2);
+  assert.deepEqual(await runFollowUp(db, request, fake(t)), { version: 2, stage: "completed", historical: false });
+});
+
+test("an unsupported provider or malformed answer fails atomically and can be retried", async (t) => {
+  const { db, root, request, revisions } = fixture(t);
+  await assert.rejects(runFollowUp(db, request, { ...fake(t), model: { ...MODEL, provider: "cloud" } }), /Select an approved/);
+  await assert.rejects(runFollowUp(db, request, fake(t, (_i, answers) => ({ answers: [answers[0], answers[0]] }))), /exactly once/);
+  assert.equal(revisions().length, 0);
+  assert.deepEqual(await runFollowUp(db, request, fake(t)), { version: 2, stage: "completed", historical: false });
+});
+
+test("the pinned KB manifest excludes links and records unreadable documents", async (t) => {
+  const { db, request, revisions } = fixture(t, {
+    workflow: "kb-query", params: { knowledge_dir: "matter" },
+    seed(root) {
+      fs.symlinkSync(path.join(root, "unrelated.txt"), path.join(root, "matter", "link.txt"));
+      fs.writeFileSync(path.join(root, "matter", "unsupported.pdf"), "%PDF synthetic");
+      fs.writeFileSync(path.join(root, "matter", "not-utf8.txt"), Buffer.from([0xff]));
+      fs.writeFileSync(path.join(root, "matter", "README.md"), "Folder documentation.");
+    },
+  });
+  await runFollowUp(db, request, fake(t, (input, answers) => {
+    assert.deepEqual(input.passages.map(({ document }: { document: string }) => document), ["matter/agreement.md"]);
+    return { answers };
+  }));
+  const audit = JSON.parse(revisions()[1].pass_json!);
+  assert.deepEqual(audit.findings.map(({ status }: { status: string }) => status), ["partial", "partial"]);
+  assert.deepEqual(audit.sources.filter(({ state }: { state: string }) => state !== "searched").map(({ document, reason }: any) => [document, reason]), [
+    ["matter/README.md", "hidden entry or folder README"], ["matter/link.txt", "symbolic link"],
+    ["matter/not-utf8.txt", "missing, unstable or unreadable UTF-8"], ["matter/unsupported.pdf", "unsupported file type"],
+  ]);
+});
+
+test("wrong passage, non-verbatim wording and unsupported factual analysis stay out of the report", async (t) => {
+  const { db, root, request, revisions } = fixture(t);
+  await runFollowUp(db, { ...request, topics: [...TOPICS, "Fees"] }, fake(t, (_input, answers) => ({
+    answers: [
+      { ...answers[0], quotes: [{ ...answers[0].quotes[0], text: QUOTE.toLowerCase() }] },
+      { ...answers[0], number: 2, quotes: [{ passage_id: 999, text: QUOTE }] },
+      { ...answers[0], number: 3, analysis: "The penalty is $80,000 due March 4, 2026." },
+    ],
+  })));
+  const revision = revisions()[1];
+  const findings = JSON.parse(revision.pass_json!).findings;
+  assert.deepEqual(findings.map(({ status, severity, verbatim_quotes }: any) => [status, severity, verbatim_quotes.length]),
+    [["partial", "INFO", 0], ["partial", "INFO", 0], ["partial", "INFO", 1]]);
+  assert.doesNotMatch(revision.markdown, /either party|80,000|March 4/);
+});
+
+test("numeric loopback and an exact explicitly approved private endpoint are permitted", () => {
+  const exact = "http://100.64.3.44:11434/v1";
+  assert.equal(approvedEndpoint(exact, exact + "/").href, exact);
+  assert.equal(approvedEndpoint("http://127.0.0.1:3000/v1").hostname, "127.0.0.1");
+  assert.equal(approvedEndpoint("http://[::1]:3000/v1").hostname, "[::1]");
+  for (const forbidden of [
+    "http://localhost/v1", "http://127.0.example.net/v1", "http://192.168.example.net/v1",
+    "http://192.168.1.2/v1", "https://127.0.0.1@public.example/v1", "http://127.0.0.1/v1?route=public",
+    "https://203.0.113.7/v1", exact + "/different-path",
+  ]) {
+    assert.throws(() => approvedEndpoint(forbidden, exact + ",https://203.0.113.7/v1"), /approved private/);
+  }
+});
+
+test("a resolved endpoint override and a redirect cannot route passages to another server", async (t) => {
+  const { db, request, revisions } = fixture(t);
+  const ctx = fake(t);
+  await assert.rejects(runFollowUp(db, request, {
+    ...ctx, modelRegistry: { async getApiKeyAndHeaders() { return { ok: true, baseUrl: "https://public.example/v1" }; } },
+  }), /approved private/);
+  let received = 0;
+  const destination = createServer((_req, res) => { received++; res.end(); });
+  const redirector = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      const address = destination.address();
+      assert.ok(address && typeof address === "object");
+      res.writeHead(307, { Location: `http://127.0.0.1:${address.port}/v1/chat/completions` }).end();
+    });
+  });
+  t.after(() => { destination.close(); redirector.close(); });
+  destination.listen(0, "127.0.0.1");
+  redirector.listen(0, "127.0.0.1");
+  await Promise.all([once(destination, "listening"), once(redirector, "listening")]);
+  const address = redirector.address();
+  assert.ok(address && typeof address === "object");
+  await assert.rejects(runFollowUp(db, request, {
+    ...ctx, modelRegistry: { async getApiKeyAndHeaders() { return { ok: true, baseUrl: `http://127.0.0.1:${address.port}/v1` }; } },
+  }), /does not follow redirects/);
+  assert.equal(received, 0);
+  assert.deepEqual(revisions(), []);
+});
+
+test("legacy runs and a project-wide KB do not acquire any model passages", async (t) => {
+  const { db, sql, request, revisions } = fixture(t, {
+    workflow: "legal-research", params: {}, seed(root) {
+      fs.renameSync(path.join(root, "matter"), path.join(root, "matters"));
+    },
+  });
+  let delivered = 0;
+  const ctx = fake(t, (_input, answers) => { delivered++; return { answers }; });
+  await assert.rejects(runFollowUp(db, request, ctx), /specific matter folder/);
+  const saved = db.getRun("run")!.source_manifest_json!;
+  assert.match(saved, /select an individual matter/);
+  assert.doesNotMatch(saved, /agreement\.md/);
+  assert.throws(() => sql.exec("UPDATE runs SET source_manifest_json = NULL"), /immutable/);
+  sql.exec(`INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+    SELECT 'legacy', workflow, title, params_json, status, created_at, updated_at FROM runs WHERE id = 'run'`);
+  await assert.rejects(runFollowUp(db, { ...request, runId: "legacy" }, ctx), /no pinned source manifest/);
+  assert.equal(delivered, 0);
+  assert.deepEqual(revisions(), []);
+});
+
+test("changed files, a new document and a substituted directory all fail before model delivery", async (t) => {
+  for (const scenario of ["replace file", "add file", "substitute directory", "remove file"]) {
+    await t.test(scenario, async (child) => {
+      const { db, root, request, revisions } = fixture(child);
+      const room = path.join(root, "matter");
+      const agreement = path.join(room, "agreement.md");
+      if (scenario === "replace file") {
+        fs.renameSync(agreement, path.join(root, "previous.md"));
+        fs.writeFileSync(agreement, SOURCE);
+      } else if (scenario === "add file") {
+        fs.writeFileSync(path.join(room, "late.md"), "Late unrelated matter file.");
+      } else if (scenario === "substitute directory") {
+        fs.renameSync(room, path.join(root, "previous"));
+        fs.mkdirSync(room);
+        fs.writeFileSync(agreement, SOURCE);
+      } else {
+        fs.unlinkSync(agreement);
+      }
+      let delivered = 0;
+      await assert.rejects(runFollowUp(db, request, fake(child, (_input, answers) => {
+        delivered++;
+        return { answers };
+      })), /pinned matter sources changed/);
+      assert.equal(delivered, 0);
+      assert.deepEqual(revisions(), []);
+    });
+  }
+});
+
+test("a source changing while the model answers cannot reach a report revision", async (t) => {
+  const { db, root, request, revisions } = fixture(t);
+  await assert.rejects(runFollowUp(db, request, fake(t, (_input, answers) => {
+    fs.writeFileSync(path.join(root, "matter", "agreement.md"), "Superseded contract.");
+    return { answers };
+  })), /pinned matter sources changed/);
+  assert.deepEqual(revisions(), []);
+});
+
+test("a gate transition during asynchronous model authorization cannot start inference or rebind the request", async (t) => {
+  const { db, request, revisions } = fixture(t, { gate: true });
+  const ctx = fake(t, () => { assert.fail("a closed gate cannot dispatch a model request"); });
+  const authorize = ctx.modelRegistry.getApiKeyAndHeaders;
+  ctx.modelRegistry.getApiKeyAndHeaders = async (model) => {
+    const auth = await authorize(model);
+    db.finishRun("run", { status: "completed", resultMarkdown: BASE }, { checkpointId: "final" });
+    return auth;
+  };
+  await assert.rejects(runFollowUp(db, request, ctx), /run changed/);
+  await assert.rejects(runFollowUp(db, { ...request, stage: "completed" }, fake(t)), /another review stage/);
+  assert.deepEqual(revisions(), []);
+});
