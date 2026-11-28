@@ -6,12 +6,12 @@ This adapter stages an explicitly pinned synthetic fixture pack for Pi and can r
 
 Supply an authorized evaluator checkout with `scripts/legal-benchmark/{pack.json,rubric.md,judge-schema.json,synthetic.mjs,score.mjs}` and its fixture dependencies. The selected fixture revision supplies the pack, source adapter, rubric and schema. Source files on disk must match the pack and the Git blobs. Only repository-authored synthetic showcases are supported.
 
-Use Node with `node:sqlite`, Pi, and the pinned pi-agents package. Generation uses loopback Ollama with the Pi default Qwen model and Clef product guards. npm setup uses the local cache. Start with an owner-only directory outside the checkout. Keep all generated files, including prompts, receipts, verdicts, scorecards and journals, in private storage.
+Use Node with `node:sqlite`, Pi, and the pinned pi-agents package. Generation uses loopback Ollama with the Pi default Qwen model and Clef product guards. npm setup uses the local cache. Start with an owner-only directory outside the checkout. Keep prompts, receipts, verdicts, scorecards and journals in private storage. The root and paths below it must be canonical. Use owner-only permissions for evidence directories and files, typically `0700` and `0600`. Apply those permissions to copies of older evidence before reuse. The adapter rejects symlinked directories and linked evidence files and atomically replaces its packet, receipt and scorecard outputs.
 
 ```sh
 evaluator=/path/to/authorized/evaluator
 fixture_revision=$approved_fixture_commit
-evidence=$(mktemp -d)
+evidence=$(cd "$(mktemp -d)" && pwd -P)
 run=$(node -p "new Date().toISOString().replace(/[:.]/g, '-')")
 case_id=contract-review
 

@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, rmdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
-import { deliverableForJudge, diligenceRecord, fullRevision, json, loadHarness, markdownPacket, roomFile, save, stageName, text } from './interop.mjs';
-import { drive, model, modelInfo, setup } from './runtime.mjs';
+import { deliverableForJudge, diligenceRecord, fullRevision, loadHarness, markdownPacket, roomFile, stageName, text } from './interop.mjs';
+import { drive, model, modelInfo, setup, verifyJournalFiles } from './runtime.mjs';
+import { evidenceChild, openEvidence } from './evidence.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const lock = '/tmp/orchestratorai-legal-ollama.lock';
@@ -35,17 +36,9 @@ if (extra.length || !options.evaluator || !fullRevision.test(fixtureRevision) ||
   throw new Error('Usage: run.mjs check|generate|prepare|replay --evaluator=REPO --fixture-revision=SHA ' +
     '[--evidence=PRIVATE_DIR --run=UTC-ID --case=WORKFLOW] [--judge-model=ID --scorer-revision=SHA]');
 }
-const evidenceRoot = command === 'check' ? '' : await realpath(options.evidence);
-if (evidenceRoot) {
-  const workspace = await realpath(root);
-  const info = await stat(evidenceRoot);
-  if (evidenceRoot === workspace || evidenceRoot.startsWith(workspace + path.sep) ||
-      !info.isDirectory() || (info.mode & 0o077) || info.uid !== process.getuid()) {
-    throw new Error('Use a private owner-only evidence directory outside the Pi worktree');
-  }
-}
-const run = path.join(evidenceRoot, options.run ?? '');
-const work = path.join(run, options.case ?? '');
+// Keep SQLite sidecars and delegated outputs private as well as the files written here.
+process.umask(0o077);
+const evidence = command === 'check' ? null : await openEvidence(options.evidence, await realpath(root));
 const harnessDir = await mkdtemp(path.join(os.tmpdir(), 'pi-legal-harness-'));
 const shared = await loadHarness(options.evaluator, { fixtureRevision, scorerRevision }, harnessDir)
   .finally(() => rm(harnessDir, { recursive: true, force: true }));
@@ -63,11 +56,15 @@ if (options['reuse-parent'] && (options['inline-term-sheet'] || options['reuse-p
   throw new Error('Use a distinct completed-parent run ID without --inline-term-sheet');
 }
 
-const recordFile = path.join(work, 'record.json');
-const promptFile = path.join(work, 'judge-prompt.txt');
-const judgeFile = path.join(work, 'judge.json');
-const proofFile = path.join(work, 'input-proof.json');
-const scoreFile = path.join(work, `replay-${scorerRevision}.json`);
+const run = evidence && evidenceChild(evidence.root, options.run);
+const work = run && evidenceChild(run, fixture.workflow);
+const writeJson = (file, value) => evidence.write(file, JSON.stringify(value, null, 2) + '\n');
+
+const recordFile = path.join(work ?? '', 'record.json');
+const promptFile = path.join(work ?? '', 'judge-prompt.txt');
+const judgeFile = path.join(work ?? '', 'judge.json');
+const proofFile = path.join(work ?? '', 'input-proof.json');
+const scoreFile = path.join(work ?? '', `replay-${scorerRevision}.json`);
 
 function step(runRecord, label) {
   const event = runRecord.steps.findLast((item) => item.type === 'node_completed' && item.label === label);
@@ -88,8 +85,8 @@ async function stageInput(runtime) {
   const files = fixture.workflow === 'contract-review'
     ? [[target, markdownPacket(sources)]]
     : sources.map((source, index) => [`room/${roomFile(source, index)}`, source.content]);
-  if (target === 'room') await mkdir(path.join(runtime.project, target));
-  for (const [file, content] of files) await writeFile(path.join(runtime.project, file), content, { mode: 0o600 });
+  if (target === 'room') await evidence.createDirectory(path.join(runtime.project, target));
+  for (const [file, content] of files) await evidence.write(evidenceChild(runtime.project, file), content);
   return { target, files };
 }
 
@@ -108,7 +105,7 @@ function params(target, workflow) {
 async function verifyInputs(runtime, { files, target }, caseRuns) {
   const receipts = [];
   for (const [file, expected] of files) {
-    const actual = await readFile(path.join(runtime.project, file));
+    const actual = await evidence.read(evidenceChild(runtime.project, file));
     if (!actual.equals(Buffer.from(expected))) throw new Error(`Staged input changed: ${file}`);
     receipts.push({ file, sha256: shared.sha256(actual) });
   }
@@ -132,8 +129,8 @@ function sourceReceipt() {
 
 async function loadReusableParent(runId, inputs) {
   if (!runPattern.test(runId)) throw new Error('Invalid prior run ID');
-  const prior = path.join(evidenceRoot, runId, 'deal-memo');
-  const bytes = await readFile(path.join(prior, 'record.json'));
+  const prior = evidenceChild(evidence.root, `${runId}/deal-memo`);
+  const bytes = await evidence.read(path.join(prior, 'record.json'));
   const record = JSON.parse(bytes);
   const [parent] = record.runs;
   if (record.run_id !== runId || (record.fixture_revision ?? record.local_revision) !== fixtureRevision || record.workflow !== 'deal-memo' ||
@@ -141,7 +138,7 @@ async function loadReusableParent(runId, inputs) {
     throw new Error('Previous run has no completed pinned Deal Memo parent');
   }
   const project = path.join(prior, 'project');
-  verifySavedRun(project, parent);
+  await verifySavedRun(project, parent);
   await verifyInputs({ project }, inputs, [parent]);
   return { parent, reference: { run_id: runId, commit_sha: record.commit_sha,
     record_sha256: shared.sha256(bytes), runtime: record.runtime } };
@@ -150,12 +147,12 @@ async function loadReusableParent(runId, inputs) {
 async function generate() {
   if (text(root, ['status', '--porcelain', '--untracked-files=normal'])) throw new Error('Commit Pi benchmark and workflow code before generation');
   const revision = text(root, ['rev-parse', 'HEAD']);
-  await mkdir(run, { recursive: true, mode: 0o700 });
-  await mkdir(work, { mode: 0o700 });
+  await evidence.createDirectory(run, { reuse: true });
+  await evidence.createDirectory(work);
   const record = { stack: 'pi', run_id: options.run, workflow: fixture.workflow, showcase_case: fixture.showcase_case,
     commit_sha: revision, fixture_revision: fixtureRevision, status: 'failed', error: null, input: null, runs: [] };
   try {
-    const runtime = await setup(root, revision, work, { inlineSourceBytes, memoThinkingOff });
+    const runtime = await setup(root, revision, evidence, work, { inlineSourceBytes, memoThinkingOff });
     const inputs = await stageInput(runtime);
     record.runtime = { node: process.version, platform: os.platform(), arch: os.arch(), host_model: os.cpus()[0]?.model,
       os_release: os.release(), pi: execFileSync('pi', ['--version'], { encoding: 'utf8' }).trim(),
@@ -174,20 +171,20 @@ async function generate() {
         record.reused_parent = previous.reference;
       } else {
         console.log(`Starting ${phase} on ${model}`);
-        record.runs.push(await drive(runtime, first, params(inputs.target, first), work, timeout * 1000, abort.signal));
+        record.runs.push(await drive(runtime, first, params(inputs.target, first), evidence, work, timeout * 1000, abort.signal));
       }
-      await save(recordFile, record);
+      await writeJson(recordFile, record);
       record.input = await verifyInputs(runtime, inputs, record.runs);
       if (record.runs[0].status !== 'completed') throw new Error(record.runs[0].error ?? 'Input workflow failed');
       if (phase === 'memo-parent') {
         const memoTarget = 'completed-diligence.md';
         const content = diligenceRecord(finalDraft(record.runs[0]));
         const file = path.join(runtime.project, memoTarget);
-        await writeFile(file, content, { mode: 0o600 });
+        await evidence.write(file, content);
         console.log(`Starting deal-memo on ${model}`);
-        const memo = await drive(runtime, 'deal-memo', params(memoTarget, 'deal-memo'), work, timeout * 1000, abort.signal);
+        const memo = await drive(runtime, 'deal-memo', params(memoTarget, 'deal-memo'), evidence, work, timeout * 1000, abort.signal);
         record.runs.push(memo);
-        if (memo.params.target !== memoTarget || !(await readFile(file)).equals(Buffer.from(content))) {
+        if (memo.params.target !== memoTarget || !(await evidence.read(file)).equals(Buffer.from(content))) {
           throw new Error('Deal Memo input did not match the completed diligence report');
         }
         record.input.memo_handoff = { parent_run_id: record.runs[0].id, child_run_id: memo.id, file: memoTarget,
@@ -202,13 +199,15 @@ async function generate() {
   } catch (error) {
     record.error = error.message;
   }
-  await save(recordFile, record);
+  await writeJson(recordFile, record);
   console.log(`${fixture.workflow}: ${record.status}${record.error ? ' — ' + record.error : ''}`);
   if (record.status !== 'completed') process.exitCode = 1;
 }
 
-function verifySavedRun(project, phase) {
-  const db = new DatabaseSync(path.join(project, 'data/orchestrator.sqlite'), { readOnly: true });
+async function verifySavedRun(project, phase) {
+  const dbPath = path.join(project, 'data/orchestrator.sqlite');
+  await verifyJournalFiles(evidence, dbPath);
+  const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const row = db.prepare('SELECT workflow, params_json, status, result_markdown FROM runs WHERE id = ?').get(phase.id);
     const label = phase.workflow === 'contract-review' ? 'summary-generation' : 'report';
@@ -225,9 +224,9 @@ function verifySavedRun(project, phase) {
 }
 
 async function verifyJournal(record) {
-  const project = path.join(work, 'project');
+  const project = path.join(work ?? '', 'project');
   const localRuns = record.reused_parent ? record.runs.slice(1) : record.runs;
-  for (const phase of localRuns) verifySavedRun(project, phase);
+  for (const phase of localRuns) await verifySavedRun(project, phase);
   if (record.reused_parent) {
     const inputs = { target: 'room', files: sources.map((source, index) => [`room/${roomFile(source, index)}`, source.content]) };
     const previous = await loadReusableParent(record.reused_parent.run_id, inputs);
@@ -239,15 +238,14 @@ async function verifyJournal(record) {
   }
   const signedFiles = [...record.input.adapter_files, record.input.memo_handoff].filter(Boolean);
   for (const { file, sha256 } of signedFiles) {
-    const target = path.resolve(project, file);
-    if (!target.startsWith(project + path.sep) || shared.sha256(await readFile(target)) !== sha256) {
+    if (shared.sha256(await evidence.read(evidenceChild(project, file))) !== sha256) {
       throw new Error('Staged Pi input differs from the generation receipt');
     }
   }
 }
 
 async function evaluate() {
-  const raw = await readFile(recordFile);
+  const raw = await evidence.read(recordFile);
   const record = JSON.parse(raw);
   if (record.status !== 'completed' || record.workflow !== fixture.workflow || record.showcase_case !== fixture.showcase_case ||
       (record.fixture_revision ?? record.local_revision) !== fixtureRevision || record.run_id !== options.run) throw new Error('No verified completed parity record');
@@ -262,19 +260,21 @@ async function evaluate() {
   const proof = { record_sha256: shared.sha256(raw), prompt_sha256: shared.sha256(prompt),
     documents: record.input.documents };
   if (command === 'prepare') {
-    await save(proofFile, proof);
-    await writeFile(promptFile, prompt, { mode: 0o600 });
+    await evidence.file(proofFile, true);
+    await evidence.file(promptFile, true);
+    await writeJson(proofFile, proof);
+    await evidence.write(promptFile, prompt);
     console.log(`Review ${promptFile}\nSHA-256 ${proof.prompt_sha256}`);
     return;
   }
-  const saved = await json(proofFile);
+  const saved = JSON.parse(await evidence.read(proofFile));
   if (saved.record_sha256 !== proof.record_sha256 || saved.prompt_sha256 !== proof.prompt_sha256 ||
       JSON.stringify(saved.documents) !== JSON.stringify(documents) ||
-      shared.sha256(await readFile(promptFile)) !== proof.prompt_sha256) {
+      shared.sha256(await evidence.read(promptFile)) !== proof.prompt_sha256) {
     throw new Error('Reviewed prompt or generation record changed. Prepare again.');
   }
   const expectedJudge = options['judge-model'];
-  const judgeBytes = await readFile(judgeFile);
+  const judgeBytes = await evidence.read(judgeFile);
   const judge = JSON.parse(judgeBytes);
   if (judge.prompt_sha256 !== proof.prompt_sha256 || judge.envelope?.is_error ||
       !Object.hasOwn(judge.envelope?.modelUsage ?? {}, expectedJudge) ||
@@ -312,7 +312,7 @@ async function evaluate() {
     },
     ...shared.grade({ report, issues: fixture.issues, sources }, judge.envelope.structured_output),
   };
-  await save(scoreFile, scorecard);
+  await writeJson(scoreFile, scorecard);
   console.log(scoreFile);
 }
 

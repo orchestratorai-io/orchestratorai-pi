@@ -20,11 +20,12 @@ const allowedGates = {
   'deal-memo': ['Deal memo ready for partner review'],
 };
 
-export async function setup(root, revision, work, { inlineSourceBytes, memoThinkingOff }) {
+export async function setup(root, revision, evidence, work, { inlineSourceBytes, memoThinkingOff }) {
   const project = path.join(work, 'project');
   const agent = path.join(work, 'agent');
-  await mkdir(project, { recursive: true, mode: 0o700 });
-  await mkdir(agent, { mode: 0o700 });
+  await evidence.createDirectory(project);
+  await evidence.createDirectory(agent);
+  await evidence.createDirectory(path.join(project, 'data'));
   execFileSync('tar', ['-xf', '-'], { cwd: project, input: git(root, ['archive', revision, '.pi']) });
   if (inlineSourceBytes) {
     // The native source hook already inlines smaller files. Opt in to the
@@ -117,7 +118,7 @@ function reply(line) {
     ? JSON.parse(message.content) : undefined;
 }
 
-async function sessionMetrics(events, project) {
+async function sessionMetrics(events, project, evidence) {
   const paths = [...new Set(events.filter(({ type }) => type === 'node_session').map(({ detail }) => detail))];
   const requests = [];
   let availableSessions = 0;
@@ -126,7 +127,7 @@ async function sessionMetrics(events, project) {
     const absolute = path.resolve(project, file);
     if (!absolute.startsWith(project + path.sep)) throw new Error('Delegated session escaped the isolated project');
     let contents;
-    try { contents = await readFile(absolute, 'utf8'); }
+    try { contents = (await evidence.read(absolute)).toString('utf8'); }
     catch (error) { if (error.code !== 'ENOENT') throw error; continue; }
     availableSessions++;
     for (const line of contents.trim().split('\n')) {
@@ -145,14 +146,23 @@ async function sessionMetrics(events, project) {
     peak_input_tokens: inputCounts.length ? Math.max(...inputCounts) : null };
 }
 
-export async function drive(runtime, workflow, params, evidence, timeoutMs, signal) {
+export async function verifyJournalFiles(evidence, dbPath, { allowMissing = false } = {}) {
+  await evidence.file(dbPath, allowMissing);
+  for (const suffix of ['-wal', '-shm', '-journal']) await evidence.file(dbPath + suffix, true);
+}
+
+export async function drive(runtime, workflow, params, evidence, work, timeoutMs, signal) {
   const id = randomUUID();
   const { project, agent, dbPath } = runtime;
   const env = { ...npmEnv, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: '1', ORCHESTRATORAI_CONSOLE: '1',
     DECISION_BASE_URL: ollama, DECISION_MODEL: guardModel };
+  await evidence.directory(work);
+  await evidence.directory(agent);
+  await verifyJournalFiles(evidence, dbPath, { allowMissing: true });
+  const log = createWriteStream(path.join(work, `${id}.stderr.log`), { flags: 'wx', mode: 0o600 });
+  await new Promise((resolve, reject) => log.once('open', resolve).once('error', reject));
   const child = spawn('pi', ['--mode', 'rpc', '--approve', '--no-session', '--provider', 'ollama', '--model', model],
     { cwd: project, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  const log = createWriteStream(path.join(evidence, `${id}.stderr.log`), { mode: 0o600 });
   child.stderr.pipe(log);
   child.stdin.on('error', () => {});
   const lines = readline.createInterface({ input: child.stdout });
@@ -169,6 +179,7 @@ export async function drive(runtime, workflow, params, evidence, timeoutMs, sign
     send(child, 'ping', 'ping', {});
     while (!ping && !exited && !launchError && Date.now() - started < 30_000 && !signal.aborted) await delay(100);
     if (!ping?.ok || ping.store !== dbPath) throw new Error(launchError || 'Pi RPC did not confirm the isolated store');
+    await verifyJournalFiles(evidence, dbPath);
     db = new DatabaseSync(dbPath);
     db.exec('PRAGMA busy_timeout = 5000');
     const getRun = db.prepare('SELECT * FROM runs WHERE id = ?');
@@ -205,7 +216,7 @@ export async function drive(runtime, workflow, params, evidence, timeoutMs, sign
   const checkpoints = db?.prepare('SELECT id, kind, title, status, requested_at, decided_at FROM checkpoints WHERE run_id = ? ORDER BY requested_at').all(id) ?? [];
   const guards = db?.prepare('SELECT rubric, decision, model, input_tokens FROM evaluations WHERE run_id = ? ORDER BY at').all(id) ?? [];
   db?.close();
-  const metrics = await sessionMetrics(events, project);
+  const metrics = await sessionMetrics(events, project, evidence);
   return {
     workflow, id, params, status: launchError ? 'failed' : row.status, error: launchError ?? row.error,
     started_at: row?.started_at ?? new Date(started).toISOString(),
