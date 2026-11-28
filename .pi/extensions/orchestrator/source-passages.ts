@@ -1,14 +1,19 @@
-import { lstat, opendir } from "node:fs/promises";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Source } from "./follow-up-sources.ts";
+import type { RunStore } from "./store.ts";
 import { inlineText } from "./require-source.ts";
+import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
-const HEADING = "## Verified source passages";
-const GAP = "Source gap: No verified verbatim passages were available in the bounded source set.";
-const PARTIAL = "Source gap: Additional files or passages exceeded the scan limits.";
+const HEADING = "## Source excerpts (mechanically attached)";
+const LEGACY_HEADING = "## Verified source passages";
+const CONTEXT = "Room excerpts for context only. Claim support is identified in the report’s citations.";
+const GAP = "Source gap: No verbatim excerpts could be established from the pinned diligence sources.";
+const PARTIAL = "Source gap: Additional files or passages were omitted by the source scan limits.";
 const MAX_FILES = 32;
 const MAX_PASSAGES = 4;
 const MAX_PASSAGE_LENGTH = 300;
+const MAX_FILE_BYTES = 32 * 1024;
 
 export function quotedLines(text: string): string[] {
   let fence: string | undefined;
@@ -27,81 +32,73 @@ export function quotedLines(text: string): string[] {
   return passages;
 }
 
-async function collect(dir: string): Promise<string> {
+export function sourcePassages(sources: Source[]): string {
+  const docs = sources.filter(({ document, reason }) =>
+    reason !== "hidden entry or folder README" && !path.basename(document).startsWith("."));
+  docs.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0);
   const lines: string[] = [];
-  let partial = false;
-  try {
-    if (!(await lstat(dir)).isDirectory()) return GAP;
-    let count = 0;
-    const directory = await opendir(dir);
-    for await (const entry of directory) {
-      if (++count > MAX_FILES) { partial = true; break; }
-      if (entry.name.startsWith(".") || /^readme\./i.test(entry.name)) continue;
-      if (!entry.isFile() || !/^[^\r\n]+\.(?:md|markdown|txt|text)$/i.test(entry.name)) {
+  let partial = docs.length > MAX_FILES;
+  for (const { document, text, sha256, state } of docs.slice(0, MAX_FILES)) {
+    if (state !== "searched" || !sha256 ||
+        !/^[^\r\n]{1,160}$/u.test(document) || !/\.(?:md|markdown|txt|text)$/iu.test(document) || Buffer.byteLength(text) > MAX_FILE_BYTES) {
+      partial = true;
+      continue;
+    }
+    for (const quote of quotedLines(text)) {
+      if (quote.length > MAX_PASSAGE_LENGTH || lines.length >= MAX_PASSAGES) {
         partial = true;
         continue;
       }
-      const text = await inlineText(path.join(dir, entry.name), 32 * 1024);
-      if (text === undefined) { partial = true; continue; }
-      for (const quote of quotedLines(text)) {
-        if (quote.length > MAX_PASSAGE_LENGTH || lines.length >= MAX_PASSAGES) {
-          partial = true;
-          continue;
-        }
-        lines.push(`Source: ${entry.name}\n\n> ${quote}`);
-      }
+      lines.push(`Source: ${document} (SHA-256 ${sha256})\n\n> ${quote}`);
     }
-  } catch {
-    partial = true;
   }
   return [...(lines.length ? lines : [GAP]), ...(partial ? [PARTIAL] : [])].join("\n\n");
 }
 
-export function carriedPassages(report: string): string {
-  const lines = report.split(/\r?\n/);
-  const heading = lines.lastIndexOf(HEADING);
-  if (heading === -1) return GAP;
-  const end = lines.findIndex((line, i) => i > heading && /^#{1,2}\s/.test(line));
-  const block = lines.slice(heading + 1, end === -1 ? undefined : end).join("\n").replace(/^\n+|\n+$/g, "");
-  // Accept only the bounded evidence format written by the diligence step.
-  const parts = block.split(/\n\n(?=Source: |Source gap: )/);
-  if (parts.length > MAX_PASSAGES + 2 || parts.some((part) =>
-    part !== GAP && part !== PARTIAL &&
-    !/^Source: [^\r\n]{1,255}\n\n> \S[^\r\n]{0,299}$/.test(part))) return GAP;
-  return block;
+/** Rebuild excerpts from pinned bytes. The selected handoff cannot supply its own evidence. */
+async function contextForMemo(file: string, store: RunStore): Promise<string> {
+  const report = await inlineText(file, 64 * 1024);
+  return report === undefined ? GAP : sourcePassages(store.diligenceSourcesForReport(report));
 }
 
 export function attachPassages(report: string, block: string): string {
-  // Give the mechanically attached section sole ownership of this heading.
   const lines = report.trimEnd().split(/\r?\n/);
   let inEvidence = false;
   const retained = lines.filter((line) => {
-    if (/^#{1,2}\s/.test(line)) inEvidence = line === HEADING;
+    if (/^#{1,2}\s/.test(line)) inEvidence = line === HEADING || line === LEGACY_HEADING;
     return !inEvidence;
   });
-  return `${retained.join("\n").trimEnd()}\n\n${HEADING}\n\n${block}`;
+  return `${retained.join("\n").trimEnd()}\n\n${HEADING}\n\n${CONTEXT}\n\n${block}`;
 }
 
-export function registerSourcePassages(pi: ExtensionAPI): void {
-  let block: string | undefined;
-  let limit: number | undefined;
-  pi.on("before_agent_start", async ({ prompt }, ctx) => {
-    const room = /^Diligence evidence: ([^\r\n]+)\r?\nPreserve source passages\.\r?\n/.exec(prompt)?.[1];
-    if (room) block = await collect(path.resolve(ctx.cwd, room));
+export function registerSourcePassages(pi: ExtensionAPI, getStore: (cwd: string) => RunStore | undefined): void {
+  let task: { file?: string; limit: number } | undefined;
+  pi.on("session_shutdown", () => { task = undefined; });
+  pi.on("before_agent_start", ({ prompt }) => {
+    if (prompt === RESULT_RECOVERY_PROMPT) return;
+    task = undefined;
+    const diligence = /^Diligence evidence: [^\r\n]+\r?\nPreserve source passages\.\r?\n/.test(prompt);
     const memo = /^Carry source passages: ([^\r\n]+)\r?\n(Assemble|Produce) /.exec(prompt);
-    if (memo) {
-      const file = await inlineText(path.resolve(ctx.cwd, memo[1]), 64 * 1024);
-      block = file === undefined ? GAP : carriedPassages(file);
-      limit = memo[2] === "Assemble" ? 13000 : 15000;
-    }
+    if (diligence || memo) task = { file: memo?.[1], limit: memo?.[2] === "Assemble" ? 13000 : 15000 };
   });
-  pi.on("tool_call", (event) => {
-    if (!block || event.toolName !== "pi_agents_submit_result" || typeof event.input.result !== "string") return;
+  pi.on("tool_call", async (event, ctx) => {
+    if (!task || event.toolName !== "pi_agents_submit_result" || typeof event.input.result !== "string") return;
+    const { file, limit } = task;
+    let block = GAP;
+    try {
+      // The native child session may not yet have been bound when its prompt starts.
+      // Resolve provenance at submission, including any source changes during drafting.
+      const store = getStore(ctx.cwd);
+      const session = ctx.sessionManager.getSessionFile();
+      if (store && file) block = await contextForMemo(path.resolve(ctx.cwd, file), store);
+      else if (store && session) block = sourcePassages(store.diligenceSourcesForSession(session));
+    } catch {
+      // Legacy, unlinked and drifted records cannot establish source provenance.
+    }
     const result = attachPassages(event.input.result, block);
-    // Pi has already validated the args before this hook. Keep the same
-    // size contract after appending the verified evidence.
-    if (limit !== undefined && result.length > limit) {
-      return { block: true, reason: "Shorten the memo body to leave room for the verified source passages." };
+    // Overrides run after Pi's built-in validation, so reapply the report contract.
+    if (result.length > limit) {
+      return { block: true, reason: "Shorten the report body to leave room for the source excerpts." };
     }
     event.input.result = result;
   });

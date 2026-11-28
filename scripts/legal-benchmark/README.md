@@ -35,6 +35,11 @@ Use a clean Pi checkout and a fresh run ID for each attempt. The runner archives
 
 A fresh Deal Memo attempt can opt in to `--inline-term-sheet` to attach the full verified extract through the existing source hook, up to 32 KiB. With a completed parent, use `--reuse-parent=UTC-ID` to verify and reuse that parent from the evidence directory. A separate `--memo-thinking-off` option disables thinking in the five parallel section drafters. Report these as recovery settings. A reused parent's runtime plus the child runtime excludes the gap between attempts. Default and recovery runs can differ in both quality and time. Keep failed attempts in the private evidence.
 
+For new generations the record pins a judge-report projection that removes the
+mechanically attached source-context section before the judge and shared grader see the report.
+The product export and journal retain the excerpts. Archived records without a projection pin
+retain their original projection and scorecard fields.
+
 ## Replay
 
 Review each prepared packet and approve its exact digest through the authorized judging flow. Replay consumes that flow’s saved `judge.json` and requires the exact expected judge model ID. The command checks the canonical source text, saved record and rebuilt prompt against the receipt. The saved verdict must identify the same prompt and model. Historical records can replay from a scratch copy with the record, receipt, prompt and verdict. Preparing a new packet also requires the completed SQLite journal.
@@ -48,6 +53,6 @@ node scripts/legal-benchmark/run.mjs replay \
 To apply a shared scorer correction, add `--scorer-revision="$corrected_scorer_commit"` while keeping the fixture pin and saved verdict the same. Each scorer writes a separate `replay-<scorer-commit>.json`. The output records both pins and the scorer digest. Compare both stacks only under the same scoring revision. An offline replay verifies the saved evidence and calculation. A single accepted generation per case establishes a baseline on synthetic material. The benchmark does not establish repeatability or attorney calibration.
 
 ```sh
-node --test scripts/legal-benchmark/interop.test.mjs
+node --test scripts/legal-benchmark/*.test.mjs
 npm test --prefix .pi/extensions/orchestrator
 ```

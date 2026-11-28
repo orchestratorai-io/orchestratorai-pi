@@ -32,7 +32,7 @@ doc: |-
   ```orchestrator-guards
   step: report
   checks:
-    - { guard: citations, record: ["{params.target}"], skip: [Limitations, Change log, Quality guards] }
+    - { guard: citations, record: ["{params.target}"], skip: [Limitations, Change log, Quality guards, Source excerpts (mechanically attached)] }
     - { guard: severity }
   ```
 flow:

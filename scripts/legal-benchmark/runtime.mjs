@@ -175,6 +175,8 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
     if (response?.op === 'start') start = response;
   });
   const started = Date.now();
+  const isTerminal = (state) => state && ['completed', 'failed', 'stopped'].includes(state.status);
+  let getRun, deadlineOrExitError;
   try {
     send(child, 'ping', 'ping', {});
     while (!ping && !exited && !launchError && Date.now() - started < 30_000 && !signal.aborted) await delay(100);
@@ -182,13 +184,13 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
     await verifyJournalFiles(evidence, dbPath);
     db = new DatabaseSync(dbPath);
     db.exec('PRAGMA busy_timeout = 5000');
-    const getRun = db.prepare('SELECT * FROM runs WHERE id = ?');
+    getRun = db.prepare('SELECT * FROM runs WHERE id = ?');
     const pending = db.prepare("SELECT id, title FROM checkpoints WHERE run_id = ? AND kind = 'gate' AND status = 'pending'");
     const approve = db.prepare("UPDATE checkpoints SET status = 'approved', decision_comment = ?, decided_at = ? WHERE id = ? AND status = 'pending'");
     send(child, id, 'start', { runId: id, workflow, model, params, sourceDocument: params.target });
     while (!exited && !signal.aborted && Date.now() - started <= timeoutMs) {
       row = getRun.get(id);
-      if (row && ['completed', 'failed', 'stopped'].includes(row.status)) break;
+      if (isTerminal(row)) break;
       if (start?.ok === false) throw new Error(start.error);
       for (const gate of pending.all(id)) {
         if (!allowedGates[workflow].includes(gate.title)) throw new Error(`Unexpected benchmark gate: ${gate.title}`);
@@ -196,8 +198,10 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
       }
       await delay(400);
     }
-    if (!row || !['completed', 'failed', 'stopped'].includes(row.status)) {
-      throw new Error(exited ? 'Pi exited before a terminal journal state' : signal.aborted ? 'Interrupted' : 'Workflow deadline exceeded');
+    row = getRun.get(id);
+    if (!isTerminal(row)) {
+      if (signal.aborted) throw new Error('Interrupted');
+      deadlineOrExitError = exited ? 'Pi exited before a terminal journal state' : 'Workflow deadline exceeded';
     }
   } catch (error) {
     launchError = error.message;
@@ -212,6 +216,10 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
     }
     lines.close();
   }
+  // The journal can commit between the final poll and process exit. The
+  // isolated process group is now closed, so this snapshot is final.
+  if (getRun) row = getRun.get(id);
+  if (deadlineOrExitError && !isTerminal(row)) launchError = deadlineOrExitError;
   const events = db?.prepare('SELECT * FROM run_events WHERE run_id = ? ORDER BY seq').all(id) ?? [];
   const checkpoints = db?.prepare('SELECT id, kind, title, status, requested_at, decided_at FROM checkpoints WHERE run_id = ? ORDER BY requested_at').all(id) ?? [];
   const guards = db?.prepare('SELECT rubric, decision, model, input_tokens FROM evaluations WHERE run_id = ? ORDER BY at').all(id) ?? [];
@@ -219,11 +227,12 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
   const metrics = await sessionMetrics(events, project, evidence);
   return {
     workflow, id, params, status: launchError ? 'failed' : row.status, error: launchError ?? row.error,
+    journal_status: row?.status ?? null,
     started_at: row?.started_at ?? new Date(started).toISOString(),
     completed_at: row?.completed_at ?? new Date().toISOString(),
     wall_time_sec: row?.started_at && row.completed_at
       ? (Date.parse(row.completed_at) - Date.parse(row.started_at)) / 1000 : (Date.now() - started) / 1000,
     report: row?.result_markdown ?? null, checkpoints, guards, metrics,
-    steps: events.filter(({ type }) => ['node_completed', 'node_failed', 'node_model', 'gate_skipped', 'report_guard'].includes(type)),
+    steps: events.filter(({ type }) => ['node_completed', 'node_failed', 'node_model', 'gate_skipped', 'report_guard', 'submitted_via_prose_adapter'].includes(type)),
   };
 }

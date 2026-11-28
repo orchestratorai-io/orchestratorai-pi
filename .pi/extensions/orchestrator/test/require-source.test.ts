@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { RESULT_RECOVERY_PROMPT } from "../submission-recovery.ts";
 import { registerRequiredSource } from "../require-source.ts";
 
 test("a source-bound child sees small inputs inline and must read larger inputs before submitting", async (t) => {
@@ -24,8 +25,11 @@ test("a source-bound child sees small inputs inline and must read larger inputs 
   assert.equal(submit(result).block, true);
   read({ ...source, isError: true }, { cwd });
   read({ ...source, input: { path: "records/summary.md" } }, { cwd });
-  await start({ prompt: "Your previous turn did not submit a result." }, { cwd });
+  await start({ prompt: RESULT_RECOVERY_PROMPT }, { cwd });
   assert.equal(submit(result).block, true, "a recovery prompt cannot bypass the requirement");
+  await start({ prompt: "Unrelated task." }, { cwd });
+  assert.equal(submit(result), undefined, "a new task does not inherit the source requirement");
+  await start({ prompt: "Required source: records/contract.md\nAnalyse the agreement." }, { cwd });
   assert.equal(submit({ ...result, input: { error: { reason: "unreadable" } } }), undefined);
   read({ ...source, input: { path: path.join(cwd, "records", "contract.md") } }, { cwd });
   assert.equal(submit(result), undefined);

@@ -30,7 +30,7 @@ doc: |-
   ```orchestrator-guards
   step: report
   checks:
-    - { guard: citations, record: ["{params.target}"], skip: [Limitations, Reviewer decisions, Quality guards] }
+    - { guard: citations, record: ["{params.target}"], skip: [Limitations, Reviewer decisions, Quality guards, Source excerpts (mechanically attached)] }
     - { guard: severity }
   ```
 flow:
@@ -224,6 +224,7 @@ flow:
         {matrix}
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+      json: { type: string, maxLength: 15000, pattern: '^# Due diligence - [^\r\n]+\r?\n\s*\S' }
       as: draft
 
     # Quality guards (see the orchestrator-guards block in doc): Clef checks the finished report,

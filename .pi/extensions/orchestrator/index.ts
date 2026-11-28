@@ -128,8 +128,8 @@ export default function orchestrator(pi: any) {
   if (process.env.PI_AGENTS_DEPTH) {
     registerRequiredSource(pi);
     registerDiligenceEvidence(pi);
-    registerDealMemoResult(pi);
-    registerSourcePassages(pi);
+    registerDealMemoResult(pi, (session) => rt.store?.recordAdaptedSubmission(session));
+    registerSourcePassages(pi, openStore);
   }
 
   function openStore(cwd: string): RunStore {

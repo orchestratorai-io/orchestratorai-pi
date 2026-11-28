@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
-import { deliverableForJudge, diligenceRecord, fullRevision, loadHarness, markdownPacket, roomFile, stageName, text } from './interop.mjs';
+import { currentReportProjection, deliverableForJudge, diligenceRecord, fullRevision, loadHarness, markdownPacket, roomFile, stageName, text } from './interop.mjs';
 import { drive, model, modelInfo, setup, verifyJournalFiles } from './runtime.mjs';
 import { evidenceChild, openEvidence } from './evidence.mjs';
 
@@ -150,7 +150,7 @@ async function generate() {
   await evidence.createDirectory(run, { reuse: true });
   await evidence.createDirectory(work);
   const record = { stack: 'pi', run_id: options.run, workflow: fixture.workflow, showcase_case: fixture.showcase_case,
-    commit_sha: revision, fixture_revision: fixtureRevision, status: 'failed', error: null, input: null, runs: [] };
+    commit_sha: revision, fixture_revision: fixtureRevision, status: 'failed', error: null, input: null, runs: [], report_projection: currentReportProjection };
   try {
     const runtime = await setup(root, revision, evidence, work, { inlineSourceBytes, memoThinkingOff });
     const inputs = await stageInput(runtime);
@@ -251,7 +251,7 @@ async function evaluate() {
       (record.fixture_revision ?? record.local_revision) !== fixtureRevision || record.run_id !== options.run) throw new Error('No verified completed parity record');
   const final = record.runs.at(-1);
   if (command !== 'replay') await verifyJournal(record);
-  const report = shared.blindReport(deliverableForJudge(finalDraft(final)));
+  const report = shared.blindReport(deliverableForJudge(finalDraft(final), record.report_projection));
   const prompt = shared.buildPrompt({ fixture, sources, report });
   const documents = sourceReceipt();
   if (JSON.stringify(record.input?.documents) !== JSON.stringify(documents)) {
@@ -293,7 +293,7 @@ async function evaluate() {
     model: [...new Set(modeled)], wall_time_sec: wallTime, peak_input_tokens: peak || null, judge_model: expectedJudge,
     run_id: record.run_id, showcase_case: record.showcase_case, generation_status: record.status,
     provenance: {
-      runtime: record.runtime, fixture_revision: fixtureRevision, scorer_revision: scorerRevision,
+      runtime: record.runtime, ...(record.report_projection && { report_projection: record.report_projection }), fixture_revision: fixtureRevision, scorer_revision: scorerRevision,
       pack_version: shared.pack.version,
       pack_sha256: shared.sha256(shared.packBytes), rubric_sha256: shared.sha256(shared.rule),
       judge_schema_sha256: shared.sha256(shared.schema), source_adapter_sha256: shared.sourceAdapterSha,

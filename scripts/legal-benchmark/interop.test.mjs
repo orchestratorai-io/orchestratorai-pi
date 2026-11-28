@@ -8,7 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { evidenceChild, openEvidence } from './evidence.mjs';
-import { deliverableForJudge, diligenceRecord, loadHarness, markdownPacket, roomFile } from './interop.mjs';
+import { currentReportProjection, deliverableForJudge, diligenceRecord, loadHarness, markdownPacket, roomFile } from './interop.mjs';
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 const writeJson = (file, value) => writeFile(file, JSON.stringify(value), { mode: 0o600 });
@@ -30,6 +30,17 @@ test('judge projection removes an automated checkpoint transcript', () => {
   const decisions = '## Reviewer decisions\nApproved by the synthetic benchmark runner. No substantive attorney direction.\n\n';
   const remainder = '## Limitations\nOnly one document was supplied.\n\n## Change log\nCorrected a cited date.';
   assert.equal(deliverableForJudge(summary + decisions + remainder), summary + remainder);
+});
+
+test('new judge packets exclude attached context while legacy projection is byte-for-byte unchanged', () => {
+  const claim = "# Memo\n\n## Findings\nThe contract says “Consent is required.”\n\n";
+  const legacy = "## Verified source passages\n\n> This archival line was included.\n\n";
+  const context = "## Source excerpts (mechanically attached)\n\n> This new line is context.\n\n";
+  const ending = "## Limitations\nA single contract was supplied.";
+  const report = claim + legacy + context + ending;
+  assert.equal(deliverableForJudge(report), report);
+  assert.equal(deliverableForJudge(report, currentReportProjection), claim + ending);
+  assert.throws(() => deliverableForJudge(report, 'unknown'), /Unknown report projection/);
 });
 
 async function fixtureHarness(context, workflow = 'contract-review') {

@@ -84,10 +84,14 @@ export function diligenceRecord(report) {
 
 export const stageName = (workflow) => workflow === 'deal-memo' ? 'memo-parent' : workflow;
 
+export const currentReportProjection = 'exclude-source-excerpts-v1';
+
 // These authored sections contain the synthetic checkpoint transcript. Keep
 // substantive findings and any genuinely substantive change log as written.
-export function deliverableForJudge(draft) {
+export function deliverableForJudge(draft, projection) {
+  if (projection !== undefined && projection !== currentReportProjection) throw new Error('Unknown report projection');
   return draft.split(/(?=^##[ \t])/mu).filter((section) =>
+    (projection === undefined || !/^## (?:Source excerpts \(mechanically attached\)|Verified source passages)[ \t]*(?:\r?\n|$)/iu.test(section)) &&
     !(/^## (?:Reviewer decisions|Change log)[ \t]*(?:\r?\n|$)/iu.test(section) &&
       /(?:approved by the synthetic benchmark runner|no substantive attorney direction)/iu.test(section))
   ).join('').replace(/Approved by the synthetic benchmark runner\. No substantive attorney direction\./gu,

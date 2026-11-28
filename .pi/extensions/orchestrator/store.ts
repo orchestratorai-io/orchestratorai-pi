@@ -745,6 +745,42 @@ export class RunStore {
 
   // -------------------------------------------------------------- events
 
+  /** Associate a validated child-side result with the exact node that owns its session. */
+  recordAdaptedSubmission(sessionFile: string): void {
+    this.db.prepare(
+      `INSERT INTO run_events (run_id, at, type, node_path, node_instance, label, summary)
+       SELECT run_id, ?, 'submitted_via_prose_adapter', node_path, node_instance, label,
+         'Validated Markdown submitted through the result tool'
+       FROM run_events WHERE type = 'node_session' AND detail = ?
+       ORDER BY seq DESC LIMIT 1`,
+    ).run(nowIso(), sessionFile);
+  }
+
+  diligenceSourcesForSession(sessionFile: string): ReturnType<typeof readPinnedSources> {
+    const match = this.db.prepare(
+      `SELECT runs.source_manifest_json FROM runs JOIN run_events ON runs.id = run_events.run_id
+       WHERE runs.workflow = 'due-diligence' AND run_events.type = 'node_session' AND run_events.detail = ?
+       ORDER BY run_events.seq DESC LIMIT 1`,
+    ).get(sessionFile) as Pick<RunRow, "source_manifest_json"> | undefined;
+    return readPinnedSources(this.projectDir, match?.source_manifest_json ?? null);
+  }
+
+  /** The file selected for Deal Memo must match a completed local diligence export or its journaled report step. */
+  diligenceSourcesForReport(report: string): ReturnType<typeof readPinnedSources> {
+    const draft = report.replace(/^# Completed diligence report\r?\n\r?\n/, "");
+    const match = this.db.prepare(
+      `SELECT runs.source_manifest_json FROM runs
+       WHERE runs.workflow = 'due-diligence' AND runs.status = 'completed' AND (
+         runs.result_markdown = ? OR EXISTS (
+           SELECT 1 FROM run_events WHERE run_events.run_id = runs.id AND type = 'node_completed'
+             AND label = 'report' AND detail = ?
+             AND seq = (SELECT MAX(seq) FROM run_events WHERE run_id = runs.id AND type = 'node_completed' AND label = 'report')
+         )
+       ) ORDER BY runs.completed_at DESC LIMIT 1`,
+    ).get(report, draft) as Pick<RunRow, "source_manifest_json"> | undefined;
+    return readPinnedSources(this.projectDir, match?.source_manifest_json ?? null);
+  }
+
   appendEvent(event: EventInsert): void {
     this.db
       .prepare(

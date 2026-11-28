@@ -1,6 +1,8 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { loadDocs, sections, splitSentences, type Doc } from "./guards.ts";
 
+import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
+
 const SERVICE = /\b(?:SLAs?|service[- ]levels?|service credits?|uptime)\b/i;
 const AVAILABILITY = /\bavailability\b/i;
 const VALUATION = /\b(?:409A|strike price|option grants?|options? (?:were )?granted|(?:updated|refreshed|stale|historical) valuation)\b/i;
@@ -99,7 +101,7 @@ export function registerDiligenceEvidence(pi: ExtensionAPI): void {
   pi.on("before_agent_start", ({ prompt }, ctx) => {
     const source = /^(?:Required source: [^\r\n]+\r?\n)?Diligence evidence: ([^\r\n]+)/.exec(prompt)?.[1];
     // A result-recovery turn has no declaration and keeps the facts captured for this task.
-    if (source) findings = diligenceFindings(loadDocs([source], ctx.cwd));
+    if (prompt !== RESULT_RECOVERY_PROMPT) findings = source ? diligenceFindings(loadDocs([source], ctx.cwd)) : [];
     if (!findings.length) return;
     return { message: {
       customType: "orchestrator:diligence-evidence",
@@ -109,6 +111,7 @@ export function registerDiligenceEvidence(pi: ExtensionAPI): void {
       display: false,
     } };
   });
+  pi.on("session_shutdown", () => { findings = []; });
   pi.on("tool_call", (event) => {
     if (event.toolName === "pi_agents_submit_result" && "result" in event.input && typeof event.input.result === "string") {
       event.input.result = withDiligenceFindings(event.input.result, findings);
