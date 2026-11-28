@@ -648,7 +648,7 @@ export class RunStore {
   setFlow(id: string, flow: unknown, display: string | undefined): void {
     this.db
       .prepare("UPDATE runs SET flow_json = ?, display = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(flow), display ?? null, nowIso(), id);
+      .run(JSON.stringify(flow) ?? null, display ?? null, nowIso(), id);
   }
 
   /** Values of completed top-level steps, by original step index (latest wins). */

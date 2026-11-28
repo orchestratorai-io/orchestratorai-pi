@@ -39,15 +39,8 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   reply('start');
 });
 `, { mode: 0o700 });
-  const originalPath = process.env.PATH;
-  let drive;
-  try {
-    process.env.PATH = root + path.delimiter + originalPath;
-    ({ drive } = await import('./runtime.mjs'));
-  } finally {
-    process.env.PATH = originalPath;
-  }
-  const result = await drive({ project: root, agent: root, dbPath: path.join(root, 'journal.sqlite') },
+  const { drive } = await import('./runtime.mjs');
+  const result = await drive({ project: root, agent: root, launcher: pi, dbPath: path.join(root, 'journal.sqlite') },
     'deal-memo', { target: 'synthetic.md' }, evidence, root, 1000, new AbortController().signal);
   assert.equal(result.status, 'completed');
   assert.equal(result.journal_status, 'completed');

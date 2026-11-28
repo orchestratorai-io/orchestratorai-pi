@@ -1,5 +1,7 @@
 .pi/sessions/
 .pi/npm/
+.pi/runtime/node_modules/
+.pi/runtime/agents/node_modules/
 .pi/reports/
 .pi/*.local.json
 .build/

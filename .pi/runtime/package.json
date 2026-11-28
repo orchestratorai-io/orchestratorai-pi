@@ -1,0 +1,11 @@
+{
+  "name": "orchestratorai-pi-cli",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

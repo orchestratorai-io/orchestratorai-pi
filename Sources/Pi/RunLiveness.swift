@@ -74,7 +74,7 @@ struct LaunchWatchdog {
         if replied || runWentLive { return .done }
         guard elapsed >= timeout else { return .keepWaiting }
         let action = command == "resume" ? "resume the workflow" : "start the workflow"
-        return .timedOut(message: "Pi did not answer within \(Int(timeout)) seconds, so it could not \(action). Usually the OrchestratorAI extension did not load: open Terminal in the project folder and run `pi --approve` to see the error, and check that Ollama is running. Nothing was changed; try again once Pi starts.")
+        return .timedOut(message: "Pi did not answer within \(Int(timeout)) seconds, so it could not \(action). Usually the OrchestratorAI extension did not load: open Terminal in the project folder and run `.pi/runtime/pi --approve` to see the error, and check that Ollama is running. Nothing was changed; try again once Pi starts.")
     }
 }
 

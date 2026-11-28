@@ -82,11 +82,27 @@ Every run is resumable from the store, without pi-agents support for it:
 
 ## Requirements
 
-- Pi ≥ 0.85 (`npm i -g @earendil-works/pi-coding-agent`) and Node ≥ 22.5 (`node:sqlite`).
-- pi-agents is declared in `.pi/settings.json` (`npm:pi-agents@0.21.0`); Pi installs it on first trusted run.
+- Node 22.19.0 or newer, plus the workspace-managed Pi CLI **1.7.0** and pi-agents **0.21.0**. Install the locked runtime from the repository root:
+
+  ```sh
+  .pi/runtime/install
+  .pi/runtime/pi --check
+  ```
+
+  The installer uses `npm ci` with install scripts disabled and writes dependencies only into
+  this workspace. It accepts `--offline` when the packages are cached. The native app and terminal
+  both launch `.pi/runtime/pi`, which checks the Node version and the local installed graphs
+  before delegating. The app uses the runtime in the selected workspace. An older or unmanaged
+  Pi executable on PATH is rejected when it loads this project's extension.
+
+  The official [Pi 1.7.0 release](https://github.com/earendil-works/pi/releases/tag/v1.7.0)
+  is pinned in `.pi/runtime/npm-shrinkwrap.json`. Its npm tarball integrity is
+  `sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==`.
+  npm verifies package integrity at installation. Re-audit the production locks when changing
+  a dependency pin.
 - Ollama with the model named in the app's "Local model" field (default `qwen3.6:35b-mlx`). See [docs/local-models.md](docs/local-models.md).
-- For the `jev_check` guard: Ollama ≥ 0.35 with `clef` pulled, `DECISION_BASE_URL` in `.env` (see `.env.example`), and `npm install` once in `.pi/extensions/orchestrator/`. See [docs/decisions.md](docs/decisions.md).
-- Project trust. Delegated agents are spawned without `--approve`, so the project must be trusted persistently: run `pi` here once and `/trust`, or click **Allow Pi to use this folder** in the app (both write `~/.pi/agent/trust.json`).
+- For the `jev_check` guard: Ollama ≥ 0.35 with `clef` pulled, `DECISION_BASE_URL` in `.env` (see `.env.example`), and the locked extension dependencies installed by `.pi/runtime/install`. See [docs/decisions.md](docs/decisions.md).
+- Project trust. Delegated agents are spawned without `--approve`, so the project must be trusted persistently: run `.pi/runtime/pi` here once and `/trust`, or click **Allow Pi to use this folder** in the app (both write `~/.pi/agent/trust.json`).
 
 ## Unit tests
 
@@ -130,14 +146,14 @@ says so and names the fix rather than dumping the compiler's output; run it with
 ## Start Pi (terminal)
 
 ```sh
-pi --approve
+.pi/runtime/pi --approve
 ```
 
 Saved workflows register as slash commands: `/contract-review fixtures/example-nda.md`. Progress shows in `/workflows`; the run is journaled into the same SQLite store, so it also appears in the app.
 
 ## Demo (macOS app)
 
-1. `./scripts/build-app.sh && open dist/Pi.app` (set `PI_PROJECT_PATH` to this repo if the app cannot find `.pi/settings.json`).
+1. `.pi/runtime/install`, then `./scripts/build-app.sh && open dist/Pi.app` (set `PI_PROJECT_PATH` to this repo if the app cannot find `.pi/settings.json`).
 2. If prompted, click **Allow Pi to use this folder**.
 3. **Document Onboarding** → demo sample **Incomplete services draft** → Start → work **Attorney intake focus** → Approve / Request changes.
 4. **Contract Review** → demo sample **Mutual NDA** → Our side **Receiving party** → Start. After Red/Blue + arbitration, the **Workflow paused** card appears: read the arbitration, add direction, **Approve and continue** (or request changes). The summary step receives your note. Then work **Attorney review focus** and record the final decision.

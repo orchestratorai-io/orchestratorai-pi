@@ -18,29 +18,15 @@ enum PiEnvironment {
         return candidates.first ?? URL(fileURLWithPath: fileManager.currentDirectoryPath)
     }
 
-    /// The `pi` launcher. Finder-launched apps get a minimal PATH, so we look in
-    /// the usual npm/homebrew places explicitly.
-    static func findPiExecutable() -> String? {
-        let fileManager = FileManager.default
-        if let configured = ProcessInfo.processInfo.environment["PI_PATH"],
-           fileManager.isExecutableFile(atPath: configured) {
-            return configured
-        }
-        let home = fileManager.homeDirectoryForCurrentUser.path
-        var candidates = [
-            "\(home)/.npm-global/bin/pi",
-            "/opt/homebrew/bin/pi",
-            "/usr/local/bin/pi",
-            "\(home)/.local/bin/pi"
-        ]
-        if let versions = try? fileManager.contentsOfDirectory(atPath: "\(home)/.nvm/versions/node") {
-            candidates += versions.sorted(by: >).map { "\(home)/.nvm/versions/node/\($0)/bin/pi" }
-        }
-        for entry in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
-            candidates.append("\(entry)/pi")
-        }
-        return candidates.first(where: { fileManager.isExecutableFile(atPath: $0) })
+    /// The managed launcher and both locked npm graphs live in the selected workspace.
+    static func findPiExecutable(projectDirectory: URL = findProjectDirectory()) -> String? {
+        let launcher = projectDirectory.appendingPathComponent(".pi/runtime/pi").path
+        return FileManager.default.isExecutableFile(atPath: launcher) ? launcher : nil
     }
+
+    static let runtimeSetupMessage =
+        "Run .pi/runtime/install in this workspace with Node 22.19.0 or newer to install Pi CLI 1.7.0."
+    static let runtimePreflightExit: Int32 = 78
 
     /// PATH for the Pi process: pi-agents spawns delegated `pi` children by
     /// name, and pi's own launcher needs `node`, so both directories must be
@@ -104,13 +90,13 @@ enum PiEnvironment {
         let fileManager = FileManager.default
         let resolvedPi = URL(fileURLWithPath: piExecutable).resolvingSymlinksInPath().deletingLastPathComponent().path
         let piDir = URL(fileURLWithPath: piExecutable).deletingLastPathComponent().path
-        var entries = [piDir, resolvedPi, "/opt/homebrew/bin", "/usr/local/bin"]
+        let existing = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
+        var entries = [piDir, resolvedPi] + existing + ["/opt/homebrew/bin", "/usr/local/bin"]
         if let versions = try? fileManager.contentsOfDirectory(atPath: "\(fileManager.homeDirectoryForCurrentUser.path)/.nvm/versions/node") {
             entries += versions.sorted(by: >).map { "\(fileManager.homeDirectoryForCurrentUser.path)/.nvm/versions/node/\($0)/bin" }
         }
-        let existing = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
         var seen = Set<String>()
-        env["PATH"] = (entries + existing).filter { seen.insert($0).inserted }.joined(separator: ":")
+        env["PATH"] = entries.filter { seen.insert($0).inserted }.joined(separator: ":")
         // Tells the extension (and the delegated agents, which inherit it) that this app is
         // watching, so an attorney gate waits for a decision here. A terminal Pi lacks it and
         // skips the gate instead of waiting 12 hours for a console nobody has open.

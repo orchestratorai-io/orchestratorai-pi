@@ -274,8 +274,8 @@ final class PiRunner: ObservableObject {
     /// One Pi RPC process per launch; `/orchestrator <command> {json}` is the only thing sent.
     private func launchPi(command: String, request: [String: Any], runId: String, model: String) {
         guard let projectDirectory else { return }
-        guard let piPath = PiEnvironment.findPiExecutable() else {
-            errorMessage = "Could not find the `pi` executable. Install it with `npm i -g @earendil-works/pi-coding-agent` or set PI_PATH."
+        guard let piPath = PiEnvironment.findPiExecutable(projectDirectory: projectDirectory) else {
+            errorMessage = PiEnvironment.runtimeSetupMessage
             return
         }
         stop()
@@ -311,6 +311,10 @@ final class PiRunner: ObservableObject {
                 guard self.process === process else { return }
                 self.outputPipe?.fileHandleForReading.readabilityHandler = nil
                 self.isRunning = false
+                if process.terminationStatus == PiEnvironment.runtimePreflightExit && launchStore?.path == self.store?.path {
+                    self.status = "Pi runtime unavailable"
+                    self.errorMessage = PiEnvironment.runtimeSetupMessage + " Run .pi/runtime/pi --check for details."
+                }
                 if let activeRunId = self.activeRunId, let run = launchStore?.run(id: activeRunId), run.isLive {
                     let reason = process.terminationStatus == 0
                         ? "Pi exited before the workflow finished."
@@ -362,8 +366,8 @@ final class PiRunner: ObservableObject {
               project.standardizedFileURL.resolvingSymlinksInPath() == projectDirectory,
               store?.run(id: run.id)?.createdAt == run.createdAt else { return }
         followUpResults[run.id] = nil
-        guard let projectDirectory, let piPath = PiEnvironment.findPiExecutable() else {
-            followUpResults[run.id] = FollowUpResult(requestID: requestID, stage: stage, historical: false, version: nil, error: "Could not find Pi.")
+        guard let projectDirectory, let piPath = PiEnvironment.findPiExecutable(projectDirectory: projectDirectory) else {
+            followUpResults[run.id] = FollowUpResult(requestID: requestID, stage: stage, historical: false, version: nil, error: PiEnvironment.runtimeSetupMessage)
             return
         }
 
@@ -392,7 +396,10 @@ final class PiRunner: ObservableObject {
         process.terminationHandler = { [weak self] process in
             Task { @MainActor in
                 guard let self, self.followUpProcess === process, self.projectDirectory == projectDirectory else { return }
-                self.finishFollowUp(runId: run.id, requestID: requestID, stage: stage, error: "Pi exited before confirming the result. Retry this request.")
+                let error = process.terminationStatus == PiEnvironment.runtimePreflightExit
+                    ? PiEnvironment.runtimeSetupMessage + " Run .pi/runtime/pi --check for details."
+                    : "Pi exited before confirming the result. Retry this request."
+                self.finishFollowUp(runId: run.id, requestID: requestID, stage: stage, error: error)
             }
         }
 

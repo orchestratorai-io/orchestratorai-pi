@@ -120,8 +120,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
             """)
         }
 
-        let launcher = firstProject.appendingPathComponent("fixture-pi")
-        try """
+        let launchScript = """
         #!/bin/sh
         IFS= read -r request || exit 1
         : > .fixture-started
@@ -129,13 +128,12 @@ final class VerbatimAndDeleteTests: XCTestCase {
             while IFS= read -r line; do printf '%s\n' "$line"; done < .fixture-reply
         fi
         IFS= read -r hold
-        """.write(to: launcher, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
-        let previousPiPath = ProcessInfo.processInfo.environment["PI_PATH"]
-        setenv("PI_PATH", launcher.path, 1)
-        defer {
-            if let previousPiPath { setenv("PI_PATH", previousPiPath, 1) }
-            else { unsetenv("PI_PATH") }
+        """
+        for project in [firstProject, secondProject] {
+            let launcher = project.appendingPathComponent(".pi/runtime/pi")
+            try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try launchScript.write(to: launcher, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
         }
 
         let runner = PiRunner()

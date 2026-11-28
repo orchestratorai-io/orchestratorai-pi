@@ -35,6 +35,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
+import { VERSION } from "@earendil-works/pi-coding-agent";
+import runtimePreflight from "../../runtime/preflight.cjs";
 import type { RunStore, RunRow } from "./store";
 import { Journal } from "./journal.ts";
 import { ExtensionRuntime } from "./runtime.ts";
@@ -116,6 +118,21 @@ function piAgentsBus(pi: any) {
 // -------------------------------------------------------------- extension
 
 export default function orchestrator(pi: any) {
+  let runtimeError = runtimePreflight.runtimeError(process.versions.node, VERSION);
+  if (!runtimeError) {
+    try {
+      if (fs.realpathSync(process.argv[1]) !== fs.realpathSync(runtimePreflight.cliEntry)) {
+        runtimeError = "Launch Pi through .pi/runtime/pi in this workspace.";
+      }
+    } catch {
+      runtimeError = "Install the pinned Pi runtime with .pi/runtime/install, then launch .pi/runtime/pi.";
+    }
+  }
+  runtimeError ??= runtimePreflight.installedRuntimeError();
+  if (runtimeError) {
+    fs.writeSync(2, `Pi runtime preflight: ${runtimeError}\n`);
+    process.exit(78);
+  }
   const agents = piAgentsBus(pi);
   // The store link and the heartbeat timer are per process, not per copy of this
   // extension: a reload or session switch loads a new copy while runs go on (runtime.ts).
