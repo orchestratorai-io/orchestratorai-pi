@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { parse } from "yaml";
+import { sectionResult } from "../deal-memo-result.ts";
+import { attachPassages, carriedPassages, quotedLines } from "../source-passages.ts";
 
 const workflow = parse(readFileSync(new URL("../../../workflows/deal-memo.yaml", import.meta.url), "utf8"));
 const [intake, sections, synthesis, review, finalizer, guards, exportStep] = workflow.flow.steps;
@@ -41,4 +43,30 @@ test("Deal Memo reviews the synthesis before finalization and guards the origina
   assert.match(guards.task, /report_guard/);
   assert.match(workflow.doc, /guard: citations, record: \["\{params.target\}"\]/);
   assert.equal(exportStep.as, "report");
+});
+
+test("Conditions Precedent prose uses the native submission tool only after structural checks", () => {
+  const heading = "Conditions Precedent";
+  const complete = "## Conditions Precedent\n\n**Material findings:**\n- Consent is outstanding. [R-1]";
+  assert.equal(sectionResult(complete, heading), complete);
+  for (const invalid of [
+    "Here is the requested section.",
+    "## Conditions Precedent\n  ",
+    complete + "\n## Covenants\nExtra section.",
+    complete + "x".repeat(4200),
+  ]) assert.equal(sectionResult(invalid, heading), undefined);
+});
+
+test("source passages preserve verbatim wording, replace model copies, and surface gaps", () => {
+  const clause = "Written consent of the customer is a condition to closing.";
+  const source = `"${clause}" Consent remains outstanding.\n\n~~~md\n> example only\n~~~\n`;
+  assert.deepEqual(quotedLines(source), [clause]);
+  const evidence = `Source: alder.md\n\n> ${clause}`;
+  const draft = "# Report\n\n## Verified source passages\n\n> A model paraphrase.\n\n## Limitations\n\nSynthetic record.";
+  const parent = attachPassages(draft, evidence);
+  assert.doesNotMatch(parent, /model paraphrase/);
+  assert.match(parent, /Synthetic record/);
+  assert.equal(carriedPassages(parent), evidence);
+  assert.equal(carriedPassages(attachPassages("# Memo", carriedPassages(parent))), evidence);
+  assert.match(carriedPassages(draft), /^Source gap:/);
 });

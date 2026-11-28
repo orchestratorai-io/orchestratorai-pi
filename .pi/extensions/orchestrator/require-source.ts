@@ -5,14 +5,14 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const INLINE_SOURCE_BYTES = 8 * 1024;
 
-async function inlineText(file: string): Promise<string | undefined> {
+export async function inlineText(file: string, maxBytes = INLINE_SOURCE_BYTES): Promise<string | undefined> {
   if (!/\.(md|markdown|txt|text)$/i.test(file)) return;
   try {
     const handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK);
     try {
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.size > INLINE_SOURCE_BYTES) return;
-      const buffer = Buffer.alloc(INLINE_SOURCE_BYTES + 1);
+      if (!stat.isFile() || stat.size > maxBytes) return;
+      const buffer = Buffer.alloc(maxBytes + 1);
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
       if (bytesRead !== stat.size) return;
       return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytesRead));

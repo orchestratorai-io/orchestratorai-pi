@@ -176,6 +176,7 @@ flow:
       label: report
       task: |-
         Diligence evidence: {params.target}
+        Preserve source passages.
         Write the final diligence report for the deal room at {params.target}.
         Transaction: {params.transaction}
         Objective: {params.context}

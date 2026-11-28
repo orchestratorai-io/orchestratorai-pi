@@ -42,6 +42,8 @@ import { DecisionClient, runRubric, type Rubric } from "./decisions/index.ts";
 import { guardBlock, validateSpec, runGuards, type GuardContext, type GuardSpec } from "./guards.ts";
 import { attorneyGate, consoleAttached, gateRun, sleep, SKIPPED } from "./gate.ts";
 import { ollamaThinkingPayload } from "./ollama-thinking.ts";
+import { registerSourcePassages } from "./source-passages.ts";
+import { registerDealMemoResult } from "./deal-memo-result.ts";
 import { registerRequiredSource } from "./require-source.ts";
 import { registerDiligenceEvidence } from "./diligence-evidence.ts";
 
@@ -125,6 +127,8 @@ export default function orchestrator(pi: any) {
   if (process.env.PI_AGENTS_DEPTH) {
     registerRequiredSource(pi);
     registerDiligenceEvidence(pi);
+    registerDealMemoResult(pi);
+    registerSourcePassages(pi);
   }
 
   function openStore(cwd: string): RunStore {

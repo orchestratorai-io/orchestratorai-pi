@@ -67,6 +67,7 @@ flow:
                 tools: []
                 label: reps-warranties
                 task: |-
+                  Section result: Representations and Warranties
                   Start with `## Representations and Warranties`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover the reps the buyer should require given the diligence findings, the ones the record shows the seller cannot give, and survival periods.
@@ -83,6 +84,7 @@ flow:
                 tools: []
                 label: indemnification
                 task: |-
+                  Section result: Indemnification
                   Start with `## Indemnification`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Explain the documented scope, caps, baskets, escrow or holdback, and material
@@ -102,6 +104,7 @@ flow:
                 tools: []
                 label: disclosure-schedules
                 task: |-
+                  Section result: Disclosure Schedules
                   Start with `## Disclosure Schedules`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover what the seller must disclose, the schedules the findings imply, and any exceptions the record already reveals.
@@ -118,6 +121,7 @@ flow:
                 tools: []
                 label: conditions-precedent
                 task: |-
+                  Section result: Conditions Precedent
                   Start with `## Conditions Precedent`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover closing conditions, consents and approvals the findings require (change of control, assignment, regulatory), and what must be cleared pre-signing.
@@ -134,6 +138,7 @@ flow:
                 tools: []
                 label: covenants
                 task: |-
+                  Section result: Covenants
                   Start with `## Covenants`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover interim operating covenants, non-competes and non-solicits, and post-closing covenants the findings justify.
@@ -150,7 +155,8 @@ flow:
       tools: []
       label: synthesis
       task: |-
-        Assemble the deal memo in at most 13,000 characters. Preserve the exact wording of any
+        Carry source passages: {params.target}
+        Assemble the deal memo in at most 11,000 characters. Preserve the exact wording of any
         excerpts copied from the drafting context; keep paraphrases unquoted.
         Transaction: {params.transaction}
 
@@ -197,6 +203,7 @@ flow:
       tools: []
       label: report
       task: |-
+        Carry source passages: {params.target}
         Produce the final deal memo.
 
         The first line must be exactly:
@@ -207,7 +214,7 @@ flow:
         Under ## Attorney review focus list unchecked tasks `- [ ] SEVERITY - issue; action`: every
         unresolved deal-breaker is HIGH, every citation the synthesis could not validate is HIGH, open
         items are MEDIUM. Prefer 4-8 items.
-        Keep the complete final memo under 2,700 words and at most 15,000 characters. Copy quoted
+        Keep the complete final memo under 2,700 words and at most 13,000 characters. Copy quoted
         excerpts verbatim from MEMO. Do not add facts or deal terms absent from MEMO; proposals must
         be clearly labelled as recommendations.
 
