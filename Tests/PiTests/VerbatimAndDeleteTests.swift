@@ -92,13 +92,91 @@ final class VerbatimAndDeleteTests: XCTestCase {
     func testFollowUpDraftRetainsTheRetryIDUntilTopicsChange() {
         var draft = PartnerFollowUpDraft(text: "- Check control rights\n• Review the liability cap")
         XCTAssertTrue(draft.hasValidTopics)
-        let first = draft.nextAttempt()
+        let first = draft.nextAttempt(stage: "gate")
         draft.attempt = first
-        XCTAssertEqual(draft.nextAttempt().requestID, first.requestID)
+        XCTAssertEqual(draft.nextAttempt(stage: "gate").requestID, first.requestID)
+        XCTAssertNotEqual(draft.nextAttempt(stage: "completed").requestID, first.requestID)
         draft.text = "New topic"
-        XCTAssertNotEqual(draft.nextAttempt().requestID, first.requestID)
+        XCTAssertNotEqual(draft.nextAttempt(stage: "gate").requestID, first.requestID)
         draft.text = (1...6).map(String.init).joined(separator: "\n")
         XCTAssertFalse(draft.hasValidTopics)
+    }
+
+    @MainActor
+    func testSwitchingProjectsCancelsFollowUpAndDiscardsThePreviousSnapshot() async throws {
+        let (firstStore, firstProject) = try makeStore()
+        let (secondStore, secondProject) = try makeStore()
+        defer {
+            try? FileManager.default.removeItem(at: firstProject)
+            try? FileManager.default.removeItem(at: secondProject)
+        }
+        for (store, title) in [(firstStore, "First project"), (secondStore, "Second project")] {
+            try seed(store.path, sql: """
+            INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at, source_manifest_json)
+            VALUES ('shared-id', 'contract-review', '\(title)', '{}', 'completed',
+                    '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z', '{}');
+            INSERT INTO report_revisions (run_id, version, stage, created_at, markdown)
+            VALUES ('shared-id', 1, 'completed', '2026-11-23T18:00:00Z', '\(title)');
+            """)
+        }
+
+        let launcher = firstProject.appendingPathComponent("fixture-pi")
+        try """
+        #!/bin/sh
+        IFS= read -r request || exit 1
+        : > .fixture-started
+        if test -f .fixture-reply; then
+            while IFS= read -r line; do printf '%s\n' "$line"; done < .fixture-reply
+        fi
+        IFS= read -r hold
+        """.write(to: launcher, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
+        let previousPiPath = ProcessInfo.processInfo.environment["PI_PATH"]
+        setenv("PI_PATH", launcher.path, 1)
+        defer {
+            if let previousPiPath { setenv("PI_PATH", previousPiPath, 1) }
+            else { unsetenv("PI_PATH") }
+        }
+
+        let runner = PiRunner()
+        runner.attach(projectDirectory: firstProject)
+        let oldRun = try XCTUnwrap(runner.selectedRun)
+        runner.followUp(run: oldRun, project: firstProject, stage: "completed", topics: "Fees",
+                        requestID: UUID(), model: "fixture")
+        XCTAssertEqual(runner.followUpRunId, "shared-id")
+        let marker = firstProject.appendingPathComponent(".fixture-started").path
+        for _ in 0..<50 where !FileManager.default.fileExists(atPath: marker) { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+
+        // Queue a read for the former project immediately before attaching the next one.
+        runner.refresh()
+        runner.attach(projectDirectory: secondProject)
+        let newRun = try XCTUnwrap(runner.selectedRun)
+        XCTAssertEqual(newRun.title, "Second project")
+        XCTAssertNil(runner.followUpRunId)
+        XCTAssertTrue(runner.followUpResults.isEmpty)
+
+        // Both stores have the same run ID and timestamp. A stale click must still be ignored.
+        runner.followUp(run: oldRun, project: firstProject, stage: "completed", topics: "Fees",
+                        requestID: UUID(), model: "fixture")
+        XCTAssertNil(runner.followUpRunId)
+        let requestID = UUID()
+        let payload: [String: Any] = [
+            "ok": true, "op": "follow-up", "runId": "shared-id", "requestId": requestID.uuidString.lowercased(),
+            "stage": "completed", "version": 2, "historical": false
+        ]
+        let content = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
+        var event = try JSONSerialization.data(withJSONObject: [
+            "type": "message_start", "message": ["customType": "orchestrator:reply", "content": content]
+        ])
+        event.append(0x0A)
+        try event.write(to: secondProject.appendingPathComponent(".fixture-reply"))
+        runner.followUp(run: newRun, project: secondProject, stage: "completed", topics: "Fees",
+                        requestID: requestID, model: "fixture")
+        for _ in 0..<100 where runner.followUpResults.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(runner.followUpResults["shared-id"]?.version, 2)
+        XCTAssertEqual(runner.followUpResults["shared-id"]?.requestID, requestID)
+        XCTAssertEqual(runner.reportRevisions.map(\.markdown), ["Second project"])
     }
 
     func testSessionFilesOfTheDeletedRunAreRemovedAndNothingOutsidePiSessions() throws {

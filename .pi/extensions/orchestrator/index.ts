@@ -210,6 +210,7 @@ export default function orchestrator(pi: any) {
       "OrchestratorAI control: start|resume|stop|follow-up|ping <json>. Used by the macOS app over RPC.",
     handler: async (args: string, ctx: any) => {
       const [, sub, rawJson = ""] = /^\s*(\S+)\s*([\s\S]*)$/.exec(args) ?? [];
+      let correlation: Record<string, unknown> = {};
       try {
         const db = openStore(ctx.cwd);
         switch (sub) {
@@ -228,8 +229,9 @@ export default function orchestrator(pi: any) {
           case "follow-up": {
             if (process.env.PI_AGENTS_DEPTH) throw new Error("Only the reviewing Pi session can run follow-up.");
             const input = parseJsonArg(rawJson);
-            const result = await runFollowUp(db, findProjectDir(ctx.cwd), input, ctx);
-            reply({ ok: true, op: sub, requestId: input.requestId, runId: input.runId, ...result });
+            correlation = { requestId: input.requestId, runId: input.runId };
+            const result = await runFollowUp(db, input, ctx);
+            reply({ ok: true, op: sub, ...correlation, ...result });
             return;
           }
           case "stop": {
@@ -247,7 +249,7 @@ export default function orchestrator(pi: any) {
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        reply({ ok: false, op: sub ?? "", error: message });
+        reply({ ok: false, op: sub ?? "", ...correlation, error: message });
       }
     },
   });

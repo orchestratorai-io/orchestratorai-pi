@@ -44,11 +44,11 @@ Two checkpoint kinds, both rows in the `checkpoints` table:
 
 ## Partner follow-up
 
-At an attorney review gate or after completion, enter one to five topics in **Missed something? Tell your associate what to go find.** Pi searches the file, folder, or knowledge directory saved with that run. It ranks passages for the selected local model and verifies each proposed quote against the exact UTF-8 source. Locations use the source's heading and line numbers. Each pass lists the documents searched and flags inaccessible files, unsupported formats, and search limits.
+At an attorney review gate or after completion, enter one to five topics in **Missed something? Tell your associate what to go find.** Pi pins the source inventory and content hashes at run creation. Choose a specific document or matter folder for knowledge-base workflows. Follow-up requires a pinned run, and a changed file or directory requires a new run. Pi ranks passages for the selected model and verifies each quote against the exact UTF-8 source, with headings and line numbers. The audit records the source exclusions and which documents contributed model passages for each topic.
 
-Use the **Report revision** menu to open or save an earlier version. Each successful pass adds findings and an executive summary risk table. Findings recorded at a gate carry forward when the final report is available. The gate remains available for a separate attorney decision. The journal records the local account, time, model, and source hashes for each pass.
+Use the **Report revision** menu to open or save an earlier version. Each successful pass adds findings and an executive summary risk table. Findings recorded at a gate carry forward when the final report is available. The gate remains available for a separate attorney decision. The journal records the local account, time, model endpoint, and source hashes for each pass. Use a numeric loopback URL or explicitly approve an exact private IPv4 model base URL with `ORCHESTRATORAI_FOLLOW_UP_ENDPOINTS`. Follow-up uses direct OpenAI-compatible HTTP(S) and declines redirects.
 
-From the Pi terminal, use `/orchestrator follow-up {"runId":"<run-id>","requestId":"<uuid>","topics":["Check for a change-of-control termination right."]}`. Reuse the same request ID and topics to retry an interrupted request.
+From the Pi terminal, use `/orchestrator follow-up {"runId":"<run-id>","requestId":"<uuid>","topics":["Check for a change-of-control termination right."]}`. Reuse the request ID and topics within the original review stage. After a stage change, submit a new ID for the current report or supply the original checkpoint ID as `stage` to retrieve a previously saved result marked historical.
 
 ## Checkpointing and resume
 

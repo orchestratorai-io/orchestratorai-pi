@@ -7,11 +7,12 @@ struct PartnerFollowUpDraft {
     struct Attempt {
         let requestID: UUID
         let text: String
+        let stage: String
     }
 
-    func nextAttempt() -> Attempt {
-        if let attempt, attempt.text == text { return attempt }
-        return Attempt(requestID: UUID(), text: text)
+    func nextAttempt(stage: String) -> Attempt {
+        if let attempt, attempt.text == text, attempt.stage == stage { return attempt }
+        return Attempt(requestID: UUID(), text: text, stage: stage)
     }
 
     var hasValidTopics: Bool {
@@ -25,6 +26,7 @@ struct PartnerFollowUpDraft {
 
 struct PartnerFollowUpCard: View {
     @Binding var draft: PartnerFollowUpDraft
+    let stage: String
     let isSearching: Bool
     let canSubmit: Bool
     let result: PiRunner.FollowUpResult?
@@ -32,7 +34,7 @@ struct PartnerFollowUpCard: View {
 
     private var canRetry: Bool {
         guard let attempt = draft.attempt else { return false }
-        return attempt.text == draft.text && result?.requestID == attempt.requestID && result?.error != nil
+        return attempt.stage == stage && attempt.text == draft.text && result?.requestID == attempt.requestID && result?.error != nil
     }
 
     var body: some View {
@@ -54,7 +56,7 @@ struct PartnerFollowUpCard: View {
                     .accessibilityIdentifier("follow-up.topics")
                 HStack(spacing: 12) {
                     Button(canRetry ? "Retry follow-up" : "Run follow-up") {
-                        let attempt = draft.nextAttempt()
+                        let attempt = draft.nextAttempt(stage: stage)
                         draft.attempt = attempt
                         onSubmit(attempt)
                     }
@@ -70,7 +72,7 @@ struct PartnerFollowUpCard: View {
                     if let error = result.error {
                         Text(error).foregroundStyle(.red).textSelection(.enabled)
                     } else if let version = result.version {
-                        Text("Follow-up saved to report v\(version).")
+                        Text(result.historical ? "This request was saved to earlier report v\(version)." : "Follow-up saved to report v\(version).")
                             .foregroundStyle(.secondary)
                     }
                 }

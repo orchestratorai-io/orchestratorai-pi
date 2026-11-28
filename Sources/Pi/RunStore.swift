@@ -10,6 +10,7 @@ struct RunRecord: Identifiable, Hashable {
     let workflow: String
     let title: String
     let sourceDocument: String?
+    var hasSourceManifest = false
     let params: [String: String]
     let model: String?
     let piRunId: String?
@@ -268,6 +269,8 @@ final class RunStore: @unchecked Sendable {
     /// were, so without these the app reading a store Pi has not opened since an
     /// upgrade found no `step_index`/`value_json` and showed no step outputs.
     static let migrations: [(table: String, column: String, ddl: String)] = [
+        ("runs", "source_manifest_json", "ALTER TABLE runs ADD COLUMN source_manifest_json TEXT"),
+        ("follow_up_requests", "stage", "ALTER TABLE follow_up_requests ADD COLUMN stage TEXT"),
         ("runs", "flow_json", "ALTER TABLE runs ADD COLUMN flow_json TEXT"),
         ("runs", "display", "ALTER TABLE runs ADD COLUMN display TEXT"),
         ("runs", "resume_offset", "ALTER TABLE runs ADD COLUMN resume_offset INTEGER NOT NULL DEFAULT 0"),
@@ -291,6 +294,16 @@ final class RunStore: @unchecked Sendable {
                 _ = exec("ROLLBACK;")
                 return false
             }
+        }
+        let protectManifest = """
+            CREATE TRIGGER IF NOT EXISTS run_source_manifest_immutable
+            BEFORE UPDATE OF source_manifest_json ON runs BEGIN
+              SELECT RAISE(ABORT, 'Run source manifests are immutable');
+            END;
+            """
+        guard exec(protectManifest) else {
+            _ = exec("ROLLBACK;")
+            return false
         }
         guard exec("COMMIT;") else {
             _ = exec("ROLLBACK;")
@@ -364,7 +377,7 @@ final class RunStore: @unchecked Sendable {
     CREATE TABLE IF NOT EXISTS follow_up_requests (
       run_id TEXT NOT NULL, request_id TEXT NOT NULL, requested_by TEXT NOT NULL,
       requested_at TEXT NOT NULL, topics_json TEXT NOT NULL, token TEXT,
-      lease_until INTEGER NOT NULL, result_version INTEGER,
+      lease_until INTEGER NOT NULL, result_version INTEGER, stage TEXT,
       PRIMARY KEY (run_id, request_id)
     );
     CREATE TABLE IF NOT EXISTS report_revisions (
@@ -782,6 +795,7 @@ final class RunStore: @unchecked Sendable {
             workflow: text(stmt, named: "workflow") ?? "",
             title: text(stmt, named: "title") ?? id,
             sourceDocument: text(stmt, named: "source_document"),
+            hasSourceManifest: text(stmt, named: "source_manifest_json") != nil,
             params: params,
             model: text(stmt, named: "model"),
             piRunId: text(stmt, named: "pi_run_id"),

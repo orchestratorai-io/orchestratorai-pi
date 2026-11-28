@@ -48,6 +48,8 @@ export interface FollowUpPass {
   requestedBy: string;
   requestedAt: string;
   model: string;
+  endpoint?: string;
+  modelPassages?: Array<{ topic: string; documents: string[]; count: number }>;
   sources: SourceAudit[];
   findings: Finding[];
 }
@@ -129,7 +131,7 @@ export function groundFindings(questions: Question[], output: unknown, sources: 
     throw new Error("The model must answer each follow-up topic exactly once. Retry this request.");
   }
 
-  const incomplete = sources.some(({ state }) => state !== "searched");
+  const incomplete = sources.some(({ state, reason }) => state !== "searched" && reason !== "hidden entry or folder README");
   return questions.map(({ number, topic, passages }) => {
     const { status, quotes, analysis, suggested_action, severity } = byNumber.get(number)!;
     if ((status !== "found" && status !== "partial" && status !== "not_found_in_record") ||
@@ -216,7 +218,7 @@ export function renderRevision(base: string, passes: FollowUpPass[]): string {
       `## Partner Follow-Up Findings (Pass #${index + 1})`,
       `Requested by ${plain(pass.requestedBy)} · ${plain(pass.requestedAt)} · ${plain(pass.model)}`,
       `**Documents searched**  ${searched.map(({ document }) => plain(document)).join(", ")}`,
-      unavailable.length ? `**Could not search**  ${unavailable.map(({ document, state }) => `${plain(document)} (${state === "limit_exceeded" ? "search limit" : "unreadable or unsupported"})`).join(", ")}` : "",
+      unavailable.length ? `**Could not search**  ${unavailable.map(({ document, state, reason }) => `${plain(document)} (${plain(reason ?? (state === "limit_exceeded" ? "search limit" : "unreadable or unsupported"))})`).join(", ")}` : "",
       ...findings,
     ].filter(Boolean).join("\n\n");
   });

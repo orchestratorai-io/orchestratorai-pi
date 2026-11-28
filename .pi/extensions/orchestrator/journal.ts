@@ -387,7 +387,7 @@ export class Journal {
           id: piRunId,
           workflow: event.run.source.workflow ?? event.run.flow?.name ?? "inline",
           title: event.run.label ?? event.run.source.workflow ?? "Workflow run",
-          params: stringMap(event.run.params ?? event.run.flow?.params),
+          params: { ...stringMap(event.run.flow?.params), ...stringMap(event.run.params) },
           ownerPid: this.pid,
           origin: "tui",
         });

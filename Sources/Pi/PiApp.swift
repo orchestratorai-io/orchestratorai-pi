@@ -168,7 +168,12 @@ struct ContentView: View {
         }
         .onChange(of: displayedRun?.id) { _, _ in selectedReportVersion = nil }
         .onChange(of: displayedFollowUpStage) { _, _ in selectedReportVersion = nil }
-        .onChange(of: displayedRun.flatMap { runner.followUpResults[$0.id]?.version }) { _, version in
+        .onChange(of: projectDirectory) { _, _ in
+            followUpDrafts = [:]
+            selectedReportVersion = nil
+            runner.attach(projectDirectory: projectDirectory)
+        }
+        .onChange(of: displayedFollowUpResult?.version) { _, version in
             if version != nil { selectedReportVersion = nil }
         }
         .onChange(of: sidebarSelection) { _, newValue in
@@ -675,24 +680,35 @@ struct ContentView: View {
         return nil
     }
 
+    private var displayedFollowUpResult: PiRunner.FollowUpResult? {
+        guard let run = displayedRun, let result = runner.followUpResults[run.id],
+              result.stage == displayedFollowUpStage else { return nil }
+        return result
+    }
+
     private var partnerFollowUpCard: some View {
-        Group {
-            if let run = displayedRun, let stage = displayedFollowUpStage {
+        let displayedProject = projectDirectory
+        return Group {
+            if let run = displayedRun, let stage = displayedFollowUpStage, run.hasSourceManifest {
                 PartnerFollowUpCard(
                     draft: Binding(
                         get: { followUpDrafts[run.id] ?? PartnerFollowUpDraft() },
                         set: { followUpDrafts[run.id] = $0 }
                     ),
+                    stage: stage,
                     isSearching: runner.followUpRunId == run.id,
                     canSubmit: projectTrusted && runner.followUpRunId == nil,
-                    result: runner.followUpResults[run.id]
+                    result: displayedFollowUpResult
                 ) { attempt in
                     runner.followUp(
-                        run: run, stage: stage, topics: attempt.text, requestID: attempt.requestID,
+                        run: run, project: displayedProject, stage: stage, topics: attempt.text, requestID: attempt.requestID,
                         model: ResumeModel.choose(picked: model, runModel: run.model, fallback: Self.defaultModel)
                     )
                 }
                 .id(run.id)
+            } else if displayedRun != nil, displayedFollowUpStage != nil {
+                Label("This earlier run has no pinned sources for follow-up.", systemImage: "doc.badge.clock")
+                    .foregroundStyle(.secondary)
             }
         }
     }
