@@ -1,0 +1,53 @@
+# Pi synthetic legal benchmark adapter
+
+This adapter stages an explicitly pinned synthetic fixture pack for Pi and can replay saved verdicts with the explicitly pinned shared grader. The fixture pack, evaluator and run evidence are supplied separately. Use only evaluator commits you trust to execute locally. The adapter has no frontier transport. Preparing a packet writes it to the private evidence directory for review.
+
+## Run
+
+Supply an authorized evaluator checkout with `scripts/legal-benchmark/{pack.json,rubric.md,judge-schema.json,synthetic.mjs,score.mjs}` and its fixture dependencies. The selected fixture revision supplies the pack, source adapter, rubric and schema. Source files on disk must match the pack and the Git blobs. Only repository-authored synthetic showcases are supported.
+
+Use Node with `node:sqlite`, Pi, and the pinned pi-agents package. Generation uses loopback Ollama with the Pi default Qwen model and Clef product guards. npm setup uses the local cache. Start with an owner-only directory outside the checkout. Keep all generated files, including prompts, receipts, verdicts, scorecards and journals, in private storage.
+
+```sh
+evaluator=/path/to/authorized/evaluator
+fixture_revision=$approved_fixture_commit
+evidence=$(mktemp -d)
+run=$(node -p "new Date().toISOString().replace(/[:.]/g, '-')")
+case_id=contract-review
+
+node scripts/legal-benchmark/run.mjs check \
+  --evaluator="$evaluator" --fixture-revision="$fixture_revision"
+node scripts/legal-benchmark/run.mjs generate \
+  --evaluator="$evaluator" --fixture-revision="$fixture_revision" \
+  --evidence="$evidence" --run="$run" --case="$case_id"
+node scripts/legal-benchmark/run.mjs prepare \
+  --evaluator="$evaluator" --fixture-revision="$fixture_revision" \
+  --evidence="$evidence" --run="$run" --case="$case_id"
+```
+
+Use a clean Pi checkout and a fresh run ID for each attempt. The runner archives the tracked Pi project, isolates the agent configuration, sessions and SQLite journal, and takes the cooperative Ollama lock at `/tmp/orchestratorai-legal-ollama.lock` before workflow generation. Other runners using the same Ollama instance must honor the lock. The driver approves recognized synthetic workflow checkpoints. A final review checkpoint can remain pending.
+
+| Workflow | Input adapter |
+| --- | --- |
+| Contract Review | Concatenate the ordered Markdown source texts into one packet with filename headings. Keep proposed language in the report. |
+| Due Diligence | Stage the canonical per-page extracts as ordinal-prefixed Markdown files. Check that the workflow inventory covers every file and record its actual order. |
+| Deal Memo | Run a diligence parent on the term sheet and write the completed parent report as the memo input. Verify the handoff against the journal. |
+
+A fresh Deal Memo attempt can opt in to `--inline-term-sheet` to attach the full verified extract through the existing source hook, up to 32 KiB. With a completed parent, use `--reuse-parent=UTC-ID` to verify and reuse that parent from the evidence directory. A separate `--memo-thinking-off` option disables thinking in the five parallel section drafters. Report these as recovery settings. A reused parent's runtime plus the child runtime excludes the gap between attempts. Default and recovery runs can differ in both quality and time. Keep failed attempts in the private evidence.
+
+## Replay
+
+Review each prepared packet and approve its exact digest through the authorized judging flow. Replay consumes that flow’s saved `judge.json` and requires the exact expected judge model ID. The command checks the canonical source text, saved record and rebuilt prompt against the receipt. The saved verdict must identify the same prompt and model. Historical records can replay from a scratch copy with the record, receipt, prompt and verdict. Preparing a new packet also requires the completed SQLite journal.
+
+```sh
+node scripts/legal-benchmark/run.mjs replay \
+  --evaluator="$evaluator" --fixture-revision="$fixture_revision" \
+  --evidence="$evidence" --run="$run" --case="$case_id" --judge-model="$judge_model"
+```
+
+To apply a shared scorer correction, add `--scorer-revision="$corrected_scorer_commit"` while keeping the fixture pin and saved verdict the same. Each scorer writes a separate `replay-<scorer-commit>.json`. The output records both pins and the scorer digest. Compare both stacks only under the same scoring revision. An offline replay verifies the saved evidence and calculation. A single accepted generation per case establishes a baseline on synthetic material. The benchmark does not establish repeatability or attorney calibration.
+
+```sh
+node --test scripts/legal-benchmark/interop.test.mjs
+npm test --prefix .pi/extensions/orchestrator
+```
