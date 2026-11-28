@@ -43,6 +43,7 @@ import { guardBlock, validateSpec, runGuards, type GuardContext, type GuardSpec 
 import { attorneyGate, consoleAttached, gateRun, sleep, SKIPPED } from "./gate.ts";
 import { ollamaThinkingPayload } from "./ollama-thinking.ts";
 import { registerSourcePassages } from "./source-passages.ts";
+import { registerDealMemoHandoff } from "./deal-memo-handoff.ts";
 import { registerDealMemoResult } from "./deal-memo-result.ts";
 import { registerRequiredSource } from "./require-source.ts";
 import { runFollowUp } from "./follow-up.ts";
@@ -130,6 +131,7 @@ export default function orchestrator(pi: any) {
     registerDiligenceEvidence(pi);
     registerDealMemoResult(pi, (session) => rt.store?.recordAdaptedSubmission(session));
     registerSourcePassages(pi, openStore);
+    registerDealMemoHandoff(pi, openStore);
   }
 
   function openStore(cwd: string): RunStore {
@@ -408,8 +410,9 @@ export default function orchestrator(pi: any) {
       }
       let runParams: Record<string, unknown> = {};
       try { runParams = JSON.parse(run.params_json) as Record<string, unknown>; } catch { /* none */ }
+      const memoInput = run.workflow === "deal-memo" ? db.verifyDealMemoHandoff(run).source : undefined;
       const out = await runGuards(guardCtx, spec, {
-        report, params: runParams, projectDir,
+        report, params: runParams, projectDir, citationRecord: memoInput ? [{ name: memoInput.document, text: memoInput.text }] : undefined,
         stepOutput: (label) => db.latestStepOutput(run.id, label),
       });
       return reply(out.decision, out.markdown);

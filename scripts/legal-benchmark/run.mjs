@@ -181,14 +181,22 @@ async function generate() {
         const content = diligenceRecord(finalDraft(record.runs[0]));
         const file = path.join(runtime.project, memoTarget);
         await evidence.write(file, content);
+        record.input.memo_handoff = { parent_run_id: record.runs[0].id, file: memoTarget,
+          sha256: shared.sha256(content), parent_export_sha256: shared.sha256(record.runs[0].report) };
+        await writeJson(recordFile, record);
         console.log(`Starting deal-memo on ${model}`);
-        const memo = await drive(runtime, 'deal-memo', params(memoTarget, 'deal-memo'), evidence, work, timeout * 1000, abort.signal);
+        const memoParams = params(memoTarget, 'deal-memo');
+        if (!record.reused_parent) memoParams.parent_run_id = record.runs[0].id;
+        const memo = await drive(runtime, 'deal-memo', memoParams, evidence, work, timeout * 1000, abort.signal);
         record.runs.push(memo);
         if (memo.params.target !== memoTarget || !(await evidence.read(file)).equals(Buffer.from(content))) {
           throw new Error('Deal Memo input did not match the completed diligence report');
         }
-        record.input.memo_handoff = { parent_run_id: record.runs[0].id, child_run_id: memo.id, file: memoTarget,
-          sha256: shared.sha256(content) };
+        record.input.memo_handoff.child_run_id = memo.id;
+        if (record.reused_parent) {
+          const { reference } = await loadReusableParent(record.reused_parent.run_id, inputs);
+          if (reference.record_sha256 !== record.reused_parent.record_sha256) throw new Error('Reused memo parent changed during generation');
+        }
         if (memo.status !== 'completed') throw new Error(memo.error ?? 'Memo workflow failed');
       }
       finalDraft(record.runs.at(-1));
@@ -236,7 +244,26 @@ async function verifyJournal(record) {
       throw new Error('Reused memo parent differs from the recorded handoff');
     }
   }
-  const signedFiles = [...record.input.adapter_files, record.input.memo_handoff].filter(Boolean);
+  const handoff = record.input.memo_handoff;
+  if (handoff?.parent_export_sha256 !== undefined) {
+    const [parent, memo] = record.runs;
+    if (handoff.parent_run_id !== parent.id || handoff.parent_export_sha256 !== shared.sha256(parent.report) ||
+        handoff.child_run_id !== memo.id) {
+      throw new Error('Deal Memo parent export differs from the pinned handoff');
+    }
+    if (!record.reused_parent) {
+      const db = new DatabaseSync(path.join(project, 'data/orchestrator.sqlite'), { readOnly: true });
+      try {
+        const row = db.prepare('SELECT deal_memo_handoff_json FROM runs WHERE id = ?').get(memo.id);
+        const pin = JSON.parse(row?.deal_memo_handoff_json ?? 'null');
+        if (pin?.parent?.id !== parent.id || pin.parent.exportSha256 !== handoff.parent_export_sha256 ||
+            pin.inputSha256 !== handoff.sha256) throw new Error('Deal Memo journal pin differs from the generation receipt');
+      } finally {
+        db.close();
+      }
+    }
+  }
+  const signedFiles = [...record.input.adapter_files, handoff].filter(Boolean);
   for (const { file, sha256 } of signedFiles) {
     if (shared.sha256(await evidence.read(evidenceChild(project, file))) !== sha256) {
       throw new Error('Staged Pi input differs from the generation receipt');

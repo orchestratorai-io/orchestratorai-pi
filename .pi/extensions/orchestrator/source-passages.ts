@@ -2,7 +2,6 @@ import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
-import { inlineText } from "./require-source.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
 const HEADING = "## Source excerpts (mechanically attached)";
@@ -55,12 +54,6 @@ export function sourcePassages(sources: Source[]): string {
   return [...(lines.length ? lines : [GAP]), ...(partial ? [PARTIAL] : [])].join("\n\n");
 }
 
-/** Rebuild excerpts from pinned bytes. The selected handoff cannot supply its own evidence. */
-async function contextForMemo(file: string, store: RunStore): Promise<string> {
-  const report = await inlineText(file, 64 * 1024);
-  return report === undefined ? GAP : sourcePassages(store.diligenceSourcesForReport(report));
-}
-
 export function attachPassages(report: string, block: string): string {
   const lines = report.trimEnd().split(/\r?\n/);
   let inEvidence = false;
@@ -72,32 +65,24 @@ export function attachPassages(report: string, block: string): string {
 }
 
 export function registerSourcePassages(pi: ExtensionAPI, getStore: (cwd: string) => RunStore | undefined): void {
-  let task: { file?: string; limit: number } | undefined;
-  pi.on("session_shutdown", () => { task = undefined; });
+  let diligence = false;
+  pi.on("session_shutdown", () => { diligence = false; });
   pi.on("before_agent_start", ({ prompt }) => {
     if (prompt === RESULT_RECOVERY_PROMPT) return;
-    task = undefined;
-    const diligence = /^Diligence evidence: [^\r\n]+\r?\nPreserve source passages\.\r?\n/.test(prompt);
-    const memo = /^Carry source passages: ([^\r\n]+)\r?\n(Assemble|Produce) /.exec(prompt);
-    if (diligence || memo) task = { file: memo?.[1], limit: memo?.[2] === "Assemble" ? 13000 : 15000 };
+    diligence = /^Diligence evidence: [^\r\n]+\r?\nPreserve source passages\.\r?\n/.test(prompt);
   });
-  pi.on("tool_call", async (event, ctx) => {
-    if (!task || event.toolName !== "pi_agents_submit_result" || typeof event.input.result !== "string") return;
-    const { file, limit } = task;
+  pi.on("tool_call", (event, ctx) => {
+    if (!diligence || event.toolName !== "pi_agents_submit_result" || typeof event.input.result !== "string") return;
     let block = GAP;
     try {
-      // The native child session may not yet have been bound when its prompt starts.
-      // Resolve provenance at submission, including any source changes during drafting.
       const store = getStore(ctx.cwd);
       const session = ctx.sessionManager.getSessionFile();
-      if (store && file) block = await contextForMemo(path.resolve(ctx.cwd, file), store);
-      else if (store && session) block = sourcePassages(store.diligenceSourcesForSession(session));
+      if (store && session) block = sourcePassages(store.diligenceSourcesForSession(session));
     } catch {
       // Legacy, unlinked and drifted records cannot establish source provenance.
     }
     const result = attachPassages(event.input.result, block);
-    // Overrides run after Pi's built-in validation, so reapply the report contract.
-    if (result.length > limit) {
+    if (result.length > 15000) {
       return { block: true, reason: "Shorten the report body to leave room for the source excerpts." };
     }
     event.input.result = result;

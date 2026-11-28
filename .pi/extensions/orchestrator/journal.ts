@@ -400,13 +400,21 @@ export class Journal {
   }
 
   onRunEvent(raw: unknown): void {
-    const event = raw as TraceEvent;
+    let event = raw as TraceEvent;
     const db = this.store();
     if (!db || typeof event?.type !== "string") return;
 
     if (event.type === "run_created" && event.run) this.headers.set(event.run.id, event.run);
     const run = this.localRunFor(event, db);
     if (!run) return;
+    if (event.type === "run_completed" && (event.status === "completed" || event.status === "failed") && run.workflow === "deal-memo") {
+      try {
+        const { parent } = db.verifyDealMemoHandoff(run);
+        if (parent) db.diligenceSourceContext(parent);
+      } catch (error) {
+        event = { ...event, status: "failed", error: (error as Error).message, value: undefined };
+      }
+    }
     if (event.type === "run_created" && event.run) {
       // Keep the expanded flow: resume rebuilds the remainder of it from stored step values.
       if (run.resumes === 0) db.setFlow(run.id, event.run.flow, event.run.display);
@@ -480,6 +488,7 @@ export class Journal {
     });
     db.appendEvent({ runId: row.id, type: "queued", summary: `Queued ${workflow}` });
     try {
+      if (workflow === "deal-memo") db.verifyDealMemoHandoff(row);
       const started = await this.agents.start({ workflow, params, label: title });
       // A run that failed at once can report run_completed before `start` replies; leave it finished.
       if (!this.finishedPi.has(started.runId)) {
@@ -537,6 +546,7 @@ export class Journal {
   }
 
   private async startResume(db: RunStore, row: RunRow, input: Record<string, unknown>): Promise<Reply> {
+    if (row.workflow === "deal-memo") db.verifyDealMemoHandoff(row);
     const model = typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined;
     const { flow, resumeAt, resumeOffset, rebinds, display } = buildResumeFlow(row, db.completedStepValues(row.id), db.stepOverrides(row.id));
     const nth = row.resumes + 1;

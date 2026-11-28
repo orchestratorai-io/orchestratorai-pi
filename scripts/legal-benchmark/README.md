@@ -37,7 +37,10 @@ A fresh Deal Memo attempt can opt in to `--inline-term-sheet` to attach the full
 
 For new generations the record pins a judge-report projection that removes the
 mechanically attached source-context section before the judge and shared grader see the report.
-The product export and journal retain the excerpts. Archived records without a projection pin
+The product export and journal retain the excerpts. Fresh Deal Memo generation pins the
+completed local parent, export digest, and staged input before launch. Recovery from a different
+sandbox verifies the archived journal and digest separately. That memo input has no matching parent
+in its own journal and therefore shows a source-context gap. Archived records without a projection pin
 retain their original projection and scorecard fields.
 
 ## Replay
