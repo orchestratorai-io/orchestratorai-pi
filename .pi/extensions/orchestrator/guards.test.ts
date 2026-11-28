@@ -139,6 +139,18 @@ test("citations: dates are checked against the whole record, not the excerpt", a
   assert.equal(r.decision, "pass");
 });
 
+test("citations: strict sections require verbatim quotations before the rubric can pass them", async () => {
+  const client = stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 }));
+  const record = [{ name: "source.md", text: "Either party may terminate after notice." }];
+  const report = '# Memo\n\n## Verified authorities\nSection 8 says “Either party can terminate after notice.”';
+  const options = { strict: ["Verified authorities"] };
+  const rejected = await citationGuard({ client, rubrics }, report, record, options);
+  assert.equal(rejected.decision, "block");
+  assert.match(rejected.items[0].reason, /absent verbatim/);
+  const accepted = await citationGuard({ client, rubrics }, report.replace("party can", "party may"), record, options);
+  assert.equal(accepted.decision, "pass");
+});
+
 test("citations: proposals pass, an unsupported fact blocks, an outage goes to review", async () => {
   const report = "Buyer should hold back 10% of the price for 18 months.\n\nNorthwind represents over 60% of revenue in 2026.";
   const client = stub((state) => (String(state.claim ?? state).includes("hold back") ? { asserts_fact: 0.1, supported: 0 } : { asserts_fact: 0.9, supported: 0.05 }));

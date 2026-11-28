@@ -57,6 +57,20 @@ export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[
   return out;
 }
 
+/** The exact occurrence of a proposed quotation in one source. No whitespace or Unicode folding. */
+export function locateVerbatimQuote(source: string, quote: string): { start: number; end: number } | undefined {
+  if (!quote.trim()) return;
+  const start = source.indexOf(quote);
+  if (start >= 0) return { start, end: start + quote.length };
+}
+
+/** The direct quotations in a claim that cannot be verified in its cited evidence. */
+export function unsupportedQuotes(claim: string, record: Doc[]): string[] {
+  return [...claim.matchAll(/"([^"\n]{6,})"|“([^”\n]{6,})”/g)]
+    .map((match) => match[1] ?? match[2])
+    .filter((quote) => !record.some((doc) => locateVerbatimQuote(doc.text, quote)));
+}
+
 export interface Section { heading: string; body: string }
 
 /** Split Markdown into sections at every heading. The text before the first heading has heading "". */
@@ -446,6 +460,12 @@ export async function citationGuard(ctx: GuardContext, report: string, record: D
   const fullText = record.map((d) => d.text).join("\n");
   const items: ItemResult[] = [];
   for (const claim of claims) {
+    if (strict.includes(claim) && unsupportedQuotes(claim, record).length) {
+      const item: ItemResult = { item: claim, decision: "block", reason: "contains a quotation absent verbatim from the record" };
+      ctx.onItem?.(rubric, item, claim);
+      items.push(item);
+      continue;
+    }
     const rec = pickRecord(claim, record, opts.budget);
     let item: ItemResult;
     try {

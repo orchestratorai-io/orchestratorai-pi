@@ -69,6 +69,8 @@ struct ContentView: View {
     @State private var showingActivity = false
     @State private var reviewDecisionComment = ""
     @State private var gateDecisionComment = ""
+    @State private var followUpDrafts: [String: PartnerFollowUpDraft] = [:]
+    @State private var selectedReportVersion: Int?
     @State private var runPendingDeletion: RunRecord?
     @State private var showingDeleteConfirmation = false
     @State private var runsPendingClear: [RunRecord] = []
@@ -134,6 +136,7 @@ struct ContentView: View {
                                 contextCard
                                 sourceDocumentCard
                                 gateCard
+                                partnerFollowUpCard
                                 attorneyReviewCard
                                 resultCard
                                 resumeCard
@@ -162,6 +165,16 @@ struct ContentView: View {
             // A run whose workflow has no catalog row (an `inline` TUI run) opens under Inbox.
             sidebarSelection = workflows.contains(where: { $0.id == selectedWorkflow }) ? .workflow(selectedWorkflow) : .inbox
             resetParams()
+        }
+        .onChange(of: displayedRun?.id) { _, _ in selectedReportVersion = nil }
+        .onChange(of: displayedFollowUpStage) { _, _ in selectedReportVersion = nil }
+        .onChange(of: projectDirectory) { _, _ in
+            followUpDrafts = [:]
+            selectedReportVersion = nil
+            runner.attach(projectDirectory: projectDirectory)
+        }
+        .onChange(of: displayedFollowUpResult?.version) { _, version in
+            if version != nil { selectedReportVersion = nil }
         }
         .onChange(of: sidebarSelection) { _, newValue in
             // Inbox keeps whatever run is open; a catalog row switches the active workflow.
@@ -661,10 +674,57 @@ struct ContentView: View {
         }
     }
 
+    private var displayedFollowUpStage: String? {
+        if displayedRun?.status == "completed" { return "completed" }
+        if case .awaitingGate(let checkpoint) = displayedState { return checkpoint.id }
+        return nil
+    }
+
+    private var displayedFollowUpResult: PiRunner.FollowUpResult? {
+        guard let run = displayedRun, let result = runner.followUpResults[run.id],
+              result.stage == displayedFollowUpStage else { return nil }
+        return result
+    }
+
+    private var partnerFollowUpCard: some View {
+        let displayedProject = projectDirectory
+        return Group {
+            if let run = displayedRun, let stage = displayedFollowUpStage, run.hasSourceManifest {
+                PartnerFollowUpCard(
+                    draft: Binding(
+                        get: { followUpDrafts[run.id] ?? PartnerFollowUpDraft() },
+                        set: { followUpDrafts[run.id] = $0 }
+                    ),
+                    stage: stage,
+                    isSearching: runner.followUpRunId == run.id,
+                    canSubmit: projectTrusted && runner.followUpRunId == nil,
+                    result: displayedFollowUpResult
+                ) { attempt in
+                    runner.followUp(
+                        run: run, project: displayedProject, stage: stage, topics: attempt.text, requestID: attempt.requestID,
+                        model: ResumeModel.choose(picked: model, runModel: run.model, fallback: Self.defaultModel)
+                    )
+                }
+                .id(run.id)
+            } else if displayedRun != nil, displayedFollowUpStage != nil {
+                Label("This earlier run has no pinned sources for follow-up.", systemImage: "doc.badge.clock")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     // MARK: Report
 
     private var finalMarkdown: String {
         displayedRun?.resultMarkdown?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var displayedReportRevision: ReportRevision? {
+        ReportRevision.displayed(in: runner.reportRevisions, selectedVersion: selectedReportVersion, stage: displayedFollowUpStage)
+    }
+
+    private var reportMarkdown: String {
+        displayedReportRevision?.markdown ?? finalMarkdown
     }
 
     private var attorneyReviewItems: [AttorneyReviewItem] {
@@ -676,21 +736,31 @@ struct ContentView: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("Final report")
+                    Text(displayedReportRevision?.title ?? "Final report")
                         .font(.headline)
                     Spacer()
+                    if !runner.reportRevisions.isEmpty {
+                        Picker("Report revision", selection: $selectedReportVersion) {
+                            Text("Current report").tag(nil as Int?)
+                            ForEach(runner.reportRevisions.reversed()) { revision in
+                                Text(revision.title).tag(Optional(revision.version))
+                            }
+                        }
+                        .fixedSize()
+                        .accessibilityIdentifier("report.revision")
+                    }
                     Button {
                         saveReport()
                     } label: {
                         Label("Save Markdown", systemImage: "square.and.arrow.down")
                     }
                     .buttonStyle(.borderless)
-                    .disabled(finalMarkdown.isEmpty)
+                    .disabled(reportMarkdown.isEmpty)
                     .accessibilityIdentifier("report.save")
                 }
 
                 if let run = displayedRun, let state = displayedState {
-                    if state == .failed || state == .stopped, finalMarkdown.isEmpty {
+                    if state == .failed || state == .stopped, reportMarkdown.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "xmark.octagon")
                                 .font(.largeTitle)
@@ -704,7 +774,7 @@ struct ContentView: View {
                         }
                         .frame(maxWidth: .infinity, minHeight: 220)
                         .padding(.horizontal, 12)
-                    } else if finalMarkdown.isEmpty {
+                    } else if reportMarkdown.isEmpty {
                         VStack(spacing: 10) {
                             ProgressView()
                             Text(state.label)
@@ -738,7 +808,7 @@ struct ContentView: View {
                         .padding(.horizontal, 12)
                     } else {
                         ScrollView {
-                            StructuredText(markdown: finalMarkdown)
+                            StructuredText(markdown: reportMarkdown)
                                 .textual.structuredTextStyle(.gitHub)
                                 .textual.textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1064,11 +1134,12 @@ struct ContentView: View {
     }
 
     private func saveReport() {
-        guard !finalMarkdown.isEmpty, let run = displayedRun else { return }
+        guard !reportMarkdown.isEmpty, let run = displayedRun else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
-        panel.nameFieldStringValue = "\(run.title.replacingOccurrences(of: " — ", with: "-").replacingOccurrences(of: " ", with: "-"))-Report.md"
-        let markdown = finalMarkdown
+        let suffix = displayedReportRevision.map { "-v\($0.version)" } ?? ""
+        panel.nameFieldStringValue = "\(run.title.replacingOccurrences(of: " — ", with: "-").replacingOccurrences(of: " ", with: "-"))-Report\(suffix).md"
+        let markdown = reportMarkdown
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             do {
