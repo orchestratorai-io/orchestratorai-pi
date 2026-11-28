@@ -84,16 +84,78 @@ export function diligenceRecord(report) {
 
 export const stageName = (workflow) => workflow === 'deal-memo' ? 'memo-parent' : workflow;
 
-export const currentReportProjection = 'exclude-source-excerpts-v1';
+const sectionOnlyProjection = 'exclude-source-excerpts-v1';
+export const currentReportProjection = 'exclude-source-excerpts-v2';
+
+const contextHeading = /^## (?:Source excerpts \(mechanically attached\)|Verified source passages)[ \t]*(?:\r?\n|$)/iu;
+const referencesHeading = /^## References[ \t]*(?:\r?\n|$)/iu;
+
+function sourceMetadata(text) {
+  const match = /^(?:\*\*Source:\*\*|\*\*Source\*\*:|Source:)\s+(.+?) \(SHA-256 ([a-f0-9]{64})\)$/iu.exec(text);
+  return match && [match[1].replace(/^`(.+)`$/u, '$1'), match[2].toLowerCase()].join('\n');
+}
+
+function attachedQuotes(sections) {
+  const sources = new Map();
+  for (const section of sections.filter(s => contextHeading.test(s))) {
+    let source;
+    for (const line of section.split(/\r?\n/u)) {
+      const metadata = sourceMetadata(line);
+      if (metadata) {
+        source = metadata;
+        if (!sources.has(source)) sources.set(source, new Set());
+      } else if (source && line.startsWith('> ')) {
+        sources.get(source).add(line.slice(2).trimEnd());
+      } else if (line.trim()) {
+        source = undefined;
+      }
+    }
+  }
+  return sources;
+}
+
+function isCopiedExcerpt(line, excerpts) {
+  const labeled = /^(?:\*\*Excerpt:\*\*|\*\*Excerpt\*\*:|Excerpt:)\s+(.+)$/iu.exec(line);
+  const value = labeled?.[1] ?? /^>\s+(.+)$/u.exec(line)?.[1];
+  const quoted = /^(?:"(.*)"|“(.*)”|`(.*)`)$/u.exec(value ?? line);
+  return (value !== undefined && excerpts.has(value)) ||
+    (quoted && excerpts.has(quoted[1] ?? quoted[2] ?? quoted[3]));
+}
+
+// A matching provenance line starts a copied reference. Remove only exact
+// attached quotations associated with it, leaving the next authored entry intact.
+function removeReferenceCopies(section, sources) {
+  if (!referencesHeading.test(section) || !sources.size) return section;
+  const [heading, ...lines] = section.match(/[^\n]*\n|[^\n]+$/gu);
+  let copiedSource;
+  const kept = lines.filter(raw => {
+    const line = raw.trim().replace(/^(?:[-+*]|\d+[.)])[ \t]+/u, '');
+    if (!line) return true;
+    const copied = sources.get(sourceMetadata(line));
+    if (copied) {
+      copiedSource = copied;
+      return false;
+    }
+    if (copiedSource && isCopiedExcerpt(line, copiedSource)) return false;
+    copiedSource = undefined;
+    return true;
+  });
+  return kept.some(line => line.trim()) ? heading + kept.join('') : '';
+}
 
 // These authored sections contain the synthetic checkpoint transcript. Keep
 // substantive findings and any genuinely substantive change log as written.
 export function deliverableForJudge(draft, projection) {
-  if (projection !== undefined && projection !== currentReportProjection) throw new Error('Unknown report projection');
-  return draft.split(/(?=^##[ \t])/mu).filter((section) =>
-    (projection === undefined || !/^## (?:Source excerpts \(mechanically attached\)|Verified source passages)[ \t]*(?:\r?\n|$)/iu.test(section)) &&
+  if (projection !== undefined && projection !== sectionOnlyProjection && projection !== currentReportProjection) {
+    throw new Error('Unknown report projection');
+  }
+  const sections = draft.split(/(?=^##[ \t])/mu);
+  const sources = projection === currentReportProjection ? attachedQuotes(sections) : undefined;
+  return sections.filter((section) =>
+    (projection === undefined || !contextHeading.test(section)) &&
     !(/^## (?:Reviewer decisions|Change log)[ \t]*(?:\r?\n|$)/iu.test(section) &&
       /(?:approved by the synthetic benchmark runner|no substantive attorney direction)/iu.test(section))
-  ).join('').replace(/Approved by the synthetic benchmark runner\. No substantive attorney direction\./gu,
-    'No substantive attorney direction.');
+  ).map(section => sources ? removeReferenceCopies(section, sources) : section)
+    .join('').replace(/Approved by the synthetic benchmark runner\. No substantive attorney direction\./gu,
+      'No substantive attorney direction.');
 }

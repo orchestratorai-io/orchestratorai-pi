@@ -43,6 +43,44 @@ test('new judge packets exclude attached context while legacy projection is byte
   assert.throws(() => deliverableForJudge(report, 'unknown'), /Unknown report projection/);
 });
 
+const sectionOnlyProjection = 'exclude-source-excerpts-v1';
+const sourceCopy = `Source: room/01-synthetic-terms.md (SHA-256 ${'a'.repeat(64)})`;
+const otherSource = `Source: room/02-synthetic-schedule.md (SHA-256 ${'b'.repeat(64)})`;
+const copiedClause = 'Signing requires written approval from the customer.';
+const otherClause = 'Schedule A describes the warranties of the seller.';
+const attachment = '## Source excerpts (mechanically attached)\n\nRoom excerpts for context only.\n\n' +
+  sourceCopy + '\n\n> ' + copiedClause + '\n\n' + otherSource + '\n\n> ' + otherClause + '\n';
+
+test('v2 removes copied References metadata and exact excerpts while retaining the v1 projection', () => {
+  const findings = '# Synthetic memo\n\n## Findings\nFinding R-1 [Term Sheet §4] cites “' + copiedClause + '”\n\n';
+  const references = '## References\n' +
+    '* ' + sourceCopy + '\n    * Excerpt: "' + copiedClause + '"\n' +
+    '2. ' + otherSource.replace('Source:', '**Source**:') + '\n   - **Excerpt:** “' + otherClause + '”\n' +
+    '* [R-1] Synthetic Term Sheet §4.\n\n';
+  const end = '## Limitations\nOne source reviewed.\n';
+  const report = findings + references + attachment + end;
+  assert.equal(deliverableForJudge(report), report);
+  assert.equal(deliverableForJudge(report, sectionOnlyProjection), findings + references + end);
+  assert.equal(deliverableForJudge(report, currentReportProjection),
+    findings + '## References\n* [R-1] Synthetic Term Sheet §4.\n\n' + end);
+  assert.equal(deliverableForJudge(findings + '## References\n' + sourceCopy + '\n\n> ' + copiedClause + '\n' + attachment, currentReportProjection), findings);
+});
+
+test('v2 keeps independent, annotated and unmatched citations', () => {
+  const independent = '* [R-1] room/01-synthetic-terms.md §4.\n' +
+    '  * Excerpt: "' + copiedClause + '"\n' +
+    '* ' + sourceCopy + ' — see §4 for the consent condition.\n' +
+    '* ' + sourceCopy.replace('a'.repeat(64), 'c'.repeat(64)) + '\n' +
+    '  * Excerpt: "' + copiedClause + '"\n';
+  const unrelated = '  * Excerpt: "' + otherClause + '"\n' +
+    '  * Excerpt: "' + copiedClause + '" — [D1 §4]\n';
+  const prefix = '# Memo\n\n## References\n' + independent;
+  assert.equal(deliverableForJudge(prefix + '* ' + sourceCopy + '\n' + unrelated + attachment, currentReportProjection),
+    prefix + unrelated);
+  assert.equal(deliverableForJudge(prefix + '* ' + sourceCopy + '\n' + unrelated, currentReportProjection),
+    prefix + '* ' + sourceCopy + '\n' + unrelated);
+});
+
 async function fixtureHarness(context, workflow = 'contract-review') {
   const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'pi-benchmark-test-')));
   context.after(() => rm(directory, { recursive: true, force: true }));
@@ -185,6 +223,50 @@ test('offline replay binds the fixture receipt, prompt and saved judge, and writ
   const outbound = spawnSync(process.execPath, [cli, 'judge', ...args], { encoding: 'utf8' });
   assert.equal(outbound.status, 1);
   assert.match(outbound.stderr, /Usage: run.mjs check\|generate\|prepare\|replay/);
+});
+
+test('offline replay uses the saved v1 or v2 report projection without changing saved evidence', async (context) => {
+  const { directory, evaluator, fixtureRevision, fixture, content } = await fixtureHarness(context, 'deal-memo');
+  const shared = await loadHarness(evaluator, { fixtureRevision }, path.join(directory, 'trusted'));
+  const evidence = path.join(directory, 'private');
+  const caseDir = path.join(evidence, runId, fixture.workflow);
+  await mkdir(evidence, { mode: 0o700 });
+  await mkdir(caseDir, { recursive: true, mode: 0o700 });
+  const findings = '# Memo\n\nSee the Term Sheet §4.\n\n';
+  const copy = '## References\n- ' + sourceCopy + '\n  - Excerpt: "' + copiedClause + '"\n\n';
+  const draft = findings + copy + attachment;
+  const date = '2000-01-01T00:00:00.000Z';
+  const documents = [{ document: 'D1', name: 'source.md', file_sha256: sha256(content), input_text_sha256: sha256(content) }];
+  for (const [projection, expected] of [[sectionOnlyProjection, findings + copy], [currentReportProjection, findings]]) {
+    const record = { stack: 'pi', run_id: runId, workflow: fixture.workflow, showcase_case: fixture.showcase_case,
+      fixture_revision: fixtureRevision, report_projection: projection, status: 'completed', input: { documents },
+      runs: [{ workflow: fixture.workflow, status: 'completed', started_at: date, completed_at: date,
+        report: draft + '\n\n## Guard outcome', metrics: { requests: [] },
+        checkpoints: [], guards: [], steps: [{ type: 'node_completed', label: 'report', detail: draft }] }],
+    };
+    const prompt = shared.buildPrompt({ fixture, sources: shared.sources[fixture.workflow], report: expected });
+    const recordBytes = JSON.stringify(record);
+    const proof = { record_sha256: sha256(recordBytes), prompt_sha256: sha256(prompt), documents };
+    const verdict = { prompt_sha256: proof.prompt_sha256, envelope: { modelUsage: { 'saved-judge': {} },
+      structured_output: { score: 5 } } };
+    await writeFile(path.join(caseDir, 'record.json'), recordBytes, { mode: 0o600 });
+    await writeFile(path.join(caseDir, 'judge-prompt.txt'), prompt, { mode: 0o600 });
+    await writeJson(path.join(caseDir, 'input-proof.json'), proof);
+    await writeJson(path.join(caseDir, 'judge.json'), verdict);
+    const run = () => execFileSync(process.execPath, [cli, 'replay', `--evaluator=${evaluator}`,
+      `--fixture-revision=${fixtureRevision}`, `--evidence=${evidence}`, `--run=${runId}`,
+      `--case=${fixture.workflow}`, '--judge-model=saved-judge']);
+    const resultFile = path.join(caseDir, `replay-${fixtureRevision}.json`);
+    run();
+    const first = await readFile(resultFile);
+    const result = JSON.parse(first);
+    assert.equal(result.provenance.report_projection, projection);
+    assert.equal(result.excerpt, expected);
+    run();
+    assert.deepEqual(await readFile(resultFile), first);
+    assert.equal(await readFile(path.join(caseDir, 'record.json'), 'utf8'), recordBytes);
+    assert.equal(await readFile(path.join(caseDir, 'judge-prompt.txt'), 'utf8'), prompt);
+  }
 });
 
 test('new evidence paths enforce private modes and safely replace an existing output', async (context) => {

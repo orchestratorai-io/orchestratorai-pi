@@ -37,6 +37,11 @@ A fresh Deal Memo attempt can opt in to `--inline-term-sheet` to attach the full
 
 For new generations the record pins a judge-report projection that removes the
 mechanically attached source-context section before the judge and shared grader see the report.
+The `exclude-source-excerpts-v2` projection also removes copied source metadata in References
+when its path and digest match that attachment. It removes adjacent, explicitly formatted exact
+excerpt copies for that source. Independent citations and quotations in the authored findings
+stay in the report. Other formatting and paraphrases are outside this rule. Records pinned to
+`exclude-source-excerpts-v1` keep their section-only projection.
 The product export and journal retain the excerpts. Fresh Deal Memo generation pins the
 completed local parent, export digest, and staged input before launch. Recovery from a different
 sandbox verifies the archived journal and digest separately. That memo input has no matching parent
