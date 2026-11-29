@@ -13,8 +13,9 @@ doc: |-
   registry and retries; here the drafters are instructed to cite only ids present in the record and the
   synthesizer flags any citation it cannot find. Intake reads the record once; section drafters
   use that bounded handoff with only the submission tool. A matching completed local diligence run
-  supplies pinned source excerpts. Standalone reports keep their selected input and show a source gap. All five sections must submit before
-  synthesis and partner review.
+  supplies pinned source excerpts. Intake can cross-check the report against a single bounded
+  pinned room document. Standalone reports keep their selected input and show a source gap.
+  All five sections must submit before synthesis and partner review.
 
   ```orchestrator-launch
   title: Deal Memo
@@ -50,6 +51,13 @@ flow:
         material findings, finding IDs (`R-n`), source names, amounts with their distinct purposes,
         conditions, deal-breakers and open items. Include exact excerpts only where the record gives
         that wording. Keep paraphrases unquoted. Do not draft a memo section.
+        If Pi supplies a pinned original, cross-check the report's material facts against it. Carry
+        forward supported report findings and their original finding IDs. If the original does not
+        support a report assertion, leave the disputed term open for counsel. Keep legal assessments
+        from the report distinct from documented terms. Do not create new findings or finding IDs.
+        Keep a quotation only when its wording is exact in the original, if supplied.
+        For a disclosed claim, keep its status, any quantified estimate and any unresolved exposure
+        distinct. For indemnity and insurance, preserve each amount with its exact purpose and trigger.
         Transaction: {params.transaction}
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
@@ -93,7 +101,9 @@ flow:
                   Explain the documented scope, caps, baskets, escrow or holdback, and material
                   exposure that may warrant a specific indemnity. State which mechanics are open.
                   The basket and insurance retention are separate. Treat a basket as deductible or
-                  first-dollar only if the record specifies its treatment.
+                  first-dollar only if the record specifies its treatment. Describe the retention
+                  as its own policy term. State policy coverage, exclusions, any cap exception, and any link
+                  between litigation and escrow only when expressly documented.
 
                   DRAFTING CONTEXT (the only source you may cite):
                   {record}
