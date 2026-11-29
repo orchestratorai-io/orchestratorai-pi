@@ -65,8 +65,8 @@ Every run is resumable from the store, without pi-agents support for it:
   one-step sequence: that node runs again.
 - **Due Diligence inventory.** New runs check the submitted document list against the immutable source manifest.
   Pi records a reason for each pinned entry. Classified readable files are accepted, omitted or unreadable files
-  are missing, unsupported file types are unsupported, and entries such as folder READMEs, hidden entries, and
-  symlinks are excluded. A submitted inventory that omits a readable file cannot proceed to analysis. A capped
+  are missing, and unrecognized file types and ambiguous native-read filenames are unsupported. Pi excludes entries
+  such as folder READMEs, hidden entries, and symlinks. An inventory that omits a readable file cannot proceed to analysis. A capped
   manifest or a room without readable files also stops. Unreadable and byte-limited entries in a room with readable
   files remain visible as record gaps. Inventory coverage is available in the run journal and to the first review,
   synthesis, and report stages. The selected room defines the scope. Pi derives exclusions from the manifest's

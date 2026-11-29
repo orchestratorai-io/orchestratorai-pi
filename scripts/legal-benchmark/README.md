@@ -62,8 +62,9 @@ The regression exercises the saved diligence inventory, analyst map, both attorn
 synthesis, report, and RPC resume using synthetic material. It checks that coverage distinguishes
 an omitted readable file from a folder README exclusion and an unsupported file type, that an
 unassociated inventory entry or undelivered quotation stops the run, and that resume reuses the
-verified inventory. Structured results, coverage, rejection reasons, and checkpoint states stay
-in a private output directory.
+verified inventory. It also checks that inventory rejects ambiguous filenames before native read
+and that verified excerpts replace the draft appendix. Structured results, coverage, rejection
+reasons, and checkpoint states stay in a private output directory.
 
 ```sh
 scratch=$(mktemp -d)

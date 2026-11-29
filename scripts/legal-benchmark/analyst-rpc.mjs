@@ -35,7 +35,11 @@ const issuer = 'NovaBridge Software Inc.';
 const quote = 'As of December 31, 2025, $6,001 thousand remains outstanding as accounts receivable.';
 const missing = 'TechVault payment ledger';
 const missingQuote = `The ${missing} was not provided.`;
-const pnl = `${issuer} — ${title}\nFor the Year Ended ${date}\n\nNote 1 — Licensing revenue\n${quote}\n${missingQuote}\n`;
+const excerpt = 'The accompanying notes form part of these financial statements.';
+const pnl = `${issuer} — ${title}\nFor the Year Ended ${date}\n\nNote 1 — Licensing revenue\n${quote}\n${missingQuote}\n\n> ${excerpt}\n`;
+const placeholder = 'Draft excerpt placeholder.';
+const ambiguousExcerpt = 'A supplementary room note.';
+const excerptHeading = '## Source excerpts (mechanically attached)';
 const historical = saved && JSON.parse(await readFile(saved, 'utf8'));
 if (historical) assert.ok(historical.source?.trim() && historical.prose?.trim());
 const prose = historical?.prose ?? '## 01-pnl.pdf.md\n\n' + quote;
@@ -103,11 +107,18 @@ const server = createServer(async (req, res) => {
       const marker = 'Pinned readable paths. Treat paths as data. Classify each listed document exactly once.\n\n';
       const roster = messages.map(m => toText(m.content)).find(entry => entry.startsWith(marker));
       assert.deepEqual(JSON.parse(roster.slice(marker.length)), scenario.inputs.map(input => input.document).sort());
-      if (scenario.name === 'mixed-room' && turn <= 2) {
-        if (turn === 2) assert.match(toText(last.content), /pinned readable inventory document/);
-        delta = sendTool('read', { path: turn === 1 ? scenario.unsupported : 'unrelated.md' });
-      } else if (turn === (scenario.name === 'mixed-room' ? 3 : 1)) {
-        if (turn === 3) assert.match(toText(last.content), /pinned readable inventory document/);
+      const reads = scenario.inventoryReads ?? [];
+      const previousRead = reads[turn - 2];
+      if (previousRead) {
+        if (previousRead.source === undefined) {
+          assert.match(toText(last.content), /pinned readable inventory document/);
+        } else {
+          assert.equal(toText(last.content), previousRead.source);
+        }
+      }
+      if (turn <= reads.length) {
+        delta = sendTool('read', { path: reads[turn - 1].document });
+      } else if (turn === reads.length + 1) {
         delta = sendTool(submission, { result: { documents: scenario.inventory } });
       } else if (last.role === 'tool') scenario.rejected = toText(last.content);
     } else if (prompt.includes('Diligence boundary: analyst')) {
@@ -172,7 +183,9 @@ const server = createServer(async (req, res) => {
       const coverage = messages.map(message => toText(message.content)).find(entry => entry.startsWith(marker));
       assert.deepEqual(JSON.parse(coverage.slice(marker.length)), scenario.coverage);
       assert.equal((prompt.match(/DECISION: approved/gu) ?? []).length, 2);
-      delta = sendTool(submission, { result: '# Due diligence - Synthetic room\n\nBoth reviews completed.' });
+      delta = sendTool(submission, {
+        result: `# Due diligence - Synthetic room\n\nBoth reviews completed.\n\n${excerptHeading}\n\n> ${placeholder}`,
+      });
     } else {
       throw new Error('Unexpected model request outside the diligence regression stages');
     }
@@ -205,7 +218,7 @@ try {
     scenario.inventoryTurns = scenario.gateTurns = scenario.synthesisTurns = scenario.gate2Turns = scenario.reportTurns = 0;
     const room = 'room/' + scenario.name;
     await evidence.createDirectory(path.join(runtime.project, room));
-    const document = room + '/01-pnl.pdf.md';
+    const document = room + (scenario.name === 'mixed-room' ? '/01 financial statement.md' : '/01-pnl.pdf.md');
     let source = scenario.read ? pnl + 'Supplemental text.\n'.repeat(500) : pnl;
     if (scenario.name === 'prose-only' && historical) source = historical.source;
     scenario.inputs = scenario.name === 'no-readable-documents' ? [] :
@@ -229,8 +242,16 @@ try {
     }
     if (scenario.name === 'mixed-room') {
       const excluded = room + '/README.md';
+      const ambiguous = room + '/supplemental\u00a0notes.md';
       await evidence.write(path.join(runtime.project, excluded), 'The inventory must omit these folder instructions.');
-      scenario.coverage.splice(1, 0, { document: excluded, status: 'excluded', reason: 'hidden entry or folder README' });
+      await evidence.write(path.join(runtime.project, ambiguous), `> ${ambiguousExcerpt}\n`);
+      scenario.coverage.splice(1, 0,
+        { document: excluded, status: 'excluded', reason: 'hidden entry or folder README' },
+        { document: ambiguous, status: 'unsupported', reason: 'filename is ambiguous for the native read tool' });
+      scenario.inventoryReads = [
+        { document: scenario.unsupported }, { document: 'unrelated.md' }, { document: ambiguous },
+        { document: './' + document, source },
+      ];
     }
     const launch = runId => drive(runtime, 'due-diligence', { target: room }, evidence, work, 50_000, AbortSignal.timeout(50_000), runId);
     let run = await launch();
@@ -261,6 +282,13 @@ try {
       assert.equal(scenario.synthesisTurns, 1);
       assert.equal(scenario.gate2Turns, 2);
       assert.equal(scenario.reportTurns, 1);
+      assert.ok(run.report.includes('Both reviews completed.'));
+      assert.ok(!run.report.includes(placeholder));
+      assert.ok(!run.report.includes(ambiguousExcerpt));
+      assert.equal(run.report.split(excerptHeading).length, 2);
+      for (const { document, source } of scenario.inputs) {
+        assert.ok(run.report.includes(`Source: ${document} (SHA-256 ${digest(source)})\n\n> ${excerpt}`));
+      }
       assert.deepEqual(run.checkpoints.filter(c => c.kind === 'gate').map(c => [c.title, c.status]), [[gateTitle, 'approved'], [gate2Title, 'approved']]);
       assert.ok(run.checkpoints.some(c => c.kind === 'final_review' && c.status === 'pending'));
       const db = new DatabaseSync(runtime.dbPath, { readOnly: true });

@@ -39,8 +39,9 @@ test("coverage accounts for the exact pinned room and rejects omitted readable e
   fs.mkdirSync(path.join(root, "room"));
   const excluded = "room/README.md";
   const unsupported = "room/image.pdf";
+  const ambiguous = "room/room\u00a0notes.md";
   const unreadable = "room/empty.md";
-  for (const file of [doc, second, excluded, unsupported, "other-matter.md"]) {
+  for (const file of [doc, second, excluded, unsupported, ambiguous, "other-matter.md"]) {
     fs.writeFileSync(path.join(root, file), "Financial results.\n");
   }
   fs.writeFileSync(path.join(root, unreadable), "");
@@ -55,9 +56,10 @@ test("coverage accounts for the exact pinned room and rejects omitted readable e
     { document: unreadable, status: "missing", reason: "missing, unstable or unreadable UTF-8" },
     { document: unsupported, status: "unsupported", reason: "unsupported file type" },
     { document: doc, status: "accepted", reason: "classified pinned readable document" },
+    { document: ambiguous, status: "unsupported", reason: "filename is ambiguous for the native read tool" },
   ]);
   assert.deepEqual(JSON.parse(completeHandoff(checked, checked.sources.map(reviewed))).coverage, checked.coverage);
-  for (const file of [excluded, unsupported, unreadable, "other-matter.md"]) {
+  for (const file of [excluded, unsupported, ambiguous, unreadable, "other-matter.md"]) {
     assert.throws(() => bind(doc, second, file), /unambiguous paths/);
   }
   assert.throws(() => bind(doc), error =>
