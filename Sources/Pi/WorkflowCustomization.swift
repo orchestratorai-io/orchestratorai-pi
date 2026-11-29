@@ -1,0 +1,458 @@
+import CryptoKit
+import Darwin
+import Foundation
+import Yams
+
+/// The editor accepts launch metadata and literal defaults. Executable YAML is
+/// reconstructed from a reviewed recipe, including when checking a saved version.
+struct WorkflowCustomization {
+    static let prefix = "pi-custom-"
+    static let group = "custom-workflows"
+
+    struct Values: Codable, Equatable {
+        var slug: String
+        var title: String
+        var description: String
+        var defaults: [String: String]
+    }
+
+    struct Version: Codable, Equatable {
+        let recipe: String
+        let number: Int
+        let values: Values
+
+        var id: String { "\(prefix)\(values.slug)-v\(number)" }
+    }
+
+    struct Step: Identifiable {
+        let id: Int
+        let depth: Int
+        let title: String
+        let detail: String
+        let isAttorneyGate: Bool
+    }
+
+    struct Draft: Identifiable {
+        let id = UUID()
+        let recipe: Recipe
+        let previous: Version?
+        var values: Values
+    }
+
+    struct Recipe {
+        let id: String
+        let launch: WorkflowLaunchSpec
+        let steps: [Step]
+        var isTemplate: Bool { id == templateID }
+
+        fileprivate let yaml: Node
+        fileprivate let launchYAML: Node
+        fileprivate let doc: String
+    }
+
+    struct Problem: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private static let header = "# Pi customized workflow 1: "
+    private static let guardFence = "orchestrator-guards"
+    private static let maximumBytes = 256 * 1024
+    private static let templateID = "document-intake-template"
+
+    // These reviewed recipes all use the generic target-based source scope.
+    // Revisit the recipe and its tests when changing a pinned workflow.
+    static let reviewedRecipes = [
+        "adversarial-brief": "7fc44532cf7e852f341eade448e9bc5e3475f3d2cfd8e9d39df6cd113ac98abd",
+        "compliance-audit": "3a870c145ba0f75b0b4c9b4ce40cb15db78dfd136e03b1dc6f7142e628ce259c",
+        "contract-review": "dbd1fa05bb3a059c660cc4b1e92b343c0ee1843bd11bf0ea99e03cd33814b12f",
+        "discovery-review": "8f3e503085d1b96d767ba094a2be7deab5ec65f9b5ab40fd891548d101b13da2",
+        "document-onboarding": "605ea656e12831ac0db281ebec217c803fbeeba856f079123cb5ce9a9605d97d",
+        "monte-carlo-trial-simulator": "6e34c0ce795a17fc3c454a9d3fb28f7432d1b6d3c9c58ea2d0570254fcc64c2d",
+    ]
+
+    static func customizationRestriction(for id: String) -> String? {
+        switch id {
+        case "due-diligence", "deal-memo":
+            return "The Due Diligence to Deal Memo handoff requires the built-in workflows."
+        case "kb-query", "legal-research", "deposition-prep", "cross-exam-simulation":
+            return "Knowledge-folder source tracking requires the built-in workflow."
+        case "sentinel":
+            return "Portfolio source tracking requires the built-in workflow."
+        case "persistent-case-team":
+            return "Matter record updates require the built-in workflow."
+        default:
+            return nil
+        }
+    }
+
+    private static let contractDependencies = [
+        "red-blue-review": "bd092ae908156fcbad611828f0936b84c95cc55ed2cae68ea0727d4712324aa4",
+        "summary-generation": "84d2898a0b36ba66f325af397cc849de0f341386b0763c5e5e253765816ef5c0",
+    ]
+
+    /// A small read-only flow using the existing document classifier persona.
+    private static let template = """
+    name: document-intake-template
+    description: Classify a document and identify intake questions for attorney review.
+    params:
+      - { name: target, required: true, description: Source document }
+      - { name: context, description: Intake goal }
+      - { name: run_id, default: "" }
+    doc: |-
+      ```orchestrator-launch
+      title: Document Intake
+      icon: doc.badge.plus
+      group: custom-workflows
+      file: { kind: file, label: document, param: target }
+      fields:
+        - { param: context, label: Intake goal, kind: text, default: Identify important terms and missing materials. }
+      review:
+        focusTitle: Attorney intake focus
+        focusSubtitle: Verify the intake findings against the source document.
+        blurb: Confirm the classification and flag any missing material before recording a decision.
+      ```
+    flow:
+      kind: agent
+      profile: document-classifier
+      label: intake-classification
+      task: |-
+        Classify the document at {params.target}.
+        Intake goal: {params.context}
+        Include an Attorney intake focus section with unchecked Markdown checklist items for counsel.
+        Return the complete report using pi_agents_submit_result.
+    """
+
+    let projectDirectory: URL
+
+    static func owns(_ id: String) -> Bool { id.lowercased().hasPrefix(prefix) }
+
+    func newDraft() throws -> Draft {
+        try makeDraft(recipe: loadRecipe(Self.templateID), titleSuffix: "", slug: "document-intake")
+    }
+
+    func edit(id: String) throws -> Draft {
+        if Self.owns(id) {
+            guard let (version, recipe, _) = verified(id: id) else {
+                throw Problem(message: "This saved workflow could not be verified against its reviewed recipe.")
+            }
+            return Draft(recipe: recipe, previous: version, values: version.values)
+        }
+        return try makeDraft(recipe: loadRecipe(id), titleSuffix: " Copy", slug: "\(id)-copy")
+    }
+
+    private func makeDraft(recipe: Recipe, titleSuffix: String, slug: String) -> Draft {
+        let launch = recipe.launch
+        return Draft(recipe: recipe, previous: nil, values: Values(
+            slug: slug, title: launch.title + titleSuffix, description: launch.description,
+            defaults: Dictionary(uniqueKeysWithValues: launch.fields.map { ($0.param, $0.defaultValue) })
+        ))
+    }
+
+    func issues(in draft: Draft) -> [String] {
+        let values = draft.values
+        var issues: [String] = []
+        if !Self.validSlug(values.slug) || (draft.previous.map { $0.values.slug != values.slug } ?? false) {
+            issues.append("Use 1–48 lowercase letters, digits, or single hyphens between words for the workflow ID.")
+        }
+        if !Self.validText(values.title, limit: 100, multiline: false) || values.title.trimmingCharacters(in: .whitespaces).isEmpty {
+            issues.append("Enter a title of 1–100 characters on one line.")
+        }
+        if !Self.validText(values.description, limit: 800, multiline: true) || values.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            issues.append("Enter a description of 1–800 characters.")
+        }
+        let fields = draft.recipe.launch.fields
+        if Set(values.defaults.keys) != Set(fields.map(\.param)) {
+            issues.append("Defaults must match the recipe's launch fields.")
+        }
+        issues.append(contentsOf: Self.fieldIssues(fields, values: values.defaults, project: projectDirectory))
+        return issues
+    }
+
+    private static func validText(_ value: String, limit: Int, multiline: Bool) -> Bool {
+        value.count <= limit && value.utf8.count <= limit * 4 && value.unicodeScalars.allSatisfy {
+            if $0 == "\n" || $0 == "\t" { return multiline }
+            return !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+        }
+    }
+
+    private static func validSlug(_ slug: String) -> Bool {
+        slug.utf8.count <= 48 && slug.range(of: "^[a-z0-9]+(-[a-z0-9]+)*$", options: [.regularExpression, .anchored])
+            .map { $0 == slug.startIndex..<slug.endIndex } == true
+    }
+
+    static func fieldIssues(_ fields: [LaunchField], values: [String: String], project: URL) -> [String] {
+        fields.compactMap { field in
+            let value = values[field.param] ?? ""
+            switch field.kind {
+            case .choice:
+                guard field.options.contains(value) else { return "Choose an option for \(field.label)." }
+            case .line:
+                guard validText(value, limit: 512, multiline: false) else {
+                    return "Use a single line of up to 512 characters for \(field.label)."
+                }
+            case .text:
+                guard validText(value, limit: 4000, multiline: true) else {
+                    return "Use up to 4,000 characters for \(field.label), with no control characters."
+                }
+            }
+            if field.param == "knowledge_dir", !value.isEmpty {
+                let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+                let root = project.standardizedFileURL.resolvingSymlinksInPath().path
+                let resolved = project.appendingPathComponent(value).standardizedFileURL.resolvingSymlinksInPath().path
+                guard parts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") }),
+                      resolved.hasPrefix(root + "/"),
+                      !resolved.dropFirst(root.count + 1).split(separator: "/").contains(where: { $0.hasPrefix(".") }) else {
+                    return "\(field.label) must be a relative folder inside this workspace."
+                }
+            }
+            return nil
+        }
+    }
+
+    private func loadRecipe(_ id: String) throws -> Recipe {
+        let yaml: String
+        var dependencies: [String: Node] = [:]
+        if id == Self.templateID {
+            yaml = Self.template
+        } else if let hash = Self.reviewedRecipes[id] {
+            yaml = try reviewedYAML(id: id, hash: hash)
+            if id == "contract-review" {
+                for (dependency, hash) in Self.contractDependencies {
+                    let source = try reviewedYAML(id: dependency, hash: hash)
+                    dependencies[dependency] = try Yams.compose(yaml: source)
+                }
+            }
+        } else {
+            throw Problem(message: Self.customizationRestriction(for: id)
+                          ?? "This workflow has no reviewed recipe for customization.")
+        }
+        guard let root = try Yams.compose(yaml: yaml), root["name"]?.string == id,
+              let doc = root["doc"]?.string,
+              case .body(let block) = WorkflowLaunchSpec.fencedBlock(named: WorkflowLaunchSpec.fenceName, in: doc),
+              let launchYAML = try Yams.compose(yaml: block),
+              let launch = WorkflowLaunchSpec.parse(yaml: yaml),
+              Set(launch.fields.map(\.param)).count == launch.fields.count,
+              launch.fields.allSatisfy({ launch.params[$0.param] != nil && $0.param != "run_id" && (launch.inputKind == .none || $0.param != launch.fileParam) }) else {
+            throw Problem(message: "Could not read the recipe's launch fields.")
+        }
+        var steps: [Step] = []
+        Self.preview(root["flow"] ?? root, dependencies: dependencies, depth: 0, steps: &steps)
+        return Recipe(id: id, launch: launch, steps: steps, yaml: root, launchYAML: launchYAML, doc: doc)
+    }
+
+    private func reviewedYAML(id: String, hash: String) throws -> String {
+        let data = try withWorkflowDirectory { fd in try Self.read("\(id).yaml", from: fd) }
+        guard let data, SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == hash,
+              let yaml = String(data: data, encoding: .utf8) else {
+            throw Problem(message: "The installed \(id) YAML does not match its reviewed recipe.")
+        }
+        return yaml
+    }
+
+    private static func preview(_ node: Node, dependencies: [String: Node], depth: Int, steps: inout [Step]) {
+        let kind = node["kind"]?.string ?? "agent"
+        let profile = node["profile"]?.string
+        let name = node["name"]?.string
+        let isGate = profile == "attorney-gate"
+        let title = node["label"]?.string ?? name ?? profile ?? kind.capitalized
+        let detail = isGate ? "Attorney decision" : (profile ?? kind.capitalized)
+        steps.append(Step(id: steps.count, depth: depth, title: title, detail: detail, isAttorneyGate: isGate))
+        if let name, kind == "workflow", let child = dependencies[name] {
+            preview(child["flow"] ?? child, dependencies: dependencies, depth: depth + 1, steps: &steps)
+        }
+        for step in node["steps"]?.array() ?? [] {
+            preview(step, dependencies: dependencies, depth: depth + 1, steps: &steps)
+        }
+        if let branches = node["branches"]?.mapping {
+            for branch in branches.values {
+                preview(branch, dependencies: dependencies, depth: depth + 1, steps: &steps)
+            }
+        }
+        for arm in node["cases"]?.array() ?? [] {
+            if let step = arm["then"] {
+                preview(step, dependencies: dependencies, depth: depth + 1, steps: &steps)
+            }
+        }
+        for key in ["body", "else", "reduce"] {
+            if let step = node[key] {
+                preview(step, dependencies: dependencies, depth: depth + 1, steps: &steps)
+            }
+        }
+    }
+
+    /// Preview and persistence share the same typed representation. Only
+    /// string scalars are introduced by the draft, so YAML syntax stays inert.
+    private func render(_ version: Version, recipe: Recipe, allowUnicode: Bool = true) throws -> Data {
+        let parameters = version.values.defaults
+        var root = recipe.yaml
+        var launch = recipe.launchYAML
+        root["name"] = Self.string(version.id)
+        root["description"] = Self.string(version.values.description)
+        if var mapping = root.mapping {
+            mapping["trigger"] = nil
+            root = .mapping(mapping)
+        }
+        launch["title"] = Self.string("\(version.values.title) · v\(version.number)")
+        launch["group"] = Self.string(Self.group)
+        if var fields = launch["fields"]?.sequence {
+            for i in fields.indices {
+                guard let name = fields[i]["param"]?.string, let value = parameters[name] else { continue }
+                fields[i]["default"] = Self.string(value)
+            }
+            launch["fields"] = .sequence(fields)
+        }
+        let opening = "```\(WorkflowLaunchSpec.fenceName)\n"
+        let closed = "\n```"
+        guard let start = recipe.doc.range(of: opening),
+              let end = recipe.doc.range(of: closed, range: start.upperBound..<recipe.doc.endIndex) else {
+            throw Problem(message: "The recipe's launch section could not be replaced.")
+        }
+        let block = try Yams.serialize(node: launch, width: -1).trimmingCharacters(in: .newlines)
+        let doc = String(recipe.doc[..<start.upperBound]) + block + String(recipe.doc[end.lowerBound...])
+        root["doc"] = Node(doc, .implicit, .literal)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let metadata = try encoder.encode(version).base64EncodedString()
+        // The guard reader finds the fence in the raw YAML. Preserve the
+        // literal doc block even when the recipe contains Unicode.
+        return Data(try "\(Self.header)\(metadata)\n\(Yams.serialize(node: root, allowUnicode: allowUnicode))".utf8)
+    }
+
+    private static func string(_ value: String) -> Node { Node(value, .implicit, .doubleQuoted) }
+
+    func save(_ draft: Draft) throws -> Version {
+        if let issue = issues(in: draft).first { throw Problem(message: issue) }
+        let recipe = try loadRecipe(draft.recipe.id)
+        if let previous = draft.previous {
+            guard verified(id: previous.id)?.0 == previous, previous.recipe == recipe.id else {
+                throw Problem(message: "The previous version changed on disk. Reopen it before saving.")
+            }
+        }
+        return try withWorkflowDirectory(createIfMissing: true) { fd in
+            let names = try workflowNames(in: fd)
+            let stem = "\(Self.prefix)\(draft.values.slug)-v"
+            let latest = names.filter { $0.hasPrefix(stem) }.compactMap { Int($0.dropFirst(stem.count)) }.max() ?? 0
+            let base = max(latest, draft.previous?.number ?? 0)
+            guard draft.previous != nil || base == 0 else {
+                throw Problem(message: "That workflow ID already exists. Choose another ID.")
+            }
+            guard base < Int.max else { throw Problem(message: "No version number is available.") }
+            let version = Version(recipe: recipe.id, number: base + 1, values: draft.values)
+            try Self.publish(render(version, recipe: recipe), named: "\(version.id).yaml", in: fd)
+            return version
+        }
+    }
+
+    func launchSpec(id: String) -> WorkflowLaunchSpec? {
+        guard let (_, _, yaml) = verified(id: id) else { return nil }
+        return WorkflowLaunchSpec.parse(yaml: yaml)
+    }
+
+    func canLaunch(_ launch: WorkflowLaunchSpec) -> Bool {
+        let id = launch.workflowName
+        guard let (version, recipe, yaml) = verified(id: id), WorkflowLaunchSpec.parse(yaml: yaml) == launch else { return false }
+        if case .body = WorkflowLaunchSpec.fencedBlock(named: Self.guardFence, in: recipe.doc) {
+            guard case .body = WorkflowLaunchSpec.fencedBlock(named: Self.guardFence, in: yaml) else { return false }
+        }
+        return (try? withWorkflowDirectory { fd in
+            var expectedNames: Set<String> = [id]
+            if version.recipe == "contract-review" {
+                expectedNames.formUnion(Self.contractDependencies.keys)
+            }
+            let filenames = Set(expectedNames.map { "\($0).yaml" })
+            return try expectedNames.isDisjoint(with: workflowNames(in: fd, excluding: filenames))
+        }) == true
+    }
+
+    private func verified(id: String) -> (Version, Recipe, String)? {
+        guard Self.owns(id), id.range(of: "^pi-custom-[a-z0-9-]{1,48}-v[1-9][0-9]*$", options: .regularExpression)
+            .map({ $0 == id.startIndex..<id.endIndex }) == true,
+              let data = try? withWorkflowDirectory({ try Self.read("\(id).yaml", from: $0) }),
+              let yaml = String(data: data, encoding: .utf8),
+              let firstLine = yaml.split(separator: "\n", maxSplits: 1).first, firstLine.hasPrefix(Self.header),
+              let metadata = Data(base64Encoded: String(firstLine.dropFirst(Self.header.count))),
+              let version = try? JSONDecoder().decode(Version.self, from: metadata),
+              version.id == id, version.number > 0,
+              let recipe = try? loadRecipe(version.recipe),
+              issues(in: Draft(recipe: recipe, previous: nil, values: version.values)).isEmpty else { return nil }
+        // Earlier versions can still be reopened and saved as a new version.
+        guard (try? render(version, recipe: recipe)) == data
+                || (try? render(version, recipe: recipe, allowUnicode: false)) == data else { return nil }
+        return (version, recipe, yaml)
+    }
+
+    private var directory: URL { projectDirectory.appendingPathComponent(".pi/workflows", isDirectory: true) }
+
+    private func workflowNames(in fd: Int32, excluding: Set<String> = []) throws -> [String] {
+        let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        var names: [String] = []
+        for url in urls where ["yaml", "yml", "json"].contains(url.pathExtension) && !excluding.contains(url.lastPathComponent) {
+            names.append(url.deletingPathExtension().lastPathComponent.lowercased())
+            // Pi accepts symlinked workflow files, so include their declared names in collision checks.
+            if let data = try Self.read(url.lastPathComponent, from: fd, allowSymlink: true),
+               let yaml = String(data: data, encoding: .utf8),
+               let name = (try? Yams.compose(yaml: yaml))?["name"]?.string {
+                names.append(name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            }
+        }
+        return names
+    }
+
+    /// Pin each directory by descriptor, rejecting symlinks for both workspace
+    /// components. Publishing uses an exclusive rename in that same directory.
+    private func withWorkflowDirectory<T>(createIfMissing: Bool = false, _ work: (Int32) throws -> T) throws -> T {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let workspace = open(projectDirectory.standardizedFileURL.resolvingSymlinksInPath().path, flags)
+        guard workspace >= 0 else { throw Self.ioProblem() }
+        defer { close(workspace) }
+        let project = openat(workspace, ".pi", flags)
+        guard project >= 0 else { throw Self.ioProblem() }
+        defer { close(project) }
+        if createIfMissing, mkdirat(project, "workflows", 0o755) != 0, errno != EEXIST {
+            throw Self.ioProblem()
+        }
+        let workflows = openat(project, "workflows", flags)
+        guard workflows >= 0 else { throw Self.ioProblem() }
+        defer { close(workflows) }
+        return try work(workflows)
+    }
+
+    private static func read(_ name: String, from directory: Int32, allowSymlink: Bool = false) throws -> Data? {
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (allowSymlink ? 0 : O_NOFOLLOW)
+        let file = openat(directory, name, flags)
+        if file < 0, errno == ENOENT { return nil }
+        guard file >= 0 else { throw ioProblem() }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(file, &info) == 0 else { throw ioProblem() }
+        guard info.st_mode & S_IFMT == S_IFREG else { return nil }
+        guard info.st_size <= maximumBytes else {
+            throw Problem(message: "Expected a regular workflow YAML file under 256 KB.")
+        }
+        let data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
+        guard data.count <= maximumBytes else { throw Problem(message: "Workflow YAML is too large.") }
+        return data
+    }
+
+    private static func publish(_ data: Data, named name: String, in directory: Int32) throws {
+        guard data.count <= maximumBytes else { throw Problem(message: "Workflow YAML is too large.") }
+        let temporary = ".pi-custom-\(UUID().uuidString).tmp"
+        let file = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard file >= 0 else { throw ioProblem() }
+        defer { _ = unlinkat(directory, temporary, 0) }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+        try handle.close()
+        if renameatx_np(directory, temporary, directory, name, UInt32(RENAME_EXCL)) != 0 {
+            if errno == EEXIST { throw Problem(message: "That version already exists. Reopen the workflow and try again.") }
+            throw ioProblem()
+        }
+    }
+
+    private static func ioProblem() -> Problem {
+        let reason = String(cString: strerror(errno))
+        return Problem(message: "Could not access .pi/workflows safely. \(reason).")
+    }
+}

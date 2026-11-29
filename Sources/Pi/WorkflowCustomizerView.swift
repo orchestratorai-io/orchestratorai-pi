@@ -1,0 +1,148 @@
+import SwiftUI
+
+struct WorkflowCustomizerView: View {
+    let customizer: WorkflowCustomization
+    let onSave: (WorkflowCustomization.Version) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State var draft: WorkflowCustomization.Draft
+    @State private var saveError: String?
+
+    private var issues: [String] { customizer.issues(in: draft) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(draft.previous == nil
+                     ? (draft.recipe.isTemplate ? "New Workflow" : "Duplicate & Customize")
+                     : "Customize Workflow")
+                    .font(.title2.weight(.semibold))
+                Text("Based on \(draft.recipe.launch.title). Saved versions appear under Custom Workflows.")
+                    .foregroundStyle(.secondary)
+            }
+            .padding(20)
+
+            Divider()
+            HSplitView {
+                editor
+                    .frame(minWidth: 330)
+                preview
+                    .frame(minWidth: 300)
+            }
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                if let issue = saveError ?? issues.first {
+                    Label(issue, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.red)
+                        .accessibilityIdentifier("customizer.issue")
+                }
+                HStack {
+                    Text(".pi/workflows")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel", role: .cancel) { dismiss() }
+                        .accessibilityIdentifier("customizer.cancel")
+                    Button(draft.previous == nil ? "Save Workflow" : "Save New Version") {
+                        do {
+                            let version = try customizer.save(draft)
+                            onSave(version)
+                            dismiss()
+                        } catch {
+                            saveError = error.localizedDescription
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!issues.isEmpty)
+                    .accessibilityIdentifier("customizer.save")
+                }
+            }
+            .padding(16)
+        }
+        .frame(minWidth: 740, idealWidth: 880, minHeight: 540, idealHeight: 620)
+        .onChange(of: draft.values.slug) { _, _ in saveError = nil }
+    }
+
+    private var editor: some View {
+        Form {
+            Section("Workflow") {
+                TextField("Title", text: $draft.values.title)
+                    .accessibilityIdentifier("customizer.title")
+                TextField("Workflow ID", text: $draft.values.slug)
+                    .disabled(draft.previous != nil)
+                    .accessibilityIdentifier("customizer.slug")
+                TextField("Description", text: $draft.values.description, axis: .vertical)
+                    .lineLimit(2...5)
+                    .accessibilityIdentifier("customizer.description")
+            }
+            Section("Launch Defaults") {
+                ForEach(draft.recipe.launch.fields) { field in
+                    let value = Binding(
+                        get: { draft.values.defaults[field.param] ?? "" },
+                        set: { draft.values.defaults[field.param] = $0 }
+                    )
+                    switch field.kind {
+                    case .choice:
+                        Picker(field.label, selection: value) {
+                            ForEach(field.options, id: \.self) { Text($0).tag($0) }
+                        }
+                        .accessibilityIdentifier("customizer.default.\(field.param)")
+                    case .line:
+                        TextField(field.label, text: value)
+                            .accessibilityIdentifier("customizer.default.\(field.param)")
+                    case .text:
+                        TextField(field.label, text: value, axis: .vertical)
+                            .lineLimit(2...5)
+                            .accessibilityIdentifier("customizer.default.\(field.param)")
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var preview: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                let launch = draft.recipe.launch
+                Text("Workflow Preview").font(.headline)
+                Label(
+                    launch.inputKind == .none ? "Typed inputs" : "Choose a \(launch.fileLabel) at launch",
+                    systemImage: launch.inputKind == .folder ? "folder" : "doc.text"
+                )
+                let gates = draft.recipe.steps.filter(\.isAttorneyGate).count
+                Text(gates == 0
+                     ? "Attorney review after the report"
+                     : "Attorney review during the workflow and after the report")
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("customizer.review")
+                Divider()
+                ForEach(draft.recipe.steps) { step in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: step.isAttorneyGate ? "hand.raised" : "circle")
+                            .font(.caption)
+                            .foregroundStyle(step.isAttorneyGate ? Color.orange : Color.secondary)
+                            .padding(.top, 3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(step.title)
+                            if step.detail != step.title {
+                                Text(step.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.leading, CGFloat(step.depth) * 14)
+                }
+                Divider()
+                Label("Final attorney review", systemImage: "checkmark.seal")
+                Text(launch.review.blurb)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+    }
+}

@@ -162,6 +162,25 @@ The Activity disclosure shows the journal: each node's start/finish, the model u
 
 ## Legal workflow catalog
 
+In the Mac app, choose **Duplicate & Customize…** on a workflow with a reviewed
+recipe, or **New Workflow…** in the sidebar for the Document Intake template.
+Edit the title, description, and launch defaults, then preview the steps and
+attorney review checkpoints before saving. **Save Workflow** adds the YAML to
+`.pi/workflows` under **Custom Workflows**. **Customize…** on a saved copy opens
+it for **Save New Version**, keeping each earlier version available in the
+sidebar. A run starts when you select **Start local workflow** on its launch card.
+
+You can duplicate Document Onboarding, Contract Review, Brief Stress Test,
+Discovery Review, Compliance Audit, and Trial Simulator. Use the built-in
+workflows for the Due Diligence to Deal Memo handoff, knowledge-folder source
+tracking (Knowledge Base Query, Legal Research, Deposition Prep, and Cross-Exam
+Simulation), Portfolio Sentinel source tracking, and Matters record updates.
+
+The editor keeps each recipe’s execution steps, agents, and review gates fixed.
+It checks saved YAML against the installed reviewed recipe before launch. If the
+installed recipe changes, its saved copies stay on disk and require a matching
+reviewed recipe to launch.
+
 All fourteen Legal workflows are Ready: each has a `.pi/workflows/{id}.yaml` carrying both its flow and its
 launch UI. Every one below has completed at least one full run on `qwen3.6` through Ollama.
 
