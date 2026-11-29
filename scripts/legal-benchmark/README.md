@@ -6,7 +6,7 @@ This adapter stages an explicitly pinned synthetic fixture pack for Pi and can r
 
 Supply an authorized evaluator checkout with `scripts/legal-benchmark/{pack.json,rubric.md,judge-schema.json,synthetic.mjs,score.mjs}` and its fixture dependencies. The selected fixture revision supplies the pack, source adapter, rubric and schema. Source files on disk must match the pack and the Git blobs. Only repository-authored synthetic showcases are supported.
 
-Use Node with `node:sqlite`, Pi, and the pinned pi-agents package. Generation uses loopback Ollama with the Pi default Qwen model and Clef product guards. npm setup uses the local cache. Start with an owner-only directory outside the checkout. Keep prompts, receipts, verdicts, scorecards and journals in private storage. The root and paths below it must be canonical. Use owner-only permissions for evidence directories and files, typically `0700` and `0600`. Apply those permissions to copies of older evidence before reuse. The adapter rejects symlinked directories and linked evidence files and atomically replaces its packet, receipt and scorecard outputs.
+Use Node 22.19.0 or newer. Generation installs the workspace-pinned Pi 1.7.0, pi-agents 0.21.0, and extension locks into the isolated project from the npm cache. Generation uses loopback Ollama with the Pi default Qwen model and Clef product guards. npm setup uses the local cache. Start with an owner-only directory outside the checkout. Keep prompts, receipts, verdicts, scorecards and journals in private storage. The root and paths below it must be canonical. Use owner-only permissions for evidence directories and files, typically `0700` and `0600`. Apply those permissions to copies of older evidence before reuse. The adapter rejects symlinked directories and linked evidence files and atomically replaces its packet, receipt and scorecard outputs.
 
 ```sh
 evaluator=/path/to/authorized/evaluator
@@ -35,6 +35,19 @@ Use a clean Pi checkout and a fresh run ID for each attempt. The runner archives
 
 A fresh Deal Memo attempt can opt in to `--inline-term-sheet` to attach the full verified extract through the existing source hook, up to 32 KiB. With a completed parent, use `--reuse-parent=UTC-ID` to verify and reuse that parent from the evidence directory. A separate `--memo-thinking-off` option disables thinking in the five parallel section drafters. Report these as recovery settings. A reused parent's runtime plus the child runtime excludes the gap between attempts. Default and recovery runs can differ in both quality and time. Keep failed attempts in the private evidence.
 
+For new generations the record pins a judge-report projection that removes the
+mechanically attached source-context section before the judge and shared grader see the report.
+The `exclude-source-excerpts-v2` projection also removes copied source metadata in References
+when its path and digest match that attachment. It removes adjacent, explicitly formatted exact
+excerpt copies for that source. Independent citations and quotations in the authored findings
+stay in the report. Other formatting and paraphrases are outside this rule. Records pinned to
+`exclude-source-excerpts-v1` keep their section-only projection.
+The product export and journal retain the excerpts. Fresh Deal Memo generation pins the
+completed local parent, export digest, and staged input before launch. Recovery from a different
+sandbox verifies the archived journal and digest separately. That memo input has no matching parent
+in its own journal and therefore shows a source-context gap. Archived records without a projection pin
+retain their original projection and scorecard fields.
+
 ## Replay
 
 Review each prepared packet and approve its exact digest through the authorized judging flow. Replay consumes that flow’s saved `judge.json` and requires the exact expected judge model ID. The command checks the canonical source text, saved record and rebuilt prompt against the receipt. The saved verdict must identify the same prompt and model. Historical records can replay from a scratch copy with the record, receipt, prompt and verdict. Preparing a new packet also requires the completed SQLite journal.
@@ -48,6 +61,6 @@ node scripts/legal-benchmark/run.mjs replay \
 To apply a shared scorer correction, add `--scorer-revision="$corrected_scorer_commit"` while keeping the fixture pin and saved verdict the same. Each scorer writes a separate `replay-<scorer-commit>.json`. The output records both pins and the scorer digest. Compare both stacks only under the same scoring revision. An offline replay verifies the saved evidence and calculation. A single accepted generation per case establishes a baseline on synthetic material. The benchmark does not establish repeatability or attorney calibration.
 
 ```sh
-node --test scripts/legal-benchmark/interop.test.mjs
+node --test scripts/legal-benchmark/*.test.mjs
 npm test --prefix .pi/extensions/orchestrator
 ```

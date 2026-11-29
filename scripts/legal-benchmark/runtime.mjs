@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,7 +11,8 @@ import { git, save } from './interop.mjs';
 const ollama = 'http://127.0.0.1:11434';
 export const model = 'qwen3.6:35b-mlx';
 const guardModel = 'clef';
-const npmEnv = { PATH: process.env.PATH, npm_config_audit: 'false', npm_config_fund: 'false',
+const npmEnv = { PATH: process.env.PATH,
+  ...(process.env.npm_config_cache && { npm_config_cache: process.env.npm_config_cache }), npm_config_audit: 'false', npm_config_fund: 'false',
   npm_config_update_notifier: 'false' };
 const automated = 'Approved by the synthetic benchmark runner. No substantive attorney direction.';
 const allowedGates = {
@@ -57,20 +58,9 @@ export async function setup(root, revision, evidence, work, { inlineSourceBytes,
     await writeFile(file, parts[0] + marker +
       parts[1].replaceAll('profile: deal-memo-drafter', `profile: ${sectionProfile}`));
   }
-  const settingsFile = path.join(project, '.pi/settings.json');
-  const settings = JSON.parse(await readFile(settingsFile, 'utf8'));
-  if (settings.packages?.length !== 1 || settings.packages[0] !== 'npm:pi-agents@0.21.0') {
-    throw new Error('Expected the pinned Pi agents package');
-  }
-  execFileSync('npm', ['ci', '--ignore-scripts', '--offline'], {
-    cwd: path.join(project, '.pi/extensions/orchestrator'), env: npmEnv,
-  });
-  // Pi resolves project npm packages in .pi/npm. Populate its cache before
-  // enabling offline startup in both the root and the delegated processes.
-  const packageDir = path.join(project, '.pi/npm');
-  await mkdir(packageDir);
-  execFileSync('npm', ['install', '--offline', '--ignore-scripts', '--no-save', '--legacy-peer-deps',
-    'pi-agents@0.21.0'], { cwd: packageDir, env: npmEnv });
+  const runtimeDir = path.join(project, '.pi/runtime');
+  execFileSync(path.join(runtimeDir, 'install'), ['--offline'], { cwd: project, env: npmEnv });
+  const packageDir = path.join(runtimeDir, 'agents');
   // pi-agents 0.21 hardcodes delegated sessions under the OS home even
   // when Pi has an isolated agent directory. Redirect that one path in
   // the disposable dependency copy, leaving the workflow engine intact.
@@ -86,7 +76,7 @@ export async function setup(root, revision, evidence, work, { inlineSourceBytes,
     api: 'openai-completions', baseUrl: `${ollama}/v1`, apiKey: 'ollama',
     models: [{ id: model, contextWindow: 262144, input: ['text'], reasoning: true }],
   } } });
-  return { project, agent, dbPath: path.join(project, 'data/orchestrator.sqlite') };
+  return { project, agent, launcher: path.join(runtimeDir, 'pi'), dbPath: path.join(project, 'data/orchestrator.sqlite') };
 }
 
 export async function modelInfo() {
@@ -161,7 +151,7 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
   await verifyJournalFiles(evidence, dbPath, { allowMissing: true });
   const log = createWriteStream(path.join(work, `${id}.stderr.log`), { flags: 'wx', mode: 0o600 });
   await new Promise((resolve, reject) => log.once('open', resolve).once('error', reject));
-  const child = spawn('pi', ['--mode', 'rpc', '--approve', '--no-session', '--provider', 'ollama', '--model', model],
+  const child = spawn(runtime.launcher, ['--mode', 'rpc', '--approve', '--no-session', '--provider', 'ollama', '--model', model],
     { cwd: project, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
   child.stderr.pipe(log);
   child.stdin.on('error', () => {});
@@ -175,6 +165,8 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
     if (response?.op === 'start') start = response;
   });
   const started = Date.now();
+  const isTerminal = (state) => state && ['completed', 'failed', 'stopped'].includes(state.status);
+  let getRun, deadlineOrExitError;
   try {
     send(child, 'ping', 'ping', {});
     while (!ping && !exited && !launchError && Date.now() - started < 30_000 && !signal.aborted) await delay(100);
@@ -182,13 +174,13 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
     await verifyJournalFiles(evidence, dbPath);
     db = new DatabaseSync(dbPath);
     db.exec('PRAGMA busy_timeout = 5000');
-    const getRun = db.prepare('SELECT * FROM runs WHERE id = ?');
+    getRun = db.prepare('SELECT * FROM runs WHERE id = ?');
     const pending = db.prepare("SELECT id, title FROM checkpoints WHERE run_id = ? AND kind = 'gate' AND status = 'pending'");
     const approve = db.prepare("UPDATE checkpoints SET status = 'approved', decision_comment = ?, decided_at = ? WHERE id = ? AND status = 'pending'");
     send(child, id, 'start', { runId: id, workflow, model, params, sourceDocument: params.target });
     while (!exited && !signal.aborted && Date.now() - started <= timeoutMs) {
       row = getRun.get(id);
-      if (row && ['completed', 'failed', 'stopped'].includes(row.status)) break;
+      if (isTerminal(row)) break;
       if (start?.ok === false) throw new Error(start.error);
       for (const gate of pending.all(id)) {
         if (!allowedGates[workflow].includes(gate.title)) throw new Error(`Unexpected benchmark gate: ${gate.title}`);
@@ -196,8 +188,10 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
       }
       await delay(400);
     }
-    if (!row || !['completed', 'failed', 'stopped'].includes(row.status)) {
-      throw new Error(exited ? 'Pi exited before a terminal journal state' : signal.aborted ? 'Interrupted' : 'Workflow deadline exceeded');
+    row = getRun.get(id);
+    if (!isTerminal(row)) {
+      if (signal.aborted) throw new Error('Interrupted');
+      deadlineOrExitError = exited ? 'Pi exited before a terminal journal state' : 'Workflow deadline exceeded';
     }
   } catch (error) {
     launchError = error.message;
@@ -212,6 +206,10 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
     }
     lines.close();
   }
+  // The journal can commit between the final poll and process exit. The
+  // isolated process group is now closed, so this snapshot is final.
+  if (getRun) row = getRun.get(id);
+  if (deadlineOrExitError && !isTerminal(row)) launchError = deadlineOrExitError;
   const events = db?.prepare('SELECT * FROM run_events WHERE run_id = ? ORDER BY seq').all(id) ?? [];
   const checkpoints = db?.prepare('SELECT id, kind, title, status, requested_at, decided_at FROM checkpoints WHERE run_id = ? ORDER BY requested_at').all(id) ?? [];
   const guards = db?.prepare('SELECT rubric, decision, model, input_tokens FROM evaluations WHERE run_id = ? ORDER BY at').all(id) ?? [];
@@ -219,11 +217,12 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
   const metrics = await sessionMetrics(events, project, evidence);
   return {
     workflow, id, params, status: launchError ? 'failed' : row.status, error: launchError ?? row.error,
+    journal_status: row?.status ?? null,
     started_at: row?.started_at ?? new Date(started).toISOString(),
     completed_at: row?.completed_at ?? new Date().toISOString(),
     wall_time_sec: row?.started_at && row.completed_at
       ? (Date.parse(row.completed_at) - Date.parse(row.started_at)) / 1000 : (Date.now() - started) / 1000,
     report: row?.result_markdown ?? null, checkpoints, guards, metrics,
-    steps: events.filter(({ type }) => ['node_completed', 'node_failed', 'node_model', 'gate_skipped', 'report_guard'].includes(type)),
+    steps: events.filter(({ type }) => ['node_completed', 'node_failed', 'node_model', 'gate_skipped', 'report_guard', 'submitted_via_prose_adapter'].includes(type)),
   };
 }

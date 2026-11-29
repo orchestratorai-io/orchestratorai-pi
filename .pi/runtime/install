@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+runtime_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--offline" ]; }; then
+  echo "Usage: .pi/runtime/install [--offline]" >&2
+  exit 2
+fi
+node_bin=$(command -v node) || {
+  echo "Pi runtime preflight: Node 22.19.0 or newer is required. Select a supported Node on PATH." >&2
+  exit 78
+}
+"$node_bin" "$runtime_dir/preflight.cjs" --node-only
+npm ci --prefix "$runtime_dir" --omit=dev --ignore-scripts --no-audit --no-fund "$@"
+npm ci --prefix "$runtime_dir/agents" --omit=dev --legacy-peer-deps --ignore-scripts --no-audit --no-fund "$@"
+npm ci --prefix "$runtime_dir/../extensions/orchestrator" --omit=dev --ignore-scripts --no-audit --no-fund "$@"
+"$runtime_dir/pi" --check

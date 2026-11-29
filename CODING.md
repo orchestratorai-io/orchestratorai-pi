@@ -19,10 +19,10 @@ Pi-native legal agent workspace (not a second web platform). Since 2026-11-23 Pi
 - Mac Studio only for coding
 - Commit and push to `main` (default branch may be `master` on GitHub — confirm local default before push)
 - Never commit secrets or embed cloud credentials in the Mac app
-- Only approve/trust Pi project resources you have reviewed (`pi --approve`)
+- Only approve/trust Pi project resources you have reviewed (`.pi/runtime/pi --approve`)
 
 ## Verify done
-- `pi --approve` from repo root; run a fixture workflow (e.g. `fixtures/example-nda.md`)
+- Run `.pi/runtime/install` from the repo root, then launch `.pi/runtime/pi --approve` and run a fixture workflow (e.g. `fixtures/example-nda.md`)
 - `./scripts/build-app.sh` then `open dist/Pi.app`
 
 ## Claude working directory

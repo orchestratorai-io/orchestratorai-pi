@@ -35,6 +35,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
+import { VERSION } from "@earendil-works/pi-coding-agent";
+import runtimePreflight from "../../runtime/preflight.cjs";
 import type { RunStore, RunRow } from "./store";
 import { Journal } from "./journal.ts";
 import { ExtensionRuntime } from "./runtime.ts";
@@ -42,6 +44,9 @@ import { DecisionClient, runRubric, type Rubric } from "./decisions/index.ts";
 import { guardBlock, validateSpec, runGuards, type GuardContext, type GuardSpec } from "./guards.ts";
 import { attorneyGate, consoleAttached, gateRun, sleep, SKIPPED } from "./gate.ts";
 import { ollamaThinkingPayload } from "./ollama-thinking.ts";
+import { registerSourcePassages } from "./source-passages.ts";
+import { registerDealMemoHandoff } from "./deal-memo-handoff.ts";
+import { registerDealMemoResult } from "./deal-memo-result.ts";
 import { registerRequiredSource } from "./require-source.ts";
 import { runFollowUp } from "./follow-up.ts";
 import { registerDiligenceEvidence } from "./diligence-evidence.ts";
@@ -113,6 +118,21 @@ function piAgentsBus(pi: any) {
 // -------------------------------------------------------------- extension
 
 export default function orchestrator(pi: any) {
+  let runtimeError = runtimePreflight.runtimeError(process.versions.node, VERSION);
+  if (!runtimeError) {
+    try {
+      if (fs.realpathSync(process.argv[1]) !== fs.realpathSync(runtimePreflight.cliEntry)) {
+        runtimeError = "Launch Pi through .pi/runtime/pi in this workspace.";
+      }
+    } catch {
+      runtimeError = "Install the pinned Pi runtime with .pi/runtime/install, then launch .pi/runtime/pi.";
+    }
+  }
+  runtimeError ??= runtimePreflight.installedRuntimeError();
+  if (runtimeError) {
+    fs.writeSync(2, `Pi runtime preflight: ${runtimeError}\n`);
+    process.exit(78);
+  }
   const agents = piAgentsBus(pi);
   // The store link and the heartbeat timer are per process, not per copy of this
   // extension: a reload or session switch loads a new copy while runs go on (runtime.ts).
@@ -126,6 +146,9 @@ export default function orchestrator(pi: any) {
   if (process.env.PI_AGENTS_DEPTH) {
     registerRequiredSource(pi);
     registerDiligenceEvidence(pi);
+    registerDealMemoResult(pi, (session) => rt.store?.recordAdaptedSubmission(session));
+    registerSourcePassages(pi, openStore);
+    registerDealMemoHandoff(pi, openStore);
   }
 
   function openStore(cwd: string): RunStore {
@@ -404,8 +427,9 @@ export default function orchestrator(pi: any) {
       }
       let runParams: Record<string, unknown> = {};
       try { runParams = JSON.parse(run.params_json) as Record<string, unknown>; } catch { /* none */ }
+      const memoInput = run.workflow === "deal-memo" ? db.verifyDealMemoHandoff(run).source : undefined;
       const out = await runGuards(guardCtx, spec, {
-        report, params: runParams, projectDir,
+        report, params: runParams, projectDir, citationRecord: memoInput ? [{ name: memoInput.document, text: memoInput.text }] : undefined,
         stepOutput: (label) => db.latestStepOutput(run.id, label),
       });
       return reply(out.decision, out.markdown);

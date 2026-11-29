@@ -179,7 +179,8 @@ reducer; token-level streaming is per-agent, not per-token in the UI. Neither ch
 # app
 ./scripts/build-app.sh && open dist/Pi.app          # PI_PROJECT_PATH=<repo> if it can't find .pi
 # runtime
-pi --approve                                         # TUI; /contract-review fixtures/example-nda.md
+.pi/runtime/install                                  # workspace setup with Node 22.19.0 or newer
+.pi/runtime/pi --approve                             # TUI; /contract-review fixtures/example-nda.md
 sqlite3 data/orchestrator.sqlite 'select title,status,agents from runs order by created_at desc limit 10;'
 # guards
 cd .pi/extensions/orchestrator && DECISION_BASE_URL=http://gg-macstudio:11434 npm run cases   # 29/29 on clef

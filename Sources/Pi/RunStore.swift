@@ -269,6 +269,7 @@ final class RunStore: @unchecked Sendable {
     /// were, so without these the app reading a store Pi has not opened since an
     /// upgrade found no `step_index`/`value_json` and showed no step outputs.
     static let migrations: [(table: String, column: String, ddl: String)] = [
+        ("runs", "deal_memo_handoff_json", "ALTER TABLE runs ADD COLUMN deal_memo_handoff_json TEXT"),
         ("runs", "source_manifest_json", "ALTER TABLE runs ADD COLUMN source_manifest_json TEXT"),
         ("follow_up_requests", "stage", "ALTER TABLE follow_up_requests ADD COLUMN stage TEXT"),
         ("runs", "flow_json", "ALTER TABLE runs ADD COLUMN flow_json TEXT"),
@@ -299,6 +300,10 @@ final class RunStore: @unchecked Sendable {
             CREATE TRIGGER IF NOT EXISTS run_source_manifest_immutable
             BEFORE UPDATE OF source_manifest_json ON runs BEGIN
               SELECT RAISE(ABORT, 'Run source manifests are immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS deal_memo_handoff_immutable
+            BEFORE UPDATE OF deal_memo_handoff_json ON runs BEGIN
+              SELECT RAISE(ABORT, 'Deal Memo handoffs are immutable');
             END;
             """
         guard exec(protectManifest) else {

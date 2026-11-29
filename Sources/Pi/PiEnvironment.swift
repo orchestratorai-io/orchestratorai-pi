@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 /// Where Pi lives and whether it will load this project's resources.
 enum PiEnvironment {
@@ -18,29 +19,15 @@ enum PiEnvironment {
         return candidates.first ?? URL(fileURLWithPath: fileManager.currentDirectoryPath)
     }
 
-    /// The `pi` launcher. Finder-launched apps get a minimal PATH, so we look in
-    /// the usual npm/homebrew places explicitly.
-    static func findPiExecutable() -> String? {
-        let fileManager = FileManager.default
-        if let configured = ProcessInfo.processInfo.environment["PI_PATH"],
-           fileManager.isExecutableFile(atPath: configured) {
-            return configured
-        }
-        let home = fileManager.homeDirectoryForCurrentUser.path
-        var candidates = [
-            "\(home)/.npm-global/bin/pi",
-            "/opt/homebrew/bin/pi",
-            "/usr/local/bin/pi",
-            "\(home)/.local/bin/pi"
-        ]
-        if let versions = try? fileManager.contentsOfDirectory(atPath: "\(home)/.nvm/versions/node") {
-            candidates += versions.sorted(by: >).map { "\(home)/.nvm/versions/node/\($0)/bin/pi" }
-        }
-        for entry in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
-            candidates.append("\(entry)/pi")
-        }
-        return candidates.first(where: { fileManager.isExecutableFile(atPath: $0) })
+    /// The managed launcher and both locked npm graphs live in the selected workspace.
+    static func findPiExecutable(projectDirectory: URL) -> String? {
+        let launcher = projectDirectory.appendingPathComponent(".pi/runtime/pi").path
+        return FileManager.default.isExecutableFile(atPath: launcher) ? launcher : nil
     }
+
+    static let runtimeSetupMessage =
+        "Run .pi/runtime/install in this workspace with Node 22.19.0 or newer to install Pi CLI 1.7.0."
+    static let runtimePreflightExit: Int32 = 78
 
     /// PATH for the Pi process: pi-agents spawns delegated `pi` children by
     /// name, and pi's own launcher needs `node`, so both directories must be
@@ -104,13 +91,13 @@ enum PiEnvironment {
         let fileManager = FileManager.default
         let resolvedPi = URL(fileURLWithPath: piExecutable).resolvingSymlinksInPath().deletingLastPathComponent().path
         let piDir = URL(fileURLWithPath: piExecutable).deletingLastPathComponent().path
-        var entries = [piDir, resolvedPi, "/opt/homebrew/bin", "/usr/local/bin"]
+        let existing = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
+        var entries = [piDir, resolvedPi] + existing + ["/opt/homebrew/bin", "/usr/local/bin"]
         if let versions = try? fileManager.contentsOfDirectory(atPath: "\(fileManager.homeDirectoryForCurrentUser.path)/.nvm/versions/node") {
             entries += versions.sorted(by: >).map { "\(fileManager.homeDirectoryForCurrentUser.path)/.nvm/versions/node/\($0)/bin" }
         }
-        let existing = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
         var seen = Set<String>()
-        env["PATH"] = (entries + existing).filter { seen.insert($0).inserted }.joined(separator: ":")
+        env["PATH"] = entries.filter { seen.insert($0).inserted }.joined(separator: ":")
         // Tells the extension (and the delegated agents, which inherit it) that this app is
         // watching, so an attorney gate waits for a decision here. A terminal Pi lacks it and
         // skips the gate instead of waiting 12 hours for a console nobody has open.
@@ -120,8 +107,17 @@ enum PiEnvironment {
 
     // MARK: Project trust
 
-    private static var trustFile: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pi/agent/trust.json")
+    static func trustFile(for projectDirectory: URL) -> URL {
+        let agentDirectory: URL
+        if let configured = ProcessInfo.processInfo.environment["PI_CODING_AGENT_DIR"], !configured.isEmpty {
+            let path = (configured as NSString).expandingTildeInPath
+            agentDirectory = path.hasPrefix("/")
+                ? URL(fileURLWithPath: path, isDirectory: true)
+                : projectDirectory.appendingPathComponent(path, isDirectory: true)
+        } else {
+            agentDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pi/agent")
+        }
+        return agentDirectory.standardizedFileURL.appendingPathComponent("trust.json")
     }
 
     private static func canonical(_ url: URL) -> String {
@@ -129,11 +125,14 @@ enum PiEnvironment {
     }
 
     /// Delegated agents are spawned by pi-agents without `--approve`, so the
-    /// project must be trusted persistently in `~/.pi/agent/trust.json` or the
+    /// project must be trusted persistently in the Pi profile's `trust.json` or the
     /// children will not load project skills, profiles, or the gate tool.
-    static func isProjectTrusted(_ projectDirectory: URL) -> Bool {
-        guard let data = try? Data(contentsOf: trustFile),
+    static func isProjectTrusted(_ projectDirectory: URL, trustFile: URL? = nil) -> Bool {
+        guard let data = try? Data(contentsOf: trustFile ?? self.trustFile(for: projectDirectory)),
               let decisions = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        for value in decisions.values where !(value is NSNull) {
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        }
         var dir = canonical(projectDirectory)
         while true {
             if let decision = decisions[dir] as? Bool { return decision }
@@ -145,6 +144,7 @@ enum PiEnvironment {
 
     /// Same file and shape pi's own `/trust` command writes: `{ "<canonical dir>": true }`.
     static func trustProject(_ projectDirectory: URL) throws {
+        let trustFile = trustFile(for: projectDirectory)
         var decisions: [String: Any] = [:]
         if let data = try? Data(contentsOf: trustFile),
            let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {

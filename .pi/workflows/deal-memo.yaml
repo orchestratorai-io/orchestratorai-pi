@@ -4,13 +4,17 @@ trigger: when the user asks to draft a deal memo from diligence findings
 params:
   - { name: target, required: true, description: "Path to the completed diligence report or record" }
   - { name: transaction, default: "Proposed acquisition of the target company; buyer-side memo.", description: "Transaction and structure" }
+  - { name: parent_run_id, default: "", description: "Optional completed local diligence run ID. Required if multiple runs match the input." }
   - { name: run_id, default: "", description: "OrchestratorAI run id (set by the app; leave empty from the TUI)" }
 doc: |-
   Composition: intake -> 5 section drafters in parallel (reps & warranties, indemnification, disclosure
   schedules, conditions precedent, covenants) -> synthesis -> **gate** -> finalize.
   Ported from orchestratorai-local `legal/workflows/deal-memo`. Local validates citation ids against a
   registry and retries; here the drafters are instructed to cite only ids present in the record and the
-  synthesizer flags any citation it cannot find.
+  synthesizer flags any citation it cannot find. Intake reads the record once; section drafters
+  use that bounded handoff with only the submission tool. A matching completed local diligence run
+  supplies pinned source excerpts. Standalone reports keep their selected input and show a source gap. All five sections must submit before
+  synthesis and partner review.
 
   ```orchestrator-launch
   title: Deal Memo
@@ -30,7 +34,7 @@ doc: |-
   ```orchestrator-guards
   step: report
   checks:
-    - { guard: citations, record: ["{params.target}"], skip: [Limitations, Change log, Quality guards] }
+    - { guard: citations, record: ["{params.target}"], skip: [Limitations, Change log, Quality guards, Source excerpts (mechanically attached)] }
     - { guard: severity }
   ```
 flow:
@@ -39,95 +43,128 @@ flow:
     - kind: agent
       profile: deal-memo-drafter
       label: intake
+      tools: []
       task: |-
-        Read the diligence record at {params.target} completely and produce the drafting context the
-        section drafters will work from: the transaction as the record describes it, the finding ids
-        (`R-n`) and document names that are valid to cite, the deal-breakers, and the open items.
-        Do not draft any memo section yet.
+        Deal Memo handoff: intake {params.run_id}
+        Use the pinned primary source supplied by Pi. Submit drafting context of at most 7,200 characters. Preserve the transaction,
+        material findings, finding IDs (`R-n`), source names, amounts with their distinct purposes,
+        conditions, deal-breakers and open items. Include exact excerpts only where the record gives
+        that wording. Keep paraphrases unquoted. Do not draft a memo section.
         Transaction: {params.transaction}
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+      json: { type: string, minLength: 1, maxLength: 7200, pattern: '\S' }
       as: record
 
     - kind: parallel
       label: sections
-      onError: collect
+      onError: fail
       concurrency: 2
       branches:
               reps:
                 kind: agent
                 profile: deal-memo-drafter
+                thinking: off
+                tools: []
                 label: reps-warranties
                 task: |-
-                  Draft the **Representations and Warranties** section of the deal memo.
+                  Section result: Representations and Warranties
+                  Deal Memo handoff: section {params.run_id}
+                  Start with `## Representations and Warranties`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover the reps the buyer should require given the diligence findings, the ones the record shows the seller cannot give, and survival periods.
 
-                  DILIGENCE RECORD (the only source you may cite):
+                  DRAFTING CONTEXT (the only source you may cite):
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+                json: { type: string, maxLength: 4200, pattern: '^## Representations and Warranties\r?\n\s*\S' }
               indemnity:
                 kind: agent
                 profile: deal-memo-drafter
+                thinking: off
+                tools: []
                 label: indemnification
                 task: |-
-                  Draft the **Indemnification** section of the deal memo.
+                  Section result: Indemnification
+                  Deal Memo handoff: section {params.run_id}
+                  Start with `## Indemnification`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
-                  Cover indemnity scope, caps, baskets, escrow or holdback sizing, and the specific indemnities the diligence findings justify.
+                  Explain the documented scope, caps, baskets, escrow or holdback, and material
+                  exposure that may warrant a specific indemnity. State which mechanics are open.
+                  The basket and insurance retention are separate. Treat a basket as deductible or
+                  first-dollar only if the record specifies its treatment.
 
-                  DILIGENCE RECORD (the only source you may cite):
+                  DRAFTING CONTEXT (the only source you may cite):
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+                json: { type: string, maxLength: 4200, pattern: '^## Indemnification\r?\n\s*\S' }
               schedules:
                 kind: agent
                 profile: deal-memo-drafter
+                thinking: off
+                tools: []
                 label: disclosure-schedules
                 task: |-
-                  Draft the **Disclosure Schedules** section of the deal memo.
+                  Section result: Disclosure Schedules
+                  Deal Memo handoff: section {params.run_id}
+                  Start with `## Disclosure Schedules`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover what the seller must disclose, the schedules the findings imply, and any exceptions the record already reveals.
 
-                  DILIGENCE RECORD (the only source you may cite):
+                  DRAFTING CONTEXT (the only source you may cite):
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+                json: { type: string, maxLength: 4200, pattern: '^## Disclosure Schedules\r?\n\s*\S' }
               conditions:
                 kind: agent
                 profile: deal-memo-drafter
+                thinking: off
+                tools: []
                 label: conditions-precedent
                 task: |-
-                  Draft the **Conditions Precedent** section of the deal memo.
+                  Section result: Conditions Precedent
+                  Deal Memo handoff: section {params.run_id}
+                  Start with `## Conditions Precedent`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover closing conditions, consents and approvals the findings require (change of control, assignment, regulatory), and what must be cleared pre-signing.
 
-                  DILIGENCE RECORD (the only source you may cite):
+                  DRAFTING CONTEXT (the only source you may cite):
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+                json: { type: string, maxLength: 4200, pattern: '^## Conditions Precedent\r?\n\s*\S' }
               covenants:
                 kind: agent
                 profile: deal-memo-drafter
+                thinking: off
+                tools: []
                 label: covenants
                 task: |-
-                  Draft the **Covenants** section of the deal memo.
+                  Section result: Covenants
+                  Deal Memo handoff: section {params.run_id}
+                  Start with `## Covenants`. Give only the material findings and recommended actions for this section.
                   Transaction: {params.transaction}
                   Cover interim operating covenants, non-competes and non-solicits, and post-closing covenants the findings justify.
 
-                  DILIGENCE RECORD (the only source you may cite):
+                  DRAFTING CONTEXT (the only source you may cite):
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+                json: { type: string, maxLength: 4200, pattern: '^## Covenants\r?\n\s*\S' }
       as: drafts
 
     - kind: agent
       profile: deal-memo-synthesizer
+      tools: []
       label: synthesis
       task: |-
-        Assemble the deal memo.
+        Deal Memo handoff: synthesis {params.run_id}
+        Assemble the deal memo in at most 11,000 characters. Preserve the exact wording of any
+        excerpts copied from the drafting context; keep paraphrases unquoted.
         Transaction: {params.transaction}
-        Source record: {params.target}
 
         DRAFTING CONTEXT (the valid citation ids are listed here):
         {record}
@@ -136,6 +173,7 @@ flow:
         {drafts}
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+      json: { type: string, minLength: 1, maxLength: 13000, pattern: '\S' }
       as: memo
 
     # A saved workflow typed in Pi has no app run id and therefore nobody who can answer
@@ -155,6 +193,7 @@ flow:
         profile: attorney-gate
         label: attorney-gate
         task: |-
+          Deal Memo handoff: review {params.run_id}
           Call the attorney_review tool exactly once with:
           - run_id: "{params.run_id}"
           - title: "Deal memo ready for partner review"
@@ -168,8 +207,10 @@ flow:
 
     - kind: agent
       profile: deal-memo-finalizer
+      tools: []
       label: report
       task: |-
+        Deal Memo handoff: report {params.run_id}
         Produce the final deal memo.
 
         The first line must be exactly:
@@ -180,8 +221,9 @@ flow:
         Under ## Attorney review focus list unchecked tasks `- [ ] SEVERITY - issue; action`: every
         unresolved deal-breaker is HIGH, every citation the synthesis could not validate is HIGH, open
         items are MEDIUM. Prefer 4-8 items.
-        Keep the complete final memo under 2,700 words. Do not add facts or deal terms that are absent
-        from MEMO; proposals must be clearly labelled as recommendations.
+        Keep the complete final memo under 2,700 words and at most 13,000 characters. Copy quoted
+        excerpts verbatim from MEMO. Do not add facts or deal terms absent from MEMO; proposals must
+        be clearly labelled as recommendations.
 
         PARTNER DECISION:
         {gate}
@@ -190,6 +232,7 @@ flow:
         {memo}
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+      json: { type: string, maxLength: 15000, pattern: '^# Deal memo - [^\r\n]+\r?\n\s*\S' }
       as: draft
 
     # Quality guards (see the orchestrator-guards block in doc): Clef checks the finished report,
@@ -198,6 +241,7 @@ flow:
       profile: guard-gate
       label: quality-guards
       task: |-
+        Deal Memo handoff: guards {params.run_id}
         Call the report_guard tool exactly once with run_id "{params.run_id}".
         Then submit the tool's returned Markdown verbatim as your result.
       as: guards

@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+runtime_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+node_bin=$(command -v node) || {
+  echo "Pi runtime preflight: Node 22.19.0 or newer is required. Select a supported Node on PATH." >&2
+  exit 78
+}
+if [ "${1:-}" = "--check" ]; then
+  exec "$node_bin" "$runtime_dir/preflight.cjs" --check
+fi
+"$node_bin" "$runtime_dir/preflight.cjs" || exit 78
+# pi-agents invokes delegated Pi by name. Keep every child on this same launcher.
+case "$PATH" in
+  "$runtime_dir":*) ;;
+  *) PATH="$runtime_dir:$PATH"; export PATH ;;
+esac
+exec "$node_bin" "$runtime_dir/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" "$@"

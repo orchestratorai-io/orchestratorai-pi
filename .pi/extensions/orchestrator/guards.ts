@@ -707,7 +707,7 @@ const LABEL: Record<Decision, string> = { pass: "Pass", review: "Review", block:
 export async function runGuards(
   ctx: GuardContext,
   spec: GuardSpec,
-  input: { report: string; params: Record<string, unknown>; projectDir: string; stepOutput?: (label: string) => string | undefined },
+  input: { report: string; params: Record<string, unknown>; projectDir: string; stepOutput?: (label: string) => string | undefined; citationRecord?: readonly Doc[] },
 ): Promise<GuardRun> {
   const results: GuardResult[] = [];
   for (const raw of spec.checks) {
@@ -717,7 +717,7 @@ export async function runGuards(
     try {
       switch (c.guard) {
         case "citations": {
-          const docs = loadDocs(paths, input.projectDir);
+          const docs = input.citationRecord ? [...input.citationRecord] : loadDocs(paths, input.projectDir);
           for (const label of c.record_steps ?? []) {
             const t = input.stepOutput?.(label);
             if (t) docs.unshift({ name: `step ${label}`, text: t });

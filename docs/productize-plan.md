@@ -65,14 +65,14 @@ application, and the distance between the two is most of the work below.
 | Signing | None. Ad-hoc, unsigned, un-notarized; Gatekeeper will refuse it on any machine it was not built on |
 | Bundle | `CFBundleShortVersionString` 0.1.0, build 1, no icon, `LSMinimumSystemVersion` 15.0 (was 13.0, below the macOS 15 `Package.swift` builds for; corrected 2026-11-21) |
 | Where the content lives | Outside the app. The shell locates `.pi/settings.json` via `PI_PROJECT_PATH`, the working directory, or two levels up from the bundle — i.e. it expects to sit in `dist/` inside a checkout |
-| Runtime dependencies | The `pi` CLI on PATH (npm global), Node ≥ 22.5 for `node:sqlite`, pi-agents `0.21.0` fetched on first trusted run, Ollama ≥ 0.35 serving the chosen model and `clef`, `yaml` installed by `npm install` in `.pi/extensions/orchestrator/` |
+| Runtime dependencies | Workspace runtime installed with `.pi/runtime/install` (Pi CLI `1.7.0`, pi-agents `0.21.0` and locked extension dependencies), Node ≥ 22.19.0, Ollama ≥ 0.35 serving the chosen model and `clef` |
 | Trust | The project must be trusted persistently (`~/.pi/agent/trust.json`), because delegated agents are spawned without `--approve` |
 | Data | `data/orchestrator.sqlite` on the device. The app only reads it; the Pi extension writes it |
 | Network | Local by default. The `jev_check` guard calls the decision model at `DECISION_BASE_URL` from the project's `.env`. That is Clef in the same machine's Ollama (`http://127.0.0.1:11434`), so the text stays on the machine unless the URL is pointed at a hosted endpoint |
 | Hardware | The models that behaved on the witness-preparation probe are large (qwen3-coder-next, 80B). This is a workstation-class requirement, not a laptop one |
 
 So a person who is handed `Pi.app` today gets nothing. A person handed the
-repository, a working `pi`, Node 22.5, Ollama, and the right model gets the
+repository, the pinned Pi runtime, Node 22.19.0 or newer, Ollama, and the right model gets the
 thing in the demo. Every packaging option below is a way of shortening that
 second sentence.
 
@@ -128,7 +128,7 @@ is a worse experience, not a better one.
 
 ### 4. Bundled first-run setup
 
-A first-launch screen that checks for `pi`, Node ≥ 22.5, Ollama and the model,
+A first-launch screen that checks the pinned Pi runtime and Node ≥ 22.19.0, Ollama and the model,
 and offers to install or pull each one, replacing the four manual steps in the
 README with a checklist that says what is missing.
 

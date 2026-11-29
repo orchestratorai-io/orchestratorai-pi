@@ -2,6 +2,6 @@
   "sessionDir": ".pi/sessions",
   "enableSkillCommands": true,
   "packages": [
-    "npm:pi-agents@0.21.0"
+    "./runtime/agents/node_modules/pi-agents"
   ]
 }

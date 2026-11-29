@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
+
 const INLINE_SOURCE_BYTES = 8 * 1024;
 
 async function inlineText(file: string): Promise<string | undefined> {
@@ -32,9 +34,10 @@ export function registerRequiredSource(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async ({ prompt }, ctx) => {
     // The source persists through Pi's recovery nudge to the same child.
     const declared = /^Required source: ([^\r\n]+)/.exec(prompt)?.[1];
-    if (!declared) return;
+    if (prompt === RESULT_RECOVERY_PROMPT) return;
     source = declared;
     read = false;
+    if (!source) return;
     const text = await inlineText(path.resolve(ctx.cwd, source));
     if (text === undefined) return;
     read = true;
@@ -44,6 +47,7 @@ export function registerRequiredSource(pi: ExtensionAPI): void {
       display: false,
     } };
   });
+  pi.on("session_shutdown", () => { source = undefined; read = false; });
   pi.on("tool_result", (event, ctx) => {
     if (source && event.toolName === "read" && !event.isError &&
         typeof event.input.path === "string" &&

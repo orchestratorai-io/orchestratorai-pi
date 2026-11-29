@@ -268,6 +268,7 @@ test("the journal's run_completed goes through finishRun", () => {
     journal.onRunEvent({ type: "run_completed", runId: "pi-11", status: "completed", value: { report: "# Done" }, agents: 2 });
     const row = db.findRunByPiId("pi-11")!;
     assert.equal(row.status, "completed");
+    assert.equal(row.flow_json, null);
     assert.deepEqual(checkpoints(db, row.id), [{ kind: "final_review", status: "pending", summary_markdown: "# Done" }]);
   } finally {
     db.close();

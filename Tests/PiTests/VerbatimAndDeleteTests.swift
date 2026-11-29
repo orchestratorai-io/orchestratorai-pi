@@ -103,6 +103,70 @@ final class VerbatimAndDeleteTests: XCTestCase {
     }
 
     @MainActor
+    func testWorkspaceLauncherRequiresCurrentTrustAndTrustedResumeUsesTheSameProfile() async throws {
+        let (store, project) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: project) }
+        let trust = project.appendingPathComponent("fixture-profile/trust.json")
+        try FileManager.default.createDirectory(at: trust.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let canonical = project.standardizedFileURL.resolvingSymlinksInPath().path
+        func writeTrust(_ decisions: [String: Any]) throws {
+            try JSONSerialization.data(withJSONObject: decisions).write(to: trust, options: .atomic)
+        }
+        try writeTrust([canonical: true])
+        try seed(store.path, sql: """
+            INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at, source_manifest_json)
+            VALUES ('stopped', 'contract-review', 'Synthetic', '{}', 'stopped', '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z', '{}');
+            """)
+        try installLauncherStub("""
+            #!/bin/sh
+            IFS= read -r request || exit 1
+            printf '%s\\n%s\\n' "$PI_CODING_AGENT_DIR" "$request" > .fixture-started
+            IFS= read -r hold
+            """, in: project)
+        try "PI_CODING_AGENT_DIR=./wrong-profile\n".write(to: project.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+
+        let runner = PiRunner(trustFile: trust.standardizedFileURL.resolvingSymlinksInPath())
+        runner.attach(projectDirectory: project)
+        defer { runner.stop() }
+        let run = try XCTUnwrap(runner.selectedRun)
+        let workflow = WorkflowDefinition(id: run.workflow, title: run.title, icon: "", description: "", groupId: "", status: .ready, launch: nil)
+        let marker = project.appendingPathComponent(".fixture-started")
+
+        // Revocation after attach beats an inherited permit and any cached UI state.
+        try writeTrust([canonical: false, (canonical as NSString).deletingLastPathComponent: true])
+        runner.resume(run: run, project: project, model: "fixture", fallbackModel: "fixture")
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertTrue(runner.errorMessage?.hasPrefix("Allow Pi to use this folder") == true)
+
+        // Trust for a different project does not authorize starting this one.
+        try writeTrust([canonical + "-other": true])
+        runner.start(workflow: workflow, params: [:], sourceDocument: "fixture.md", model: "fixture")
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertTrue(runner.errorMessage?.hasPrefix("Allow Pi to use this folder") == true)
+
+        // A JSON number does not count as a trust decision.
+        try writeTrust([canonical: 1])
+        runner.followUp(run: run, project: project, stage: "completed", topics: "Fees", requestID: UUID(), model: "fixture")
+        XCTAssertNil(runner.followUpRunId)
+        XCTAssertTrue(runner.followUpResults[run.id]?.error?.hasPrefix("Allow Pi to use this folder") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+
+        try writeTrust([canonical: true])
+        runner.resume(run: run, project: project, model: "fixture", fallbackModel: "fixture")
+        XCTAssertTrue(runner.isRunning)
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: marker.path) { try await Task.sleep(for: .milliseconds(10)) }
+        let receipt = try String(contentsOf: marker, encoding: .utf8).split(separator: "\n", maxSplits: 1)
+        XCTAssertEqual(receipt.first.map(String.init), canonical + "/fixture-profile")
+        let line = try XCTUnwrap(receipt.dropFirst().first)
+        let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: String])
+        let message = try XCTUnwrap(envelope["message"])
+        let prefix = "/orchestrator resume "
+        XCTAssertTrue(message.hasPrefix(prefix))
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(message.dropFirst(prefix.count).utf8)) as? [String: String])
+        XCTAssertEqual(request, ["runId": run.id, "model": "fixture"])
+    }
+
+    @MainActor
     func testSwitchingProjectsCancelsFollowUpAndDiscardsThePreviousSnapshot() async throws {
         let (firstStore, firstProject) = try makeStore()
         let (secondStore, secondProject) = try makeStore()
@@ -120,8 +184,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
             """)
         }
 
-        let launcher = firstProject.appendingPathComponent("fixture-pi")
-        try """
+        let launchScript = """
         #!/bin/sh
         IFS= read -r request || exit 1
         : > .fixture-started
@@ -129,16 +192,17 @@ final class VerbatimAndDeleteTests: XCTestCase {
             while IFS= read -r line; do printf '%s\n' "$line"; done < .fixture-reply
         fi
         IFS= read -r hold
-        """.write(to: launcher, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
-        let previousPiPath = ProcessInfo.processInfo.environment["PI_PATH"]
-        setenv("PI_PATH", launcher.path, 1)
-        defer {
-            if let previousPiPath { setenv("PI_PATH", previousPiPath, 1) }
-            else { unsetenv("PI_PATH") }
+        """
+        for project in [firstProject, secondProject] {
+            try installLauncherStub(launchScript, in: project)
         }
 
-        let runner = PiRunner()
+        let trust = firstProject.appendingPathComponent("fixture-trust.json")
+        let approved = Dictionary(uniqueKeysWithValues: [firstProject, secondProject].map {
+            ($0.standardizedFileURL.resolvingSymlinksInPath().path, true)
+        })
+        try JSONSerialization.data(withJSONObject: approved).write(to: trust)
+        let runner = PiRunner(trustFile: trust)
         runner.attach(projectDirectory: firstProject)
         let oldRun = try XCTUnwrap(runner.selectedRun)
         runner.followUp(run: oldRun, project: firstProject, stage: "completed", topics: "Fees",
@@ -177,6 +241,13 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertEqual(runner.followUpResults["shared-id"]?.version, 2)
         XCTAssertEqual(runner.followUpResults["shared-id"]?.requestID, requestID)
         XCTAssertEqual(runner.reportRevisions.map(\.markdown), ["Second project"])
+    }
+
+    private func installLauncherStub(_ script: String, in project: URL) throws {
+        let launcher = project.appendingPathComponent(".pi/runtime/pi")
+        try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try script.write(to: launcher, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: launcher.path)
     }
 
     func testSessionFilesOfTheDeletedRunAreRemovedAndNothingOutsidePiSessions() throws {

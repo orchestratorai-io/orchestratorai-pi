@@ -1,3 +1,4 @@
+import { RESULT_RECOVERY_PROMPT } from "../submission-recovery.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as path from "node:path";
@@ -63,7 +64,7 @@ test("the delegated result hook keeps source evidence through Pi's result recove
   submit(result);
   assert.equal(result.input.result, "# Due diligence");
   start({ prompt: "Required source: fixtures/dealroom/01-msa-northwind.md\nDiligence evidence: fixtures/dealroom/01-msa-northwind.md" }, { cwd: root });
-  start({ prompt: "Your previous turn did not submit a result." }, { cwd: root });
+  start({ prompt: RESULT_RECOVERY_PROMPT }, { cwd: root });
   submit(result);
   assert.match(result.input.result, /Only 2 of the 3/);
   assert.doesNotMatch(result.input.result, /409A/);

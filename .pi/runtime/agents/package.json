@@ -1,0 +1,11 @@
+{
+  "name": "orchestratorai-pi-agents",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "pi-agents": "0.21.0"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

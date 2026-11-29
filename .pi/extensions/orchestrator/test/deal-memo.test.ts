@@ -1,0 +1,216 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { parse } from "yaml";
+import { registerDealMemoHandoff } from "../deal-memo-handoff.ts";
+import { Journal } from "../journal.ts";
+import { sectionResult } from "../deal-memo-result.ts";
+import { attachPassages, quotedLines, sourcePassages, registerSourcePassages } from "../source-passages.ts";
+
+import { RunStore } from "../store.ts";
+import { RESULT_RECOVERY_PROMPT } from "../submission-recovery.ts";
+
+const workflow = parse(readFileSync(new URL("../../../workflows/deal-memo.yaml", import.meta.url), "utf8"));
+const [intake, sections, synthesis, review, finalizer, guards, exportStep] = workflow.flow.steps;
+
+test("Deal Memo uses a bounded source-backed handoff and requires all five sections", () => {
+  assert.match(intake.task, /^Deal Memo handoff: intake \{params.run_id\}\n/);
+  assert.equal(intake.json.maxLength, 7200);
+  assert.deepEqual(intake.tools, []);
+  assert.equal(sections.onError, "fail");
+  assert.equal(sections.concurrency, 2);
+  assert.equal(Object.keys(sections.branches).length, 5);
+
+  for (const section of Object.values(sections.branches) as typeof intake[]) {
+    assert.equal(section.thinking, "off");
+    assert.deepEqual(section.tools, []);
+    assert.match(section.task, /\{record\}/);
+    assert.doesNotMatch(section.task, /\{params.target\}/);
+    assert.equal(section.json.maxLength, 4200);
+    const heading = /Start with `(## [^\x60]+)`/.exec(section.task)?.[1];
+    assert.ok(heading, section.label);
+    const pattern = new RegExp(section.json.pattern);
+    assert.match(heading + "\n\nConsent is required. [R-1]", pattern);
+    assert.doesNotMatch(heading + "\n  ", pattern);
+    assert.doesNotMatch("Unsubmitted prose", pattern);
+  }
+});
+
+test("Deal Memo reviews the synthesis before finalization and guards the original record", () => {
+  assert.deepEqual(synthesis.tools, []);
+  assert.match(synthesis.task, /\{record\}[\s\S]+\{drafts\}/);
+  assert.equal(review.else.profile, "attorney-gate");
+  assert.match(review.else.task, /attorney_review[\s\S]+\{memo\}/);
+  assert.match(finalizer.task, /\{gate\}[\s\S]+\{memo\}/);
+  const finalPattern = new RegExp(finalizer.json.pattern);
+  assert.match("# Deal memo - Synthetic acquisition\n\n## Indemnification", finalPattern);
+  assert.doesNotMatch("# Deal memo - Synthetic acquisition\n\n", finalPattern);
+  assert.match(guards.task, /report_guard/);
+  assert.match(workflow.doc, /guard: citations, record: \["\{params.target\}"\]/);
+  assert.equal(exportStep.as, "report");
+});
+
+test("Conditions Precedent prose uses the native submission tool only after structural checks", () => {
+  const heading = "Conditions Precedent";
+  const complete = "## Conditions Precedent\n\n**Material findings:**\n- Consent is outstanding. [R-1]";
+  assert.equal(sectionResult(complete, heading), complete);
+  for (const invalid of [
+    "Here is the requested section.",
+    "## Conditions Precedent\n  ",
+    complete + "\n## Covenants\nExtra section.",
+    complete + "x".repeat(4200),
+  ]) assert.equal(sectionResult(invalid, heading), undefined);
+});
+
+test("source passages preserve verbatim wording, replace model copies, and surface gaps", () => {
+  const clause = "Written consent of the customer is a condition to closing.";
+  const source = `"${clause}" Consent remains outstanding.\n\n~~~md\n> example only\n~~~\n`;
+  assert.deepEqual(quotedLines(source), [clause]);
+  const evidence = `Source: alder.md\n\n> ${clause}`;
+  const draft = "# Report\n\n## Verified source passages\n\n> A model paraphrase.\n\n## Limitations\n\nSynthetic record.";
+  const parent = attachPassages(draft, evidence);
+  assert.doesNotMatch(parent, /model paraphrase/);
+  assert.match(parent, /Synthetic record/);
+  assert.match(parent, /Source excerpts \(mechanically attached\)/);
+  assert.match(parent, /context only/);
+  assert.ok(parent.endsWith(evidence));
+});
+
+test("Deal Memo binds the selected input to one completed export, including across sessions", async (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-sealed-diligence-"));
+  mkdirSync(path.join(cwd, "room"));
+  const one = path.join(cwd, "room", "a.md");
+  writeFileSync(path.join(cwd, "room", "z.md"), "> Second excerpt.\n");
+  writeFileSync(one, "> First excerpt.\n");
+  for (let i = 0; i < 33; i++) writeFileSync(path.join(cwd, "room", `.hidden-${i}.md`), "> Excluded.\n");
+  writeFileSync(path.join(cwd, "independent.md"), "> Another parent’s excerpt.\n");
+  const db = new RunStore(cwd);
+  t.after(() => { db.close(); rmSync(cwd, { recursive: true, force: true }); });
+  const parent = (id: string, target: string, draft: string) => {
+    db.createRun({ id, workflow: "due-diligence", title: id, params: { target } });
+    db.appendEvent({ runId: id, type: "node_completed", label: "report", summary: "Complete", detail: draft });
+    db.finishRun(id, { status: "completed", resultMarkdown: draft + "\n\n## Quality guards" }, { checkpointId: `final-${id}` });
+  };
+  const draft = "# Due diligence - Synthetic\n\nFirst parent.";
+  const otherDraft = "# Due diligence - Another synthetic deal\n\nOther parent.";
+  parent("parent-a", "room", draft);
+  parent("parent-b", "independent.md", otherDraft);
+  const block = sourcePassages(db.diligenceSourceContext(db.getRun("parent-a")!).reverse());
+  assert.match(block, /Source: room[/]a.md \(SHA-256 [a-f0-9]{64}\)[\s\S]+> First excerpt\.[\s\S]+> Second excerpt\./);
+  assert.doesNotMatch(block, /Excluded|Source gap/);
+  const session = "memo.session";
+  const handlers = new Map<string, Function>();
+  registerDealMemoHandoff({ on: (name: string, hook: Function) => handlers.set(name, hook) } as any, () => db);
+  const ctx = { cwd, sessionManager: { getSessionFile: () => session } };
+  const start = (prompt: string) => handlers.get("before_agent_start")!({ prompt }, ctx);
+  const submit = (result: string) => {
+    const input = { result };
+    const outcome = handlers.get("tool_call")!({ toolName: "pi_agents_submit_result", input }, ctx);
+    return { outcome, ...input };
+  };
+  const input = "# Completed diligence report\n\n" + draft;
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+  const memo = (id: string, requested: string, selected = input) => {
+    const target = `${id}.md`;
+    writeFileSync(path.join(cwd, target), selected);
+    const row = db.createRun({ id, workflow: "deal-memo", title: id, params: { target, parent_run_id: requested } });
+    db.appendEvent({ runId: id, type: "node_session", summary: "Session", detail: session });
+    return row;
+  };
+  const row = memo("memo-a", "parent-a");
+  assert.deepEqual(JSON.parse(row.deal_memo_handoff_json!), {
+    document: "memo-a.md", inputSha256: sha(input),
+    parent: { id: "parent-a", exportSha256: sha(draft + "\n\n## Quality guards"), format: "wrapped-draft" },
+  });
+  const reopened = new RunStore(cwd);
+  try {
+    assert.equal(reopened.verifyDealMemoHandoff(reopened.getRun(row.id)!).parent?.id, "parent-a");
+  } finally {
+    reopened.close();
+  }
+  assert.ok(start("Deal Memo handoff: intake memo-a").message.content.endsWith(input + "\n\nEnd of pinned source."));
+  assert.ok(start("Deal Memo handoff: intake ").message.content.includes("Pinned primary source from memo-a.md"));
+  db.markStarted(row.id, "native-run");
+  const nativeContext = { cwd, sessionManager: {
+    getSessionFile: () => undefined, getSessionDir: () => path.join(cwd, "pi-agents", "native-run"),
+  } };
+  const direct = handlers.get("before_agent_start")!({ prompt: "Deal Memo handoff: intake " }, nativeContext);
+  assert.match(direct.message.content, /Pinned primary source from memo-a.md/);
+  start("Deal Memo handoff: synthesis memo-a");
+  start(RESULT_RECOVERY_PROMPT);
+  assert.match(submit("# Memo").result, /> First excerpt/);
+  assert.equal(submit("x".repeat(13000)).outcome.block, true);
+  start("Unrelated follow-up");
+  assert.equal(submit("# Memo").result, "# Memo");
+
+  // A different valid export reaches neither synthesis nor finalization, even if
+  // substituted only after the tool submission turn has started.
+  const otherInput = db.getRun("parent-b")!.result_markdown!;
+  for (const stage of ["intake", "synthesis", "review", "report", "guards"]) {
+    const id = `swap-${stage}`;
+    memo(id, "parent-a");
+    start(`Deal Memo handoff: ${stage} ${id}`);
+    writeFileSync(path.join(cwd, `${id}.md`), otherInput);
+    const refused = submit("# Memo");
+    assert.equal(refused.result, undefined);
+    assert.match("error" in refused ? (refused.error as { reason: string }).reason : "", /Deal Memo handoff rejected: The selected input no longer matches/);
+    const assistant = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Draft" }] };
+    const message = handlers.get("message_end")!({ message: assistant }, ctx);
+    assert.match(message.message.content[0].arguments.error.reason, /pinned identity and digest/);
+    assert.throws(() => start(`Deal Memo handoff: ${stage} ${id}`), /pinned identity and digest/);
+  }
+
+  const wrong = memo("wrong", "parent-a", otherInput);
+  assert.throws(() => db.verifyDealMemoHandoff(wrong), /does not match the authorized export from the requested parent/);
+  parent("duplicate", "room", draft);
+  assert.throws(() => db.verifyDealMemoHandoff(memo("ambiguous", "")), /Supply its parent_run_id/);
+  assert.equal(db.verifyDealMemoHandoff(row).parent?.id, "parent-a");
+
+  const standalone = memo("manual", "", "# Report\n\n## Verified source passages\n\n> Unverified.");
+  start("Deal Memo handoff: report manual");
+  assert.match(submit("# Memo").result, /Source gap/);
+  assert.equal(db.verifyDealMemoHandoff(standalone).parent, undefined);
+  writeFileSync(one, "> Changed since analysis.\n");
+  start("Deal Memo handoff: synthesis manual");
+  assert.match(submit("# Memo").result, /Source gap/);
+  assert.throws(() => db.diligenceSourceContext(db.getRun("parent-a")!), /pinned parent diligence sources changed/);
+
+  // A swap after the last delegated stage cannot publish a final review.
+  const terminal = memo("terminal", "parent-b", otherInput);
+  db.markStarted(terminal.id, "pi-memo");
+  writeFileSync(path.join(cwd, "terminal.md"), input);
+  const journal = new Journal(() => db, { start: async () => ({ runId: "unused" }), stop: async () => {} });
+  journal.onRunEvent({ type: "run_completed", runId: "pi-memo", status: "completed", value: "Untrusted memo", at: Date.now() });
+  assert.equal(db.getRun(terminal.id)?.status, "failed");
+  assert.match(db.getRun(terminal.id)?.error ?? "", /pinned identity and digest/);
+  assert.equal(db.getRun(terminal.id)?.result_markdown, null);
+  db.markFinished("parent-a", { status: "completed", resultMarkdown: draft + "\n\n## Updated export" });
+  assert.throws(() => db.verifyDealMemoHandoff(row), /pinned parent or its authorized completed export changed/);
+  const reader = new DatabaseSync(db.path, { readOnly: true });
+  try {
+    assert.equal(reader.prepare("SELECT count(*) AS n FROM checkpoints WHERE run_id = ?").get(terminal.id)?.n, 0);
+  } finally {
+    reader.close();
+  }
+});
+
+test("journal identifies only the delegated session that submitted through the adapter", (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-adapter-audit-"));
+  const db = new RunStore(cwd);
+  t.after(() => { db.close(); rmSync(cwd, { recursive: true, force: true }); });
+  db.createRun({ id: "memo", title: "Memo", workflow: "deal-memo", params: {} });
+  db.appendEvent({ runId: "memo", type: "node_session", summary: "Session", detail: "owned", label: "conditions-precedent", nodePath: "$.section", nodeInstance: "section" });
+  db.recordAdaptedSubmission("missing");
+  db.recordAdaptedSubmission("owned");
+  const reader = new DatabaseSync(db.path, { readOnly: true });
+  try {
+    const rows = reader.prepare("SELECT label, node_path FROM run_events WHERE type = 'submitted_via_prose_adapter'").all();
+    assert.deepEqual(rows.map(({ label, node_path }) => [label, node_path]), [["conditions-precedent", "$.section"]]);
+  } finally {
+    reader.close();
+  }
+});

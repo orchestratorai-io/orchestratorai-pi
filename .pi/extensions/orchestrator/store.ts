@@ -11,8 +11,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { randomUUID } from "node:crypto";
-import { createSourceManifest, readPinnedSources } from "./follow-up-sources.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { createSourceManifest, readPinnedSources, type Source } from "./follow-up-sources.ts";
 import { renderRevision, type FollowUpPass } from "./follow-up-report.ts";
 
 export const STORE_RELATIVE_PATH = "data/orchestrator.sqlite";
@@ -46,6 +46,7 @@ export interface RunRow {
   title: string;
   source_document: string | null;
   source_manifest_json: string | null;
+  deal_memo_handoff_json: string | null;
   params_json: string;
   model: string | null;
   pi_run_id: string | null;
@@ -254,6 +255,7 @@ END;
 
 /** Columns added after the first release; applied idempotently at open. */
 const MIGRATIONS: Array<{ table: string; column: string; ddl: string }> = [
+  { table: "runs", column: "deal_memo_handoff_json", ddl: "ALTER TABLE runs ADD COLUMN deal_memo_handoff_json TEXT" },
   { table: "runs", column: "source_manifest_json", ddl: "ALTER TABLE runs ADD COLUMN source_manifest_json TEXT" },
   { table: "follow_up_requests", column: "stage", ddl: "ALTER TABLE follow_up_requests ADD COLUMN stage TEXT" },
   { table: "runs", column: "flow_json", ddl: "ALTER TABLE runs ADD COLUMN flow_json TEXT" },
@@ -282,6 +284,17 @@ function textOf(value: unknown): string | undefined {
     return String(value);
   }
 }
+
+type HandoffFormat = "export" | "draft" | "wrapped-draft";
+interface DealMemoHandoff {
+  document: string;
+  inputSha256: string;
+  parent?: { id: string; exportSha256: string; format: HandoffFormat };
+}
+
+const wrappedDiligence = "# Completed diligence report\n\n";
+const textDigest = (text: string) => createHash("sha256").update(text).digest("hex");
+const handoffError = (reason: string) => new Error(`Deal Memo handoff rejected: ${reason} Start a new Deal Memo from the intended diligence export.`);
 
 export class RunStore {
   readonly path: string;
@@ -315,6 +328,10 @@ export class RunStore {
       this.db.exec(`CREATE TRIGGER IF NOT EXISTS run_source_manifest_immutable
         BEFORE UPDATE OF source_manifest_json ON runs BEGIN
           SELECT RAISE(ABORT, 'Run source manifests are immutable');
+        END;
+        CREATE TRIGGER IF NOT EXISTS deal_memo_handoff_immutable
+        BEFORE UPDATE OF deal_memo_handoff_json ON runs BEGIN
+          SELECT RAISE(ABORT, 'Deal Memo handoffs are immutable');
         END;`);
     });
   }
@@ -356,17 +373,27 @@ export class RunStore {
     origin?: RunOrigin;
   }): RunRow {
     const at = nowIso();
+    const sourceManifest = createSourceManifest(this.projectDir, input);
+    let handoff: string | null = null;
+    if (input.workflow === "deal-memo") {
+      try {
+        handoff = JSON.stringify(this.pinDealMemoHandoff(input.params, sourceManifest));
+      } catch (error) {
+        handoff = JSON.stringify({ error: (error as Error).message });
+      }
+    }
     this.db
       .prepare(
-        `INSERT INTO runs (id, workflow, title, source_document, source_manifest_json, params_json, model, status, owner_pid, heartbeat_at, origin, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+        `INSERT INTO runs (id, workflow, title, source_document, source_manifest_json, deal_memo_handoff_json, params_json, model, status, owner_pid, heartbeat_at, origin, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
         input.workflow,
         input.title,
         input.sourceDocument ?? null,
-        createSourceManifest(this.projectDir, input),
+        sourceManifest,
+        handoff,
         JSON.stringify(input.params),
         input.model ?? null,
         input.ownerPid ?? null,
@@ -621,7 +648,7 @@ export class RunStore {
   setFlow(id: string, flow: unknown, display: string | undefined): void {
     this.db
       .prepare("UPDATE runs SET flow_json = ?, display = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(flow), display ?? null, nowIso(), id);
+      .run(JSON.stringify(flow) ?? null, display ?? null, nowIso(), id);
   }
 
   /** Values of completed top-level steps, by original step index (latest wins). */
@@ -744,6 +771,103 @@ export class RunStore {
   }
 
   // -------------------------------------------------------------- events
+
+  /** Associate a validated child-side result with the exact node that owns its session. */
+  recordAdaptedSubmission(sessionFile: string): void {
+    this.db.prepare(
+      `INSERT INTO run_events (run_id, at, type, node_path, node_instance, label, summary)
+       SELECT run_id, ?, 'submitted_via_prose_adapter', node_path, node_instance, label,
+         'Validated Markdown submitted through the result tool'
+       FROM run_events WHERE type = 'node_session' AND detail = ?
+       ORDER BY seq DESC LIMIT 1`,
+    ).run(nowIso(), sessionFile);
+  }
+
+  diligenceSourcesForSession(sessionFile: string): ReturnType<typeof readPinnedSources> {
+    const match = this.db.prepare(
+      `SELECT runs.source_manifest_json FROM runs JOIN run_events ON runs.id = run_events.run_id
+       WHERE runs.workflow = 'due-diligence' AND run_events.type = 'node_session' AND run_events.detail = ?
+       ORDER BY run_events.seq DESC LIMIT 1`,
+    ).get(sessionFile) as Pick<RunRow, "source_manifest_json"> | undefined;
+    return readPinnedSources(this.projectDir, match?.source_manifest_json ?? null);
+  }
+
+  private memoInput(manifest: string | null, document: string): Source & { sha256: string } {
+    let sources: Source[];
+    try {
+      sources = readPinnedSources(this.projectDir, manifest);
+    } catch {
+      throw handoffError("The selected input no longer matches its pinned identity and digest.");
+    }
+    const source = sources.length === 1 ? sources[0] : undefined;
+    if (!source?.sha256 || source.document !== document || Buffer.byteLength(source.text) > 64 * 1024) {
+      throw handoffError("Select one readable text report of at most 64 KiB.");
+    }
+    return { ...source, sha256: source.sha256 };
+  }
+
+  private diligenceFormat(parent: RunRow, input: string): HandoffFormat | undefined {
+    if (parent.workflow !== "due-diligence" || parent.status !== "completed" || !parent.result_markdown) return;
+    if (parent.result_markdown === input) return "export";
+    const draft = this.latestStepOutput(parent.id, "report");
+    if (!draft || !parent.result_markdown.startsWith(draft + "\n\n")) return;
+    if (input === draft) return "draft";
+    if (input === wrappedDiligence + draft) return "wrapped-draft";
+  }
+
+  private pinDealMemoHandoff(params: Record<string, string>, manifest: string): DealMemoHandoff {
+    const document = path.relative(this.projectDir, path.resolve(this.projectDir, params.target ?? ""));
+    const source = this.memoInput(manifest, document);
+    const requested = params.parent_run_id?.trim();
+    const draft = source.text.startsWith(wrappedDiligence) ? source.text.slice(wrappedDiligence.length) : source.text;
+    const candidates = requested ? [this.getRun(requested)].filter((row): row is RunRow => !!row) : this.db.prepare(
+      `SELECT runs.* FROM runs
+       WHERE workflow = 'due-diligence' AND status = 'completed' AND (
+         result_markdown = ? OR id IN (
+           SELECT run_id FROM run_events WHERE type = 'node_completed' AND label = 'report' AND detail = ?
+         )
+       )`,
+    ).all(source.text, draft) as unknown as RunRow[];
+    const matches = candidates.flatMap((parent) => {
+      const format = this.diligenceFormat(parent, source.text);
+      return format && parent.result_markdown ? [{ id: parent.id, exportSha256: textDigest(parent.result_markdown), format }] : [];
+    });
+    if (matches.length > 1) throw handoffError("More than one completed diligence run matches the selected input. Supply its parent_run_id.");
+    if (requested && !matches.length) throw handoffError("The selected input does not match the authorized export from the requested parent run.");
+    return { document, inputSha256: source.sha256, parent: matches[0] };
+  }
+
+  /** Verify the same authorized input at each stage. A standalone file cannot acquire a parent later. */
+  verifyDealMemoHandoff(run: RunRow): { source: Source; parent?: RunRow } {
+    const saved = JSON.parse(run.deal_memo_handoff_json ?? "null") as DealMemoHandoff | { error: string } | null;
+    if (!saved) throw handoffError("This run predates pinned Deal Memo inputs.");
+    if ("error" in saved) throw new Error(saved.error);
+    const source = this.memoInput(run.source_manifest_json, saved.document);
+    if (source.sha256 !== saved.inputSha256) throw handoffError("The selected input does not match its pinned SHA-256.");
+    if (!saved.parent) return { source };
+    const parent = this.getRun(saved.parent.id);
+    if (!parent?.result_markdown || this.diligenceFormat(parent, source.text) !== saved.parent.format ||
+        textDigest(parent.result_markdown) !== saved.parent.exportSha256) {
+      throw handoffError("The pinned parent or its authorized completed export changed.");
+    }
+    return { source, parent };
+  }
+
+  runForSession(sessionFile: string): RunRow | undefined {
+    return this.db.prepare(
+      `SELECT runs.* FROM runs JOIN run_events ON runs.id = run_events.run_id
+       WHERE run_events.type = 'node_session' AND run_events.detail = ?
+       ORDER BY run_events.seq DESC LIMIT 1`,
+    ).get(sessionFile) as RunRow | undefined;
+  }
+
+  diligenceSourceContext(run: RunRow): Source[] {
+    try {
+      return readPinnedSources(this.projectDir, run.source_manifest_json);
+    } catch {
+      throw handoffError("The pinned parent diligence sources changed or are unavailable.");
+    }
+  }
 
   appendEvent(event: EventInsert): void {
     this.db
