@@ -119,7 +119,15 @@ flow:
                 required: [name, role]
                 additionalProperties: false
                 properties:
-                  name: { type: string, pattern: '\S', maxLength: 160 }
+                  name:
+                    anyOf:
+                      - { type: string, pattern: '\S', maxLength: 160 }
+                      - &selection
+                        type: object
+                        required: [selectionId]
+                        properties:
+                          selectionId: { type: string, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+                        additionalProperties: false
                   role: { type: string, pattern: '\S', maxLength: 120 }
             findings:
               type: array
@@ -131,7 +139,10 @@ flow:
                 properties:
                   topic: { type: string, pattern: '\S', maxLength: 120 }
                   severity: { enum: [CRITICAL, HIGH, MEDIUM, LOW] }
-                  quote: { type: string, pattern: '\S', maxLength: 450 }
+                  quote:
+                    anyOf:
+                      - { type: string, pattern: '\S', maxLength: 450 }
+                      - *selection
                   locator: { type: string, pattern: '\S', maxLength: 120 }
                   assessment: { type: string, pattern: '\S', maxLength: 240 }
             missingMaterials:
@@ -143,7 +154,10 @@ flow:
                 additionalProperties: false
                 properties:
                   material: { type: string, pattern: '\S', maxLength: 160 }
-                  quote: { type: string, pattern: '\S', maxLength: 450 }
+                  quote:
+                    anyOf:
+                      - { type: string, pattern: '\S', maxLength: 450 }
+                      - *selection
             unsupported:
               type: array
               maxItems: 12

@@ -47,15 +47,15 @@ function inventoryCoverage(pins: Source[], accepted: ReadonlySet<Source>, projec
   });
 }
 
-export type AnalystResult = {
+export type AnalystResult<Evidence = string> = {
   source: string;
   sourceSha256?: string;
   status: "reviewed" | Exclude<Source["state"], "searched">;
   title?: string;
   date?: string;
-  parties: { name: string; role: string }[];
-  findings: { topic: string; severity: string; quote: string; locator?: string; assessment?: string }[];
-  missingMaterials: { material: string; quote: string }[];
+  parties: { name: Evidence; role: string }[];
+  findings: { topic: string; severity: string; quote: Evidence; locator?: string; assessment?: string }[];
+  missingMaterials: { material: string; quote: Evidence }[];
   unsupported: { question: string; reason: string }[];
 };
 

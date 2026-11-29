@@ -150,7 +150,7 @@ export default function orchestrator(pi: any) {
     pi.registerTool({
       name: "diligence_select_exact",
       label: "Select exact source text",
-      description: "Copy a case-sensitive, contiguous party name or quotation from the pinned text already supplied to this analyst. Record unavailable or ambiguous selections under unsupported.",
+      description: "Select a case-sensitive, contiguous party name or quotation from the pinned text already supplied to this analyst. A successful selection returns a selectionId for result fields that accept it. Record unavailable or ambiguous selections under unsupported.",
       parameters: Type.Object({
         kind: Type.Union([Type.Literal("party"), Type.Literal("quote")]),
         start: Type.String({ minLength: 1, maxLength: 450, description: "Exact full text or exact opening anchor." }),
