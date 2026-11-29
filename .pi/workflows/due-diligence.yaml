@@ -41,6 +41,7 @@ flow:
       profile: document-inventory
       label: inventory
       task: |-
+        Diligence boundary: inventory
         Inventory every readable document in the folder {params.target}.
         Use ls and find to enumerate it, then read enough of each file to classify it.
         Each `path` must be the exact path a read tool can open (include the folder prefix).
@@ -54,11 +55,12 @@ flow:
           documents:
             type: array
             minItems: 1
+            maxItems: 200
             items:
               type: object
               required: [path, name, type, summary]
               properties:
-                path: { type: string, minLength: 1 }
+                path: { type: string, minLength: 1, maxLength: 1024 }
                 name: { type: string }
                 type: { type: string }
                 summary: { type: string }
@@ -76,10 +78,10 @@ flow:
         profile: dd-document-analyst
         label: analyst
         task: |-
-          Diligence analyst source: {item.path}
-          Analyse deal-room document {index}: {item.name} (type: {item.type})
-          Use the pinned path and source status supplied by Pi. If Pi requests a read, use the read
-          tool on {item.path} before writing any finding. If Pi reports a pin failure, submit a native error.
+          Diligence boundary: analyst {index}
+          Analyse the deal-room document identified by Pi. If Pi requests a read, use the read
+          tool on the supplied path and page through the document before writing findings. If you cannot
+          cover the material issues within Pi’s budget, submit a native error explaining the limitation.
           Transaction: {params.transaction}
           Objective: {params.context}
 
@@ -166,24 +168,20 @@ flow:
         profile: attorney-gate
         label: gate-1-analysis-agent
         task: |-
+          Diligence boundary: review
           Call the attorney_review tool exactly once with:
           - run_id: "{params.run_id}"
           - title: "Gate 1 - review document classifications and findings"
-          - summary: the DOCUMENT INVENTORY and the complete FINDINGS below, preceded by one line:
-            "Approve to proceed to synthesis, or request changes and say which documents were misrouted or need re-analysis."
+          - summary: "Review the complete diligence handoff supplied by Pi."
           Then submit the tool's returned text (the DECISION and COMMENT lines) verbatim as your result.
 
-          DOCUMENT INVENTORY:
-          {inventory.documents}
-
-          FINDINGS:
-          {findings}
       as: gate1
 
     - kind: agent
       profile: dd-synthesizer
       label: synthesis
       task: |-
+        Diligence boundary: synthesis
         Diligence evidence: {params.target}
         Synthesize the deal room at {params.target}.
         Transaction: {params.transaction}
@@ -192,11 +190,7 @@ flow:
         ATTORNEY DIRECTION FROM GATE 1 (apply any correction it gives):
         {gate1}
 
-        DOCUMENT INVENTORY:
-        {inventory.documents}
-
-        PER-DOCUMENT FINDINGS:
-        {findings}
+        Use the complete journaled handoff supplied by Pi for the inventory and per-document findings.
         Keep the synthesis under 1,500 words. Give each risk one canonical row with the exact source
         and conditional consequence. Reference risk IDs from the other sections instead of repeating
         the evidence or recommendations. Preserve exact source facts and conditional language; prefix

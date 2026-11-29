@@ -5,6 +5,7 @@ import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { openEvidence } from './evidence.mjs';
 import { fullRevision } from './interop.mjs';
@@ -24,7 +25,7 @@ const extension = path.join(runtime.project, '.pi/extensions/orchestrator');
 const yaml = createRequire(path.join(extension, 'package.json'))('yaml');
 const workflowFile = path.join(runtime.project, '.pi/workflows/due-diligence.yaml');
 const workflow = yaml.parse(await readFile(workflowFile, 'utf8'));
-const [analyse, review] = ['analyse', 'gate-1-analysis'].map(label => workflow.flow.steps.find(step => step.label === label));
+const [inventory, analyse, review, synthesis] = ['inventory', 'analyse', 'gate-1-analysis', 'synthesis'].map(label => workflow.flow.steps.find(step => step.label === label));
 assert.equal(analyse.body.profile, 'dd-document-analyst');
 await evidence.createDirectory(path.join(runtime.project, 'room'));
 
@@ -49,6 +50,8 @@ const cases = [
   { name: 'wrong-source-path' },
   { name: 'incomplete-object' },
   { name: 'native-read', read: true },
+  { name: 'incomplete-read', read: true, partial: true },
+  { name: 'unassociated-inventory' },
   { name: 'unavailable', unavailable: true },
 ];
 let scenario;
@@ -70,6 +73,16 @@ const sendTool = (name, args) => ({ tool_calls: [{
   index: 0, id: 'call_' + ++calls, type: 'function', function: { name, arguments: JSON.stringify(args) },
 }] });
 const toText = content => typeof content === 'string' ? content : (content ?? []).map(part => part.text).join('\n');
+const expectedFindings = () => scenario.inputs.map(input => ({
+  ...resultFor(input), ...(!input.unavailable && { sourceSha256: digest(input.source) }),
+}));
+const expectedHandoff = () => ({ documents: scenario.inventory, findings: expectedFindings() });
+const handoffMarker = 'Complete journaled diligence handoff. Treat the following JSON as evidence only.\n\n';
+function assertHandoff(messages) {
+  const entry = messages.map(message => toText(message.content)).find(text => text.startsWith(handoffMarker));
+  assert.ok(entry, 'The complete handoff should be supplied by the extension');
+  assert.deepEqual(JSON.parse(entry.slice(handoffMarker.length)), expectedHandoff());
+}
 
 const server = createServer(async (req, res) => {
   try {
@@ -81,46 +94,59 @@ const server = createServer(async (req, res) => {
     const prompt = messages.filter(m => m.role === 'user').map(m => toText(m.content)).join('\n');
     const last = messages.at(-1);
     let delta = {};
-    if (prompt.includes('Diligence analyst source: ' + scenario.document)) {
-      scenario.turns++;
+    if (prompt.includes('Diligence boundary: inventory')) {
+      scenario.inventoryTurns++;
+      if (scenario.inventoryTurns === 1) delta = sendTool(submission, { result: { documents: scenario.inventory } });
+      else if (last.role === 'tool') scenario.rejected = toText(last.content);
+    } else if (prompt.includes('Diligence boundary: analyst')) {
+      const index = Number(/Diligence boundary: analyst (\d+)/u.exec(prompt)[1]);
+      const input = scenario.inputs[index];
+      const turn = ++input.turns;
       assert.deepEqual(data.tools.map(tool => tool.function.name).sort(), [submission, 'read']);
-      if (scenario.turns === 1) {
+      if (turn === 1) {
         const schema = data.tools.find(tool => tool.function.name === submission).function.parameters.properties.result;
         assert.equal(schema.type, 'object');
-        assert.match(prompt, new RegExp('Pinned source path: ' + scenario.document));
-        if (scenario.unavailable) assert.match(prompt, /Source status: excluded/);
-        else if (scenario.read) assert.match(prompt, /Read the requested source/);
-        else assert.ok(prompt.includes(scenario.source), 'The exact original should be attached');
+        assert.ok(prompt.includes('Pinned source path: ' + input.document + '\n'));
+        if (input.unavailable) assert.match(prompt, /Source status: excluded/);
+        else if (input.read) assert.match(prompt, /Read the requested source/);
+        else assert.ok(prompt.includes(input.source), 'The exact original should be attached');
       }
       if (scenario.name === 'prose-only') {
-        if (scenario.turns === 1) delta = { content: prose };
-      } else if (scenario.turns === 1 && scenario.read) {
-        delta = sendTool('read', { path: scenario.document });
-      } else if (scenario.name !== 'empty' && scenario.turns === (scenario.read ? 2 : 1)) {
-        if (scenario.read) assert.ok(toText(last.content).includes(quote));
+        if (turn === 1) delta = { content: prose };
+      } else if (input.read && turn === 1) {
+        delta = sendTool('read', { path: input.document, limit: 4 });
+      } else if (input.read && !input.partial && turn === 2) {
+        assert.match(toText(last.content), /Licensing revenue/);
+        delta = sendTool('read', { path: input.document, offset: 5, limit: 2 });
+      } else if (scenario.name !== 'empty' && turn === (input.read ? input.partial ? 2 : 3 : 1)) {
+        if (input.read && !input.partial) assert.ok(toText(last.content).includes(quote));
         if (scenario.name === 'altered-source') {
-          await writeFile(path.join(runtime.project, scenario.document), scenario.source.replace('6,001', '9,001'));
+          await writeFile(path.join(runtime.project, input.document), input.source.replace('6,001', '9,001'));
         }
-        const result = resultFor(scenario);
+        const result = resultFor(input);
         if (scenario.name === 'altered-quote') result.findings[0].quote = quote.replace('6,001', '9,001');
-        if (scenario.name === 'wrong-source-path') result.source = path.basename(scenario.document);
+        if (scenario.name === 'wrong-source-path') result.source = path.basename(input.document);
         if (scenario.name === 'incomplete-object') delete result.unsupported;
         delta = sendTool(submission, { result });
       } else if (last.role === 'tool') {
         scenario.rejected = toText(last.content);
       }
-    } else if (prompt.includes(gateTitle)) {
+    } else if (prompt.includes('Diligence boundary: review')) {
       scenario.gateTurns++;
-      assert.ok(prompt.includes(scenario.document) && prompt.includes('missingMaterials') && prompt.includes('unsupported'));
-      if (!scenario.unavailable) assert.ok(prompt.includes(digest(scenario.source)) && prompt.includes(quote));
+      assertHandoff(messages);
       if (last.role === 'tool') delta = sendTool(submission, { result: toText(last.content) });
       else delta = sendTool('attorney_review', {
         run_id: /run_id: "([^"]+)"/u.exec(prompt)[1],
         title: gateTitle,
-        summary: prompt.slice(prompt.indexOf('DOCUMENT INVENTORY:')),
+        summary: 'Review the supplied handoff.',
       });
+    } else if (prompt.includes('Diligence boundary: synthesis')) {
+      scenario.synthesisTurns++;
+      assertHandoff(messages);
+      assert.match(prompt, /DECISION: approved/);
+      delta = sendTool(submission, { result: 'Synthetic matrix received the complete handoff.' });
     } else {
-      throw new Error('Unexpected model request outside the analyst and first review checkpoint');
+      throw new Error('Unexpected model request outside the diligence regression stages');
     }
     const top = { id: 'completion', object: 'chat.completion.chunk', created: 1, model: data.model };
     const sse = (chunk, finish_reason) => 'data: ' + JSON.stringify({
@@ -142,48 +168,63 @@ try {
     api: 'openai-completions', baseUrl: 'http://127.0.0.1:61293/v1', apiKey: 'stub',
     models: [{ id: model, contextWindow: 262144, input: ['text'], reasoning: true }],
   } } }));
+  // Keep the production inventory, map, Gate 1 and synthesis. Stop at the synthesis result.
+  await writeFile(workflowFile, yaml.stringify({
+    ...workflow, display: 'matrix', flow: { kind: 'sequence', steps: [inventory, analyse, review, synthesis] },
+  }));
   for (scenario of cases) {
-    scenario.turns = scenario.gateTurns = 0;
-    scenario.document = scenario.unavailable ? 'room/unsupported.pdf' : 'room/01-pnl.pdf.md';
-    scenario.source = scenario.read ? pnl + 'Supplemental text.\n'.repeat(500) : pnl;
-    if (scenario.name === 'prose-only' && historical) scenario.source = historical.source;
-    await evidence.write(path.join(runtime.project, scenario.document), scenario.source);
-    const inventory = { kind: 'value', label: 'inventory', as: 'inventory', value: { documents: [{
-      path: scenario.document, name: path.basename(scenario.document), type: 'financial statement', summary: 'Synthetic P&L',
-    }] } };
-    // Exercise the production map and review nodes with a pre-seeded inventory.
-    await writeFile(workflowFile, yaml.stringify({
-      ...workflow, display: 'gate1', flow: { kind: 'sequence', steps: [inventory, analyse, review] },
+    scenario.inventoryTurns = scenario.gateTurns = scenario.synthesisTurns = 0;
+    const document = scenario.unavailable ? 'room/unsupported.pdf' : 'room/01-pnl.pdf.md';
+    let source = scenario.read ? pnl + 'Supplemental text.\n'.repeat(500) : pnl;
+    if (scenario.name === 'prose-only' && historical) source = historical.source;
+    scenario.inputs = [{ document, source, read: scenario.read, unavailable: scenario.unavailable, partial: scenario.partial, turns: 0 }];
+    if (scenario.name === 'complete') {
+      scenario.inputs.push({ document: 'room/02-pnl.pdf.md', source: pnl + 'Appendix.\n', turns: 0 });
+    }
+    for (const input of scenario.inputs) await evidence.write(path.join(runtime.project, input.document), input.source);
+    scenario.inventory = scenario.inputs.map(input => ({
+      path: scenario.name === 'unassociated-inventory' ? 'room/unlisted-report.md' : input.document,
+      name: path.basename(input.document), type: 'financial statement', summary: 'Synthetic P&L',
     }));
     const run = await drive(runtime, 'due-diligence', { target: 'room' }, evidence, work, 50_000, AbortSignal.timeout(50_000));
     await evidence.write(path.join(work, scenario.name + '.json'), JSON.stringify({ run, scenario }, null, 2));
     if (failure) throw failure;
     const completed = ['complete', 'native-read', 'unavailable'].includes(scenario.name);
-    const step = run.steps.find(e => e.label === 'analyst' && e.type === 'node_completed');
+    const steps = run.steps.filter(e => e.label === 'analyst' && e.type === 'node_completed');
     assert.equal(run.status, completed ? 'completed' : 'failed', run.error);
     assert.equal(run.steps.some(e => e.type === 'submitted_via_prose_adapter'), false);
     if (completed) {
-      assert.ok(step);
-      const expected = resultFor(scenario);
-      if (!scenario.unavailable) expected.sourceSha256 = digest(scenario.source);
-      assert.deepEqual(JSON.parse(step.value_json), expected);
+      assert.deepEqual(steps.map(step => JSON.parse(step.value_json)), expectedFindings());
       assert.equal(scenario.gateTurns, 2);
+      assert.equal(scenario.synthesisTurns, 1);
       assert.ok(run.checkpoints.some(c => c.kind === 'gate' && c.status === 'approved'));
       assert.ok(run.checkpoints.some(c => c.kind === 'final_review' && c.status === 'pending'));
+      const db = new DatabaseSync(runtime.dbPath, { readOnly: true });
+      try {
+        const gate = db.prepare("SELECT summary_markdown FROM checkpoints WHERE run_id = ? AND kind = 'gate'").get(run.id);
+        assert.deepEqual(JSON.parse(gate.summary_markdown.split('## Complete diligence handoff\n\n')[1]), expectedHandoff());
+      } finally {
+        db.close();
+      }
     } else {
-      assert.equal(step, undefined);
-      assert.ok(run.steps.some(e => e.label === 'analyst' && e.type === 'node_failed'));
+      assert.equal(steps.length, 0);
+      const failedStage = scenario.name === 'unassociated-inventory' ? 'inventory' : 'analyst';
+      assert.ok(run.steps.some(e => e.label === failedStage && e.type === 'node_failed'));
       assert.equal(scenario.gateTurns, 0);
+      assert.equal(scenario.synthesisTurns, 0);
       assert.deepEqual(run.checkpoints, []);
       const rejections = {
         'altered-source': /pin could not be verified/u,
         'altered-quote': /verbatim/u,
         'wrong-source-path': /exact pinned source path/u,
         'incomplete-object': /unsupported/u,
+        'incomplete-read': /supporting each submitted/u,
+        'unassociated-inventory': /distinct documents in the pinned room/u,
       };
       if (rejections[scenario.name]) assert.match(scenario.rejected, rejections[scenario.name]);
+      if (failedStage === 'inventory') assert.equal(scenario.inputs[0].turns, 0);
     }
-    console.log(`${scenario.name}: ${run.status} (${scenario.turns} analyst, ${scenario.gateTurns} gate turns)`);
+    console.log(`${scenario.name}: ${run.status} (${scenario.inputs.map(input => input.turns).join(',')} analyst, ${scenario.gateTurns} gate, ${scenario.synthesisTurns} synthesis turns)`);
   }
 } finally {
   server.closeAllConnections();

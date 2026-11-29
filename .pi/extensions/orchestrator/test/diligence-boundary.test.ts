@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+import { registerDiligenceAnalyst } from "../diligence-analyst.ts";
+import {
+  bindInventory, completeHandoff, deliveredRead, rememberDelivery, resultProblem, validReadRange,
+  type AnalystResult,
+} from "../diligence-boundary.ts";
+import { createSourceManifest, type Source } from "../follow-up-sources.ts";
+import { buildResumeFlow } from "../journal.ts";
+import type { RunRow } from "../store.ts";
+
+const doc = "room/report.md";
+const second = "room/appendix.md";
+const inventory = (...files: string[]) => ({ documents: files.map(file => ({ path: file, name: path.basename(file) })) });
+const source = (document: string, text = "Financial results.\n", sha256 = "a".repeat(64)): Source =>
+  ({ document, state: "searched", text, sha256 });
+const reviewed = (pin: Source): AnalystResult => ({
+  source: pin.document, sourceSha256: pin.sha256, status: "reviewed", parties: [],
+  findings: [{ topic: "Financial results", severity: "MEDIUM", quote: "Financial results." }],
+  missingMaterials: [], unsupported: [],
+});
+
+test("inventory resolves canonical aliases once and refuses paths without one pinned association", () => {
+  const root = "/fixture";
+  const pins = [source(doc), source(second), { ...source("room/README.md"), reason: "hidden entry or folder README" }];
+  assert.deepEqual(bindInventory(inventory(`./${doc}`, root + "/" + second), root, root, pins).sources, pins.slice(0, 2));
+  for (const invalid of ["", " ", "room\t/report.md", "room/a/../report.md", "room/report.md\u2028", "room/unknown.md", "room/README.md"]) {
+    assert.throws(() => bindInventory(inventory(invalid), root, root, pins), /unambiguous paths/);
+  }
+  assert.throws(() => bindInventory(inventory(doc, root + "/" + doc), root, root, pins), /distinct documents/);
+});
+
+test("complete handoff preserves ordered records and rejects missing, mismatched and oversized entries", () => {
+  const pins = [source(doc), source(second, "Financial results.\n", "b".repeat(64))];
+  const bound = bindInventory(inventory(doc, second), "/fixture", "/fixture", pins);
+  const results = pins.map(reviewed);
+  assert.deepEqual(JSON.parse(completeHandoff(bound, results)), { documents: bound.documents, findings: results });
+  for (const invalid of [results.slice(0, 1), results.toReversed(), [results[0], { ...results[1], sourceSha256: "other" }]]) {
+    assert.throws(() => completeHandoff(bound, invalid), /complete result/);
+  }
+  const manyPins = Array.from({ length: 24 }, (_, i) => source(`room/document-${i}.md`));
+  const room = bindInventory(inventory(...manyPins.map(pin => pin.document)), "/fixture", "/fixture", manyPins);
+  const oversized = manyPins.map(pin => {
+    const result = reviewed(pin);
+    result.findings = Array.from({ length: 24 }, (_, index) => ({
+      ...result.findings[0], topic: `Item ${index + 1} ` + "Financial results. ".repeat(5),
+      assessment: "Confirm the supporting ledger in counsel review. ".repeat(4),
+    }));
+    assert.equal(resultProblem(result, pin, 12 * 1024, () => true), undefined);
+    return result;
+  });
+  assert.ok(room.perDocumentBytes < 12 * 1024);
+  assert.throws(() => completeHandoff(room, oversized), /room budget/);
+});
+
+test("delivery requires pinned read bytes and supports legitimate continuation and truncation", () => {
+  const text = "Introduction.\nFinancial results.\nAppendix.\n";
+  assert.equal(validReadRange({ offset: 1, limit: 0 }), false);
+  assert.equal(deliveredRead(text, {}, "", undefined), undefined);
+  assert.equal(deliveredRead(text, {}, "[No source text.]", { truncation: { content: "", firstLineExceedsLimit: true } }), undefined);
+  assert.equal(deliveredRead(text, { offset: 4 }, "", undefined), undefined);
+  assert.equal(deliveredRead(text, { offset: 2 }, "Appendix.\n", undefined), undefined);
+  const page1 = deliveredRead(text, { limit: 1 }, "Introduction.\n\n[3 more lines in file. Use offset=2 to continue.]", undefined);
+  const page2 = deliveredRead(text, { offset: 2 }, "Financial results.\n\n[Showing lines 2-2 of 4. Use offset=3 to continue.]", {
+    truncation: { content: "Financial results.", truncatedBy: "lines" },
+  });
+  assert.ok(page1 && page2);
+  const ranges = rememberDelivery([page1], page2, text);
+  assert.equal(text.slice(ranges[0].start, ranges[0].end), "Introduction.\nFinancial results.");
+  const pin = source(doc, text);
+  assert.match(resultProblem(reviewed(pin), pin, 1024, () => false)!, /supporting each submitted/);
+  assert.equal(resultProblem(reviewed(pin), pin, 1024, value => ranges.some(r => text.slice(r.start, r.end).includes(value))), undefined);
+});
+
+test("analyst association is resolved through inventory and a changed snapshot blocks submission", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-analyst-boundary-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "room"));
+  const file = path.join(root, doc);
+  fs.writeFileSync(file, "Financial results.\n");
+  const manifest = createSourceManifest(root, { workflow: "due-diligence", params: { target: "room" } });
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  registerDiligenceAnalyst({ on: (event: string, cb: any) => handlers.set(event, cb) } as any, () => ({
+    projectDir: root,
+    runForSession: () => ({ id: "run", workflow: "due-diligence", source_manifest_json: manifest }),
+    latestStepOutput: () => JSON.stringify(inventory(doc)),
+  }) as any);
+  const ctx = { cwd: root, sessionManager: { getSessionFile: () => "child", getSessionDir: () => "run" } };
+  const start = (prompt: string) => handlers.get("before_agent_start")!({ prompt }, ctx);
+  const submit = () => {
+    const { sourceSha256, ...result } = reviewed(source(doc));
+    return handlers.get("tool_call")!({ toolName: "pi_agents_submit_result", input: { result } }, ctx);
+  };
+  assert.throws(() => start("Diligence boundary: analyst unknown"), /Invalid diligence stage/);
+  assert.match(submit().reason, /Invalid diligence stage/);
+  handlers.get("session_shutdown")!({}, ctx);
+  assert.match(start("Diligence boundary: analyst 0\nReview the source").message.content, /Financial results\./);
+  assert.equal(submit(), undefined);
+  fs.writeFileSync(file, "Updated results.\n");
+  assert.match(submit().reason, /pin could not be verified/);
+});
+
+test("resume checks inventory edits before relaunching the analyst map", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-analyst-resume-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "room"));
+  fs.writeFileSync(path.join(root, doc), "Financial results.\n");
+  const run = {
+    workflow: "due-diligence", params_json: "{}",
+    source_manifest_json: createSourceManifest(root, { workflow: "due-diligence", params: { target: "room" } }),
+    flow_json: JSON.stringify({ kind: "sequence", steps: [
+      { kind: "agent", as: "inventory" },
+      { kind: "map", as: "findings", body: { task: "Diligence boundary: analyst {index}" } },
+      { kind: "agent", as: "gate1" },
+    ] }),
+  } as RunRow;
+  const completed = new Map<number, unknown>([[0, inventory(doc)]]);
+  assert.equal(buildResumeFlow(run, completed, new Map(), root).resumeAt, 1);
+  assert.throws(() => buildResumeFlow(run, completed, new Map([[0, inventory(second)]]), root), /unambiguous paths/);
+  assert.throws(() => buildResumeFlow(run, completed, new Map([[1, []]]), root), /complete result/);
+});

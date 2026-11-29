@@ -665,10 +665,10 @@ export class RunStore {
    * The latest completed output of a step, found by its label (or by the `resume:<as>`
    * label a resumed run rebinds it under). Text as journaled; undefined if not yet completed.
    */
-  latestStepOutput(runId: string, label: string): string | undefined {
+  latestStepOutput(runId: string, label: string, binding = label): string | undefined {
     const row = this.db
       .prepare("SELECT detail FROM run_events WHERE run_id = ? AND type = 'node_completed' AND label IN (?, ?) ORDER BY seq DESC LIMIT 1")
-      .get(runId, label, `resume:${label}`) as { detail: string | null } | undefined;
+      .get(runId, label, `resume:${binding}`) as { detail: string | null } | undefined;
     return row?.detail ?? undefined;
   }
 
