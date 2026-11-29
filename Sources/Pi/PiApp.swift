@@ -417,6 +417,11 @@ struct ContentView: View {
                         }
                         .buttonStyle(.bordered)
                         .accessibilityIdentifier("customizer.duplicate")
+                    } else if workflow.isReady, let reason = WorkflowCustomization.customizationRestriction(for: workflow.id) {
+                        Text(reason)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("customizer.restriction")
                     }
 
                     if let launch = workflow.launch {
@@ -627,7 +632,7 @@ struct ContentView: View {
     private func startRun(workflow: WorkflowDefinition, launch: WorkflowLaunchSpec) {
         guard canStart(launch), projectTrusted, !runner.isRunning else { return }
         if WorkflowCustomization.owns(workflow.id), !customizer.canLaunch(launch) {
-            runner.errorMessage = "This customized workflow changed on disk. Reopen the workspace to verify it before starting."
+            runner.errorMessage = "Pi could not verify this customized workflow for launch. Reopen the workspace or save a new version from the reviewed recipe."
             return
         }
         var params = paramValues

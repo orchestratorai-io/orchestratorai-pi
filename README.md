@@ -170,6 +170,12 @@ attorney review checkpoints before saving. **Save Workflow** adds the YAML to
 it for **Save New Version**, keeping each earlier version available in the
 sidebar. A run starts when you select **Start local workflow** on its launch card.
 
+You can duplicate Document Onboarding, Contract Review, Brief Stress Test,
+Discovery Review, Compliance Audit, and Trial Simulator. Use the built-in
+workflows for the Due Diligence to Deal Memo handoff, knowledge-folder source
+tracking (Knowledge Base Query, Legal Research, Deposition Prep, and Cross-Exam
+Simulation), Portfolio Sentinel source tracking, and Matters record updates.
+
 The editor keeps each recipe’s execution steps, agents, and review gates fixed.
 It checks saved YAML against the installed reviewed recipe before launch. If the
 installed recipe changes, its saved copies stay on disk and require a matching

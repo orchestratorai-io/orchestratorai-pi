@@ -56,25 +56,35 @@ struct WorkflowCustomization {
     }
 
     private static let header = "# Pi customized workflow 1: "
+    private static let guardFence = "orchestrator-guards"
     private static let maximumBytes = 256 * 1024
     private static let templateID = "document-intake-template"
 
-    // These hashes identify the project recipes reviewed for this editor. Revisit
-    // the recipe and its tests when changing a pinned workflow. Deal Memo and
-    // Sentinel rely on name-specific runtime behavior, and Matters writes records.
+    // These reviewed recipes all use the generic target-based source scope.
+    // Revisit the recipe and its tests when changing a pinned workflow.
     static let reviewedRecipes = [
         "adversarial-brief": "7fc44532cf7e852f341eade448e9bc5e3475f3d2cfd8e9d39df6cd113ac98abd",
         "compliance-audit": "3a870c145ba0f75b0b4c9b4ce40cb15db78dfd136e03b1dc6f7142e628ce259c",
         "contract-review": "dbd1fa05bb3a059c660cc4b1e92b343c0ee1843bd11bf0ea99e03cd33814b12f",
-        "cross-exam-simulation": "9e7785a1ca0042680d0267f23ba7a015421a2c0daebf90dd25f8153a3f272311",
-        "deposition-prep": "c415722cab3da68fbd3c7fa863900e6ed0d53ba34ac5e1f78274688de1e87e9c",
         "discovery-review": "8f3e503085d1b96d767ba094a2be7deab5ec65f9b5ab40fd891548d101b13da2",
         "document-onboarding": "605ea656e12831ac0db281ebec217c803fbeeba856f079123cb5ce9a9605d97d",
-        "due-diligence": "99e66aa12673039f638ffac724b5c9a0a7ded72a907e39af6dc77d454dc3ca27",
-        "kb-query": "e9fcb97ead3a49069995c9bceabc9c2894bae479ffeb536e9b00dfdf253c149d",
-        "legal-research": "adce63bdf1d144849a3f050706ac37e1ac8f5497e27f795d8f429865d25ecc2a",
         "monte-carlo-trial-simulator": "6e34c0ce795a17fc3c454a9d3fb28f7432d1b6d3c9c58ea2d0570254fcc64c2d",
     ]
+
+    static func customizationRestriction(for id: String) -> String? {
+        switch id {
+        case "due-diligence", "deal-memo":
+            return "The Due Diligence to Deal Memo handoff requires the built-in workflows."
+        case "kb-query", "legal-research", "deposition-prep", "cross-exam-simulation":
+            return "Knowledge-folder source tracking requires the built-in workflow."
+        case "sentinel":
+            return "Portfolio source tracking requires the built-in workflow."
+        case "persistent-case-team":
+            return "Matter record updates require the built-in workflow."
+        default:
+            return nil
+        }
+    }
 
     private static let contractDependencies = [
         "red-blue-review": "bd092ae908156fcbad611828f0936b84c95cc55ed2cae68ea0727d4712324aa4",
@@ -214,7 +224,8 @@ struct WorkflowCustomization {
                 }
             }
         } else {
-            throw Problem(message: "This workflow has no reviewed recipe for customization.")
+            throw Problem(message: Self.customizationRestriction(for: id)
+                          ?? "This workflow has no reviewed recipe for customization.")
         }
         guard let root = try Yams.compose(yaml: yaml), root["name"]?.string == id,
               let doc = root["doc"]?.string,
@@ -272,7 +283,7 @@ struct WorkflowCustomization {
 
     /// Preview and persistence share the same typed representation. Only
     /// string scalars are introduced by the draft, so YAML syntax stays inert.
-    private func render(_ version: Version, recipe: Recipe) throws -> Data {
+    private func render(_ version: Version, recipe: Recipe, allowUnicode: Bool = true) throws -> Data {
         let parameters = version.values.defaults
         var root = recipe.yaml
         var launch = recipe.launchYAML
@@ -303,7 +314,9 @@ struct WorkflowCustomization {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let metadata = try encoder.encode(version).base64EncodedString()
-        return Data(try "\(Self.header)\(metadata)\n\(Yams.serialize(node: root))".utf8)
+        // The guard reader finds the fence in the raw YAML. Preserve the
+        // literal doc block even when the recipe contains Unicode.
+        return Data(try "\(Self.header)\(metadata)\n\(Yams.serialize(node: root, allowUnicode: allowUnicode))".utf8)
     }
 
     private static func string(_ value: String) -> Node { Node(value, .implicit, .doubleQuoted) }
@@ -338,7 +351,10 @@ struct WorkflowCustomization {
 
     func canLaunch(_ launch: WorkflowLaunchSpec) -> Bool {
         let id = launch.workflowName
-        guard let (version, _, yaml) = verified(id: id), WorkflowLaunchSpec.parse(yaml: yaml) == launch else { return false }
+        guard let (version, recipe, yaml) = verified(id: id), WorkflowLaunchSpec.parse(yaml: yaml) == launch else { return false }
+        if case .body = WorkflowLaunchSpec.fencedBlock(named: Self.guardFence, in: recipe.doc) {
+            guard case .body = WorkflowLaunchSpec.fencedBlock(named: Self.guardFence, in: yaml) else { return false }
+        }
         return (try? withWorkflowDirectory { fd in
             var expectedNames: Set<String> = [id]
             if version.recipe == "contract-review" {
@@ -359,8 +375,10 @@ struct WorkflowCustomization {
               let version = try? JSONDecoder().decode(Version.self, from: metadata),
               version.id == id, version.number > 0,
               let recipe = try? loadRecipe(version.recipe),
-              issues(in: Draft(recipe: recipe, previous: nil, values: version.values)).isEmpty,
-              (try? render(version, recipe: recipe)) == data else { return nil }
+              issues(in: Draft(recipe: recipe, previous: nil, values: version.values)).isEmpty else { return nil }
+        // Earlier versions can still be reopened and saved as a new version.
+        guard (try? render(version, recipe: recipe)) == data
+                || (try? render(version, recipe: recipe, allowUnicode: false)) == data else { return nil }
         return (version, recipe, yaml)
     }
 

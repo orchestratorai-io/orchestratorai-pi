@@ -21,6 +21,34 @@ final class WorkflowCustomizationTests: XCTestCase {
         project.appendingPathComponent(".pi/workflows/\(id).yaml")
     }
 
+    func testOnlyReviewedTargetScopedWorkflowsCanBeDuplicated() throws {
+        let eligible: Set<String> = [
+            "adversarial-brief", "compliance-audit", "contract-review", "discovery-review",
+            "document-onboarding", "monte-carlo-trial-simulator",
+        ]
+        let builtInOnly: Set<String> = [
+            "cross-exam-simulation", "deal-memo", "deposition-prep", "due-diligence",
+            "kb-query", "legal-research", "persistent-case-team", "sentinel",
+        ]
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let readyIDs = Set(LegalWorkflowCatalog.workflows(projectDirectory: project).filter(\.isReady).map(\.id))
+        XCTAssertEqual(readyIDs, eligible.union(builtInOnly))
+        XCTAssertEqual(Set(WorkflowCustomization.reviewedRecipes.keys), eligible)
+        for id in eligible {
+            XCTAssertNil(WorkflowCustomization.customizationRestriction(for: id), id)
+            let launch = try customizer.edit(id: id).recipe.launch
+            XCTAssertNotEqual(launch.inputKind, .none, id)
+            XCTAssertEqual(launch.fileParam, "target", id)
+        }
+        for id in builtInOnly {
+            let restriction = try XCTUnwrap(WorkflowCustomization.customizationRestriction(for: id))
+            XCTAssertThrowsError(try customizer.edit(id: id)) { error in
+                XCTAssertEqual(error.localizedDescription, restriction, id)
+            }
+        }
+    }
+
     func testReviewedRecipesRoundTripWithoutChangingRunGraphOrGuards() throws {
         let project = try workspace(copyRecipes: true)
         let customizer = WorkflowCustomization(projectDirectory: project)
@@ -39,6 +67,10 @@ final class WorkflowCustomizationTests: XCTestCase {
                 WorkflowLaunchSpec.fencedBlock(named: "orchestrator-guards", in: originalRoot["doc"] as? String ?? ""),
                 WorkflowLaunchSpec.fencedBlock(named: "orchestrator-guards", in: savedRoot["doc"] as? String ?? ""), id
             )
+            guard case .body = WorkflowLaunchSpec.fencedBlock(named: "orchestrator-guards", in: generated) else {
+                XCTFail("The runtime guard reader needs a literal fence in the saved YAML for \(id).")
+                continue
+            }
             let launch = try XCTUnwrap(customizer.launchSpec(id: saved.id))
             XCTAssertTrue(customizer.canLaunch(launch), id)
             XCTAssertEqual(launch.fields, draft.recipe.launch.fields, id)
@@ -78,17 +110,15 @@ final class WorkflowCustomizationTests: XCTestCase {
     func testDraftRejectsInvalidChoiceAndPathAndExtraInputs() throws {
         let project = try workspace(copyRecipes: true)
         let customizer = WorkflowCustomization(projectDirectory: project)
-        var draft = try customizer.edit(id: "kb-query")
-        draft.values.slug = "../kb-query"
-        draft.values.defaults["mode"] = "Invented mode"
-        draft.values.defaults["knowledge_dir"] = "../private"
+        var draft = try customizer.edit(id: "contract-review")
+        draft.values.slug = "../contract-review"
+        draft.values.defaults["reviewer_side"] = "Invented side"
         draft.values.defaults["run_id"] = "injected"
-        XCTAssertEqual(customizer.issues(in: draft).count, 4)
+        XCTAssertEqual(customizer.issues(in: draft).count, 3)
         XCTAssertThrowsError(try customizer.save(draft))
-        draft.values.slug = "valid-id"
-        draft.values.defaults["mode"] = "Deep"
-        draft.values.defaults["knowledge_dir"] = "notes\nother"
-        draft.values.defaults.removeValue(forKey: "run_id")
+
+        draft = try customizer.edit(id: "discovery-review")
+        draft.values.defaults["matter"] = "notes\nother"
         XCTAssertEqual(customizer.issues(in: draft).count, 1)
         XCTAssertThrowsError(try customizer.save(draft))
     }
@@ -133,9 +163,9 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertFalse(customizer.canLaunch(launch))
         XCTAssertThrowsError(try customizer.save(revision))
 
-        let recipe = yaml("kb-query", in: project)
+        let recipe = yaml("document-onboarding", in: project)
         try (try String(contentsOf: recipe, encoding: .utf8) + "# changed\n")
             .write(to: recipe, atomically: true, encoding: .utf8)
-        XCTAssertThrowsError(try customizer.edit(id: "kb-query"))
+        XCTAssertThrowsError(try customizer.edit(id: "document-onboarding"))
     }
 }
