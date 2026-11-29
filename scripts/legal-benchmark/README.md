@@ -55,6 +55,33 @@ from an available named original blocks. The check verifies wording and leaves s
 support to the citation guard and attorney. Authored evidence remains in the benchmark projection.
 The historical `npm run guards` calibration command keeps the legacy contract.
 
+## Installed analyst submission regression
+
+On macOS, install from the npm cache and exercise the pinned runtime with a local HTTP stub.
+The regression exercises the saved diligence inventory, analyst map, first attorney checkpoint,
+and synthesis using synthetic material. It checks that the checkpoint and synthesis receive every
+accepted record, and that an unassociated inventory entry or undelivered quotation stops the run.
+Structured results, rejection reasons, and checkpoint states stay in a private output directory.
+
+```sh
+scratch=$(mktemp -d)
+scratch=$(cd "$scratch" && pwd -P)
+mkdir -m 700 "$scratch/evidence"
+cat > "$scratch/mock.sb" <<'EOF'
+(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:61293"))
+(allow network-inbound (local ip "localhost:61293"))
+(allow network-outbound (remote ip "localhost:61293"))
+EOF
+sandbox-exec -f "$scratch/mock.sb" node scripts/legal-benchmark/analyst-rpc.mjs \
+  "$(git rev-parse HEAD)" "$scratch/evidence"
+```
+
+To replay a saved synthetic prose-only turn, add a private JSON file as the last argument.
+Its `source` and `prose` fields contain the original document and assistant response.
+
 ## Replay
 
 Review each prepared packet and approve its exact digest through the authorized judging flow. Replay consumes that flow’s saved `judge.json` and requires the exact expected judge model ID. The command checks the canonical source text, saved record and rebuilt prompt against the receipt. The saved verdict must identify the same prompt and model. Historical records can replay from a scratch copy with the record, receipt, prompt and verdict. Preparing a new packet also requires the completed SQLite journal.

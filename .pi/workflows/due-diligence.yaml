@@ -41,6 +41,7 @@ flow:
       profile: document-inventory
       label: inventory
       task: |-
+        Diligence boundary: inventory
         Inventory every readable document in the folder {params.target}.
         Use ls and find to enumerate it, then read enough of each file to classify it.
         Each `path` must be the exact path a read tool can open (include the folder prefix).
@@ -54,11 +55,12 @@ flow:
           documents:
             type: array
             minItems: 1
+            maxItems: 200
             items:
               type: object
               required: [path, name, type, summary]
               properties:
-                path: { type: string, minLength: 1 }
+                path: { type: string, minLength: 1, maxLength: 1024 }
                 name: { type: string }
                 type: { type: string }
                 summary: { type: string }
@@ -76,28 +78,83 @@ flow:
         profile: dd-document-analyst
         label: analyst
         task: |-
-          Required source: {item.path}
-          Diligence evidence: {item.path}
-          Analyse deal-room document {index}: {item.name} (type: {item.type})
-          Use the primary source provided by Pi. If it was not supplied inline, call the read tool
-          on {item.path} before classifying or writing any finding. If unreadable, submit an error.
+          Diligence boundary: analyst {index}
+          Analyse the deal-room document identified by Pi. If Pi requests a read, use the read
+          tool on the supplied path and page through the document before writing findings. If you cannot
+          cover the material issues within Pi’s budget, submit a native error explaining the limitation.
           Transaction: {params.transaction}
           Objective: {params.context}
 
-          Head your output `## {item.name}` with the exact path. Write a compact list of material
-          source-backed findings. Combine related terms, risks, conditions, and consequences on the
-          same line so the next stage receives each fact once.
-          Start with the instrument title and exact named parties and roles, including which party
-          owns each consent right or remedy.
+          Set source to the exact pinned path and status to reviewed for readable text. Copy the title,
+          issue date, and party names verbatim when stated. Give each party's stated role. Include a
+          separate finding for each material risk or obligation, including each deal-breaker and consent right.
+          Each finding has a short topic, severity and one contiguous verbatim quote. Put conditional
+          buyer impact in assessment. Preserve the trigger, actor, remedy and whether it is optional.
           CLOSED RECORD: aim for 350 words and use only this document. Do not add outside law, regulatory
           history/dates, fine caps, market practice, assumed documents, or arithmetic not printed in the source.
           Include a privacy finding only if this document provides evidence for it. Do not infer the
           existence of a data-processing agreement, a transfer mechanism, or missing attachments.
-          For source locators, copy the printed page, section, or note label if available. Otherwise give
-          the exact path with a short verbatim passage. List a missing
-          material only if this document references it as absent; otherwise label the request `Recommendation:`.
+          For source locators, copy the printed page, section, or note label when available.
+          Use missingMaterials only for a material expressly described as absent. Copy its name within
+          the exact supporting quote. Use unsupported for important questions the document leaves open
+          (including legal conclusions marked for verification). If no material findings are stated, record
+          that limitation. For a source Pi marks unavailable, copy its status and return empty arrays.
 
-          Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+          Final action: call pi_agents_submit_result with the complete structured object as `result`.
+          Use empty arrays for categories with no entries. Do not write the deliverable as a message.
+        json:
+          type: object
+          required: [source, status, parties, findings, missingMaterials, unsupported]
+          additionalProperties: false
+          properties:
+            source: { type: string, minLength: 1, maxLength: 1024 }
+            sourceSha256: { type: string, pattern: '^[a-f0-9]{64}$', description: Filled by Pi from the pin. }
+            status: { enum: [reviewed, excluded, unreadable, limit_exceeded] }
+            title: { type: string, pattern: '\S', maxLength: 200 }
+            date: { type: string, pattern: '\S', maxLength: 80 }
+            parties:
+              type: array
+              maxItems: 20
+              items:
+                type: object
+                required: [name, role]
+                additionalProperties: false
+                properties:
+                  name: { type: string, pattern: '\S', maxLength: 160 }
+                  role: { type: string, pattern: '\S', maxLength: 120 }
+            findings:
+              type: array
+              maxItems: 24
+              items:
+                type: object
+                required: [topic, severity, quote]
+                additionalProperties: false
+                properties:
+                  topic: { type: string, pattern: '\S', maxLength: 120 }
+                  severity: { enum: [CRITICAL, HIGH, MEDIUM, LOW] }
+                  quote: { type: string, pattern: '\S', maxLength: 450 }
+                  locator: { type: string, pattern: '\S', maxLength: 120 }
+                  assessment: { type: string, pattern: '\S', maxLength: 240 }
+            missingMaterials:
+              type: array
+              maxItems: 12
+              items:
+                type: object
+                required: [material, quote]
+                additionalProperties: false
+                properties:
+                  material: { type: string, pattern: '\S', maxLength: 160 }
+                  quote: { type: string, pattern: '\S', maxLength: 450 }
+            unsupported:
+              type: array
+              maxItems: 12
+              items:
+                type: object
+                required: [question, reason]
+                additionalProperties: false
+                properties:
+                  question: { type: string, pattern: '\S', maxLength: 240 }
+                  reason: { enum: [not_in_source, requires_review] }
       as: findings
 
     - kind: switch
@@ -111,24 +168,20 @@ flow:
         profile: attorney-gate
         label: gate-1-analysis-agent
         task: |-
+          Diligence boundary: review
           Call the attorney_review tool exactly once with:
           - run_id: "{params.run_id}"
           - title: "Gate 1 - review document classifications and findings"
-          - summary: the DOCUMENT INVENTORY and the complete FINDINGS below, preceded by one line:
-            "Approve to proceed to synthesis, or request changes and say which documents were misrouted or need re-analysis."
+          - summary: "Review the complete diligence handoff supplied by Pi."
           Then submit the tool's returned text (the DECISION and COMMENT lines) verbatim as your result.
 
-          DOCUMENT INVENTORY:
-          {inventory.documents}
-
-          FINDINGS:
-          {findings}
       as: gate1
 
     - kind: agent
       profile: dd-synthesizer
       label: synthesis
       task: |-
+        Diligence boundary: synthesis
         Diligence evidence: {params.target}
         Synthesize the deal room at {params.target}.
         Transaction: {params.transaction}
@@ -137,17 +190,15 @@ flow:
         ATTORNEY DIRECTION FROM GATE 1 (apply any correction it gives):
         {gate1}
 
-        DOCUMENT INVENTORY:
-        {inventory.documents}
-
-        PER-DOCUMENT FINDINGS:
-        {findings}
+        Use the complete journaled handoff supplied by Pi for the inventory and per-document findings.
         Keep the synthesis under 1,500 words. Give each risk one canonical row with the exact source
         and conditional consequence. Reference risk IDs from the other sections instead of repeating
         the evidence or recommendations. Preserve exact source facts and conditional language; prefix
         every inference with `Assessment:` and every proposed action with `Recommendation:`.
         Carry forward only source locators actually supplied by the analysts. Never use a finding
         category or a report heading as a source locator.
+        Carry forward missingMaterials with their quotes. Keep unsupported questions marked [VERIFY]
+        and identify any unavailable document status as a record gap.
         This is a closed-record synthesis: do not add outside law, regulatory history, fine caps, legal-validity
         conclusions, or market practice. Use `[VERIFY]` when the supplied findings do not establish a conclusion.
 

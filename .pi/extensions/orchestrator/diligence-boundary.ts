@@ -1,0 +1,162 @@
+import * as path from "node:path";
+import type { Source } from "./follow-up-sources.ts";
+
+const HANDOFF_BYTES = 160 * 1024;
+const INVENTORY_BYTES = 32 * 1024;
+const RESULT_BYTES = 12 * 1024;
+export const PIN_ERROR = "The diligence source is outside the pinned room or its pin could not be verified.";
+const INVENTORY_ERROR = "Diligence inventory must identify distinct documents in the pinned room using unambiguous paths.";
+const HANDOFF_ERROR = "The diligence handoff must contain one complete result for each pinned inventory entry.";
+export const ROOM_BUDGET_ERROR = "The complete diligence handoff exceeds its room budget. Split the room into smaller reviews.";
+
+export type AnalystResult = {
+  source: string;
+  sourceSha256?: string;
+  status: "reviewed" | Exclude<Source["state"], "searched">;
+  title?: string;
+  date?: string;
+  parties: { name: string; role: string }[];
+  findings: { topic: string; severity: string; quote: string; locator?: string; assessment?: string }[];
+  missingMaterials: { material: string; quote: string }[];
+  unsupported: { question: string; reason: string }[];
+};
+
+export const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+function unambiguousPath(value: unknown): value is string {
+  // Reject control characters, line separators and spaces transformed by Pi's read tool.
+  return typeof value === "string" && value.length > 0 && value.length <= 1024 &&
+    value === value.trim() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u00a0\u2000-\u200a\u202f\u205f\u3000]/u.test(value);
+}
+
+export function bindInventory(value: unknown, cwd: string, project: string, pins: Source[]) {
+  const documents = record(value)?.documents;
+  if (!Array.isArray(documents) || !documents.length || documents.length > 200) throw new Error(INVENTORY_ERROR);
+  const bytes = jsonBytes(documents);
+  if (bytes > INVENTORY_BYTES) throw new Error(ROOM_BUDGET_ERROR);
+  const pinned = new Map(pins.map(source => [path.resolve(project, source.document), source]));
+  const seen = new Set<string>();
+  const sources = documents.map(document => {
+    const input = record(document)?.path;
+    if (!unambiguousPath(input)) throw new Error(INVENTORY_ERROR);
+    const file = path.resolve(cwd, input);
+    const relative = path.relative(cwd, file);
+    const source = pinned.get(file);
+    if ((input !== file && input !== relative && input !== "./" + relative) ||
+        !unambiguousPath(file) || !source || !unambiguousPath(source.document) || seen.has(file) ||
+        source.reason === "hidden entry or folder README" || source.reason === "symbolic link") {
+      throw new Error(INVENTORY_ERROR);
+    }
+    seen.add(file);
+    return source;
+  });
+  // Compact JSON below serializes the same inventory and findings arrays supplied to both stages.
+  const perDocumentBytes = Math.min(RESULT_BYTES, Math.floor((HANDOFF_BYTES - bytes - 128) / sources.length) - 1);
+  return { documents, sources, perDocumentBytes };
+}
+
+export function resultProblem(result: AnalystResult, source: Source, budget: number, witnessed: (value: string) => boolean): string | undefined {
+  if (result.source !== source.document) return "Use the exact pinned source path.";
+  if (result.sourceSha256 !== undefined && result.sourceSha256 !== source.sha256) return "Use the supplied source digest.";
+  if (jsonBytes({ ...result, sourceSha256: source.sha256 }) > budget) {
+    return `The result exceeds this document's ${budget}-byte budget. Shorten it while preserving every material issue, or submit an error if the room needs to be split.`;
+  }
+  if (source.state !== "searched") {
+    if (result.status !== source.state || result.title || result.date || result.parties.length ||
+        result.findings.length || result.missingMaterials.length || result.unsupported.length) {
+      return "Report only the supplied source path and unavailable status, with empty record lists.";
+    }
+    return;
+  }
+  if (result.status !== "reviewed") return "Use reviewed for a source supplied as readable.";
+  if (!result.findings.length && !result.unsupported.length && !result.missingMaterials.length) {
+    return "Submit the findings or record what the source could not establish in unsupported.";
+  }
+  const literals = [
+    ...[result.title, result.date].filter((value): value is string => value !== undefined),
+    ...result.parties.map(({ name }) => name),
+    ...result.findings.flatMap(({ quote, locator }) => locator === undefined ? [quote] : [quote, locator]),
+    ...result.missingMaterials.map(({ quote }) => quote),
+  ];
+  if (literals.some(value => !value.trim() || !source.text.includes(value))) {
+    return "Copy source fields and quotation text verbatim from the pinned original.";
+  }
+  if (literals.some(value => !witnessed(value))) return "Read the pinned source lines supporting each submitted source field and quotation.";
+  if (result.missingMaterials.some(({ material, quote }) => !material.trim() || !quote.includes(material))) {
+    return "Each missing material must be named verbatim in its supporting quotation.";
+  }
+}
+
+export function completeHandoff(inventory: ReturnType<typeof bindInventory>, findings: unknown): string {
+  if (!Array.isArray(findings) || findings.length !== inventory.sources.length) throw new Error(HANDOFF_ERROR);
+  const bundle = { documents: inventory.documents, findings };
+  if (jsonBytes(bundle) > HANDOFF_BYTES) throw new Error(ROOM_BUDGET_ERROR);
+  for (const [index, source] of inventory.sources.entries()) {
+    const result = record(findings[index]);
+    if (!result || result.sourceSha256 !== source.sha256) throw new Error(HANDOFF_ERROR);
+    for (const field of ["parties", "findings", "missingMaterials", "unsupported"]) {
+      if (!Array.isArray(result[field]) || result[field].some(value => !record(value))) throw new Error(HANDOFF_ERROR);
+    }
+    const problem = resultProblem(result as AnalystResult, source, inventory.perDocumentBytes, () => true);
+    if (problem) throw new Error(`${HANDOFF_ERROR} ${problem}`);
+  }
+  return JSON.stringify(bundle);
+}
+
+type Range = { start: number; end: number };
+type ReadInput = { offset?: unknown; limit?: unknown };
+
+export function validReadRange({ offset = 1, limit = 1 }: ReadInput): boolean {
+  return typeof offset === "number" && Number.isSafeInteger(offset) && offset > 0 &&
+    typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0;
+}
+
+/** Confirm that the read output contains exact pinned lines at the requested offset. */
+export function deliveredRead(
+  source: string, input: ReadInput, content: string, details: unknown,
+): Range | undefined {
+  if (!validReadRange(input)) return;
+  const lines = source.split("\n");
+  const first = Number(input.offset ?? 1) - 1;
+  const end = Math.min(first + Number(input.limit ?? lines.length), lines.length);
+  if (first >= end) return;
+  const truncation = record(record(details)?.truncation);
+  let delivered: string;
+  if (truncation) {
+    const page = truncation.content;
+    if (truncation.firstLineExceedsLimit || typeof page !== "string" || !page.trim()) return;
+    const pageEnd = first + page.split("\n").length;
+    if (pageEnd > end || page !== lines.slice(first, pageEnd).join("\n")) return;
+    // These are the two continuation notices emitted by the pinned Pi read tool.
+    const limit = truncation.truncatedBy === "lines" ? "" : truncation.truncatedBy === "bytes" ? " (50KB limit)" : undefined;
+    if (limit === undefined ||
+        content !== `${page}\n\n[Showing lines ${first + 1}-${pageEnd} of ${lines.length}${limit}. Use offset=${pageEnd + 1} to continue.]`) return;
+    delivered = page;
+  } else {
+    const page = lines.slice(first, end).join("\n");
+    const notice = end < lines.length ? `\n\n[${lines.length - end} more lines in file. Use offset=${end + 1} to continue.]` : "";
+    if (content !== page + notice) return;
+    delivered = page;
+  }
+  if (!delivered.trim()) return;
+  const start = first + lines.slice(0, first).reduce((length, line) => length + line.length, 0);
+  // The pinned line separator is also known when a native page ends at a line boundary.
+  return { start, end: start + delivered.length };
+}
+
+export function rememberDelivery(ranges: Range[], page: Range, source: string): Range[] {
+  const merged: Range[] = [];
+  for (const range of [...ranges, page].sort((a, b) => a.start - b.start)) {
+    const prior = merged.at(-1);
+    if (prior && (range.start <= prior.end || (range.start === prior.end + 1 && source[prior.end] === "\n"))) {
+      prior.end = Math.max(prior.end, range.end);
+    } else {
+      merged.push({ ...range });
+    }
+  }
+  return merged;
+}

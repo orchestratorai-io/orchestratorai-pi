@@ -99,7 +99,7 @@ export function withDiligenceFindings(draft: string, findings: Finding[]): strin
 export function registerDiligenceEvidence(pi: ExtensionAPI): void {
   let findings: Finding[] = [];
   pi.on("before_agent_start", ({ prompt }, ctx) => {
-    const source = /^(?:Required source: [^\r\n]+\r?\n)?Diligence evidence: ([^\r\n]+)/.exec(prompt)?.[1];
+    const source = /^(?:(?:Required source: [^\r\n]+|Diligence boundary: synthesis)\r?\n)?Diligence evidence: ([^\r\n]+)/.exec(prompt)?.[1];
     // A result-recovery turn has no declaration and keeps the facts captured for this task.
     if (prompt !== RESULT_RECOVERY_PROMPT) findings = source ? diligenceFindings(loadDocs([source], ctx.cwd)) : [];
     if (!findings.length) return;

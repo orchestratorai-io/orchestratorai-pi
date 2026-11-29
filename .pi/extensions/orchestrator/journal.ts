@@ -12,6 +12,8 @@
 
 import { randomUUID } from "node:crypto";
 import type { RunRow, RunStore } from "./store.ts";
+import { bindInventory, completeHandoff } from "./diligence-boundary.ts";
+import { readPinnedSources } from "./follow-up-sources.ts";
 
 /** How often the owning Pi refreshes `heartbeat_at` for the runs it drives. */
 export const HEARTBEAT_MS = 30_000;
@@ -217,24 +219,33 @@ function substituteParams(node: unknown, params: Record<string, string>): unknow
  * A workflow whose root is one node rather than a sequence resumes as a
  * one-step sequence, i.e. that node runs again.
  */
-export function buildResumeFlow(run: RunRow, completed: Map<number, unknown>, overrides: Map<number, unknown>) {
+export function buildResumeFlow(run: RunRow, completed: Map<number, unknown>, overrides: Map<number, unknown>, projectDir?: string) {
   if (!run.flow_json) throw new Error("run has no stored flow (started before resume support)");
   const flow = JSON.parse(run.flow_json) as { kind: string; body?: { kind: string; steps?: unknown[] }; steps?: unknown[] };
   const root = flow.kind === "workflow" ? flow.body : flow;
   if (!root || typeof root.kind !== "string") throw new Error("run has no resumable flow");
   // A single-node root (kb-query is one agent, not a sequence) is a one-step sequence:
   // nothing before it can have completed, so resume simply runs that node again.
-  const steps = (root.kind === "sequence" ? root.steps : [root]) as Array<{ as?: string }>;
+  const steps = (root.kind === "sequence" ? root.steps : [root]) as Array<{ as?: string; body?: { task?: string } }>;
   if (!Array.isArray(steps)) throw new Error("run has no resumable flow");
   let resumeAt = 0;
   while (resumeAt < steps.length && (overrides.has(resumeAt) || completed.has(resumeAt))) resumeAt++;
   if (resumeAt >= steps.length) throw new Error("nothing to resume: every step already completed");
+  const valueAt = (index: number) => overrides.has(index) ? overrides.get(index) : completed.get(index);
+  const inventoryIndex = steps.findIndex(step => step.as === "inventory");
+  if (projectDir && run.workflow === "due-diligence" && inventoryIndex >= 0 && inventoryIndex < resumeAt &&
+      steps.some(step => step.body?.task?.startsWith("Diligence boundary: analyst "))) {
+    const pins = readPinnedSources(projectDir, run.source_manifest_json);
+    const inventory = bindInventory(valueAt(inventoryIndex), projectDir, projectDir, pins);
+    const findingsIndex = steps.findIndex(step => step.as === "findings");
+    if (findingsIndex >= 0 && findingsIndex < resumeAt) completeHandoff(inventory, valueAt(findingsIndex));
+  }
   const params = JSON.parse(run.params_json) as Record<string, string>;
   const rebinds = [];
   for (let i = 0; i < resumeAt; i++) {
     const as = steps[i].as;
     if (!as) continue;
-    const value = overrides.has(i) ? overrides.get(i) : completed.get(i);
+    const value = valueAt(i);
     rebinds.push({ kind: "value", value: escapeBraces(value), as, label: `resume:${as}` });
   }
   const remaining = steps.slice(resumeAt).map((st) => substituteParams(st, params));
@@ -548,7 +559,9 @@ export class Journal {
   private async startResume(db: RunStore, row: RunRow, input: Record<string, unknown>): Promise<Reply> {
     if (row.workflow === "deal-memo") db.verifyDealMemoHandoff(row);
     const model = typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined;
-    const { flow, resumeAt, resumeOffset, rebinds, display } = buildResumeFlow(row, db.completedStepValues(row.id), db.stepOverrides(row.id));
+    const { flow, resumeAt, resumeOffset, rebinds, display } = buildResumeFlow(
+      row, db.completedStepValues(row.id), db.stepOverrides(row.id), db.projectDir,
+    );
     const nth = row.resumes + 1;
     db.appendEvent({ runId: row.id, type: "resume", summary: `Resuming from step ${resumeAt + 1} (${ordinal(nth)} resume${model ? ` on ${model}` : ""})` });
     const label = `${row.title} (resumed)`;
