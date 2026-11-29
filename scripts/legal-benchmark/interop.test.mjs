@@ -43,6 +43,17 @@ test('new judge packets exclude attached context while legacy projection is byte
   assert.throws(() => deliverableForJudge(report, 'unknown'), /Unknown report projection/);
 });
 
+test('v2 retains authored checklist evidence while omitting the context-only copy', () => {
+  const quote = 'Closing shall not occur unless both consents are obtained.';
+  const authored = '# Deal memo - CloudBridge\n\n## Attorney review focus\n' +
+    '- [ ] SEVERITY HIGH - Resolve the customer consent condition.\n' +
+    '  Evidence: `room/01-term-sheet.pdf.md` — "' + quote + '"\n\n';
+  const context = '## Source excerpts (mechanically attached)\n\n> ' + quote + '\n';
+  assert.equal(deliverableForJudge(authored + context, currentReportProjection), authored);
+  assert.equal(deliverableForJudge(authored + context, 'exclude-source-excerpts-v1'), authored);
+  assert.equal(deliverableForJudge(authored + context), authored + context);
+});
+
 const sectionOnlyProjection = 'exclude-source-excerpts-v1';
 const sourceCopy = `Source: room/01-synthetic-terms.md (SHA-256 ${'a'.repeat(64)})`;
 const otherSource = `Source: room/02-synthetic-schedule.md (SHA-256 ${'b'.repeat(64)})`;

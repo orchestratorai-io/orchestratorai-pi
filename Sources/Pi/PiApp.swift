@@ -936,7 +936,7 @@ struct ContentView: View {
                         Label("Report has no attorney-review checklist", systemImage: "questionmark.circle")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.orange)
-                        Text("Expected unchecked items under “Attorney review focus” (`- [ ] SEVERITY — issue; action`). Open the final report below, or re-run if the model omitted the section.")
+                        Text("Expected unchecked items under “Attorney review focus” (`- [ ] HIGH — issue; action`). Open the final report below, or re-run if the model omitted the section.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1262,34 +1262,68 @@ struct ContentView: View {
 
     // MARK: Parsing helpers
 
-    /// The checklist under the report's "Attorney review focus" (or intake focus, or
-    /// "Issues requiring attorney review") heading. Subheadings inside the section
-    /// are part of it; the section ends at the next heading of the same or a higher
-    /// level. `- [x]` items come through ticked.
+    /// Consecutive focus headings share one checklist. An unrelated heading at
+    /// the same or a higher level ends it. Context appendices and fences are excluded.
     nonisolated static func parseAttorneyItems(from markdown: String) -> [AttorneyReviewItem] {
+        let lines = markdown.components(separatedBy: .newlines)
+        // Keep the old ordinal for every previously displayed item, even if a
+        // preceding context-only item is now hidden.
+        let legacyOrdinals = Dictionary(uniqueKeysWithValues:
+            attorneyItemLines(lines, legacy: true).enumerated().map { ($0.element.line, $0.offset) })
+        return attorneyItemLines(lines, legacy: false).map { item in
+            let severity = parseSeverity(from: item.value)
+            let display = stripSeverityPrefix(from: item.value)
+            let tickText = item.value.range(of: #"^SEVERITY[ \t]+"#, options: [.regularExpression, .caseInsensitive]) == nil ? display : item.value
+            let ordinal = legacyOrdinals[item.line].map(String.init) ?? "line-\(item.line)"
+            return AttorneyReviewItem(id: "issue-\(ordinal)-\(tickText)", text: display, severity: severity, checkedInReport: item.checked)
+        }
+    }
+
+    nonisolated private static func attorneyItemLines(_ lines: [String], legacy: Bool) -> [(line: Int, value: String, checked: Bool)] {
+        let focusPattern = #"^#{1,6}\s+(?:Attorney (?:review|intake) focus|Issues requiring attorney review)"# + (legacy ? "" : #"\b"#)
+        let contextPattern = #"(?:^|[^a-z0-9])(?:Source excerpts \(mechanically attached\)|Verified source passages\b)"#
+        let boxPattern = legacy ? #"^[-*] \[[ xX]\]\s*"# : #"^[-*]\s+\[[ xX]\]\s*"#
         var sectionLevel: Int?
-        var items: [AttorneyReviewItem] = []
-        for line in markdown.components(separatedBy: .newlines) {
+        var contextLevel: Int?
+        var fence: String?
+        var items: [(line: Int, value: String, checked: Bool)] = []
+        for (index, line) in lines.enumerated() {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if let level = headingLevel(trimmed) {
-                if trimmed.range(of: "^#{1,6}\\s+Attorney (review|intake) focus", options: [.regularExpression, .caseInsensitive]) != nil ||
-                    trimmed.range(of: "^#{1,6}\\s+Issues requiring attorney review", options: [.regularExpression, .caseInsensitive]) != nil {
-                    sectionLevel = level
+            let atxIndent = line.range(of: #"^ {0,3}(?=\S)"#, options: .regularExpression) != nil
+            if !legacy {
+                if atxIndent, let marker = trimmed.range(of: #"^(?:`{3,}|~{3,})"#, options: .regularExpression) {
+                    let markerText = String(trimmed[marker])
+                    if let open = fence {
+                        if markerText.first == open.first && markerText.count >= open.count &&
+                            trimmed[marker.upperBound...].allSatisfy(\.isWhitespace) { fence = nil }
+                    } else {
+                        fence = markerText
+                    }
                     continue
                 }
-                if let current = sectionLevel {
-                    if level <= current { break }
-                    continue
-                }
+                if fence != nil { continue }
             }
-            guard sectionLevel != nil,
-                  let box = trimmed.range(of: "^[-*] \\[[ xX]\\]\\s*", options: .regularExpression) else { continue }
-            let checked = trimmed[box].contains { $0 == "x" || $0 == "X" }
+            if legacy || atxIndent, let level = headingLevel(trimmed) {
+                if !legacy {
+                    if let context = contextLevel, level <= context { contextLevel = nil }
+                    let title = trimmed.dropFirst(level).replacingOccurrences(of: #"[*_`]"#, with: "", options: .regularExpression)
+                    if contextLevel == nil, title.range(of: contextPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                        contextLevel = level
+                    }
+                }
+                if contextLevel == nil, trimmed.range(of: focusPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                    sectionLevel = level
+                } else if let current = sectionLevel, level <= current {
+                    break
+                }
+                continue
+            }
+            guard contextLevel == nil, sectionLevel != nil,
+                  let box = trimmed.range(of: boxPattern, options: .regularExpression) else { continue }
             let value = String(trimmed[box.upperBound...])
             guard !value.isEmpty else { continue }
-            let severity = parseSeverity(from: value)
-            let display = stripSeverityPrefix(from: value)
-            items.append(AttorneyReviewItem(id: "issue-\(items.count)-\(display)", text: display, severity: severity, checkedInReport: checked))
+            let checked = trimmed[box].contains { $0 == "x" || $0 == "X" }
+            items.append((index, value, checked))
         }
         return items
     }
@@ -1301,7 +1335,7 @@ struct ContentView: View {
     }
 
     nonisolated private static func parseSeverity(from text: String) -> String? {
-        let pattern = #"^\**(CRITICAL|HIGH|MEDIUM|LOW|INFO)\**\b"#
+        let pattern = #"^(?:SEVERITY[ \t]+)?\**(CRITICAL|HIGH|MEDIUM|LOW|INFO)\**\b"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         guard let match = regex.firstMatch(in: text, options: [], range: range),
@@ -1312,7 +1346,7 @@ struct ContentView: View {
     nonisolated private static func stripSeverityPrefix(from text: String) -> String {
         var result = text
         if parseSeverity(from: text) != nil,
-           let range = result.range(of: #"^\**(CRITICAL|HIGH|MEDIUM|LOW|INFO)\**"#, options: [.regularExpression, .caseInsensitive]) {
+           let range = result.range(of: #"^(?:SEVERITY[ \t]+)?\**(CRITICAL|HIGH|MEDIUM|LOW|INFO)\**"#, options: [.regularExpression, .caseInsensitive]) {
             result.removeSubrange(range)
         }
         result = result.trimmingCharacters(in: .whitespaces)

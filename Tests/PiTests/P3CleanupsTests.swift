@@ -190,6 +190,46 @@ final class P3CleanupsTests: XCTestCase {
         XCTAssertEqual(ContentView.parseAttorneyItems(from: markdown).map(\.text), ["One"])
     }
 
+    func testChecklistParsesSavedDealMemoSeverityPrefixAndKeepsItsTickKey() {
+        let items = ContentView.parseAttorneyItems(from: """
+        ## Attorney review focus
+        - [ ] SEVERITY HIGH - **Unverified Citation:** The citation `[R-11]` is referenced in the Covenants section but does not appear in the supplied diligence record
+        - [ ] SEVERITY URGENT - Resolve the citation
+        - [ ] Resolve the citation
+        """)
+        XCTAssertEqual(items.map(\.severity), ["HIGH", nil, nil])
+        XCTAssertTrue(items[0].text.hasPrefix("**Unverified Citation:**"))
+        XCTAssertTrue(items[0].id.hasPrefix("issue-0-SEVERITY HIGH - **Unverified Citation:**"))
+    }
+
+    func testRepeatedChecklistSkipsContextAndPreservesOriginalTickOrdinals() {
+        let markdown = """
+        ## Attorney review focus
+        - [ ] HIGH — Confirm both consents.
+         ### Verified source passages
+        - [ ] HIGH — A context example.
+         ### Closing
+        - [ ] MEDIUM — Confirm the consent status.
+         ## Attorney review focus (continued)
+        - [ ] SEVERITY URGENT - Resolve the citation.
+        ## References
+        - [ ] LOW — Outside the checklist.
+        """
+        let items = ContentView.parseAttorneyItems(from: markdown)
+        XCTAssertEqual(items.map(\.text), ["Confirm both consents.", "Confirm the consent status.", "SEVERITY URGENT - Resolve the citation."])
+        XCTAssertEqual(items.map(\.id), [
+            "issue-0-Confirm both consents.",
+            "issue-2-Confirm the consent status.",
+            "issue-3-SEVERITY URGENT - Resolve the citation.",
+        ])
+        XCTAssertEqual(items.map(\.severity), ["HIGH", "MEDIUM", nil])
+        XCTAssertTrue(ContentView.parseAttorneyItems(from: """
+         ## Source excerpts (mechanically attached)
+           ### Attorney review focus
+        - [ ] HIGH — A context example.
+        """).isEmpty)
+    }
+
     func testSavedTicksOverrideTheReportAndSurviveInTheStore() throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }

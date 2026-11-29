@@ -13,17 +13,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { runRubric, type DecisionClient, type Rubric, type RubricResult } from "./decisions/index.ts";
+import { attorneyChecklist, CHECKLIST_VERSION, markdownLines, type ChecklistItem } from "./attorney-checklist.ts";
 
 export type Decision = "pass" | "review" | "block";
 export const GUARDS = ["citations", "severity", "privilege", "signals", "coaching"] as const;
 export type GuardName = (typeof GUARDS)[number];
+type ReportGuardName = GuardName | "checklist-evidence";
 
 const RANK: Record<Decision, number> = { pass: 0, review: 1, block: 2 };
 const worst = (ds: Decision[]): Decision => ds.reduce<Decision>((a, d) => (RANK[d] > RANK[a] ? d : a), "pass");
 
 export interface Doc { name: string; text: string }
 export interface ItemResult { item: string; decision: Decision; reason: string; result?: RubricResult; error?: string }
-export interface GuardResult { guard: GuardName; rubric: string; decision: Decision; reason: string; items: ItemResult[] }
+export interface GuardResult { guard: ReportGuardName; rubric: string; decision: Decision; reason: string; items: ItemResult[] }
 
 // ------------------------------------------------------------------ text helpers
 
@@ -500,11 +502,20 @@ export async function citationGuard(ctx: GuardContext, report: string, record: D
 const SEV_OF: Record<Decision, Severity> = { block: "HIGH", review: "MEDIUM", pass: "LOW" };
 
 /** severity-normalize over each checklist finding; flags findings graded two levels away from the rubric. */
-export async function severityGuard(ctx: GuardContext, report: string): Promise<GuardResult> {
+export async function severityGuard(ctx: GuardContext, report: string, checklist?: ChecklistItem[]): Promise<GuardResult> {
   const rubric = need(ctx, "severity-normalize");
-  const findings = extractFindings(report);
-  if (!findings.length) return { guard: "severity", rubric: rubric.name, decision: "review", reason: "The report has no `- [ ] SEVERITY — issue` checklist to re-grade.", items: [] };
+  const findings = checklist
+    ? checklist.flatMap(({ severity, text }) => severity && plain(text) ? [{ severity: severity === "CRITICAL" ? "HIGH" as const : severity, text: plain(text) }] : [])
+    : extractFindings(report);
   const items: ItemResult[] = [];
+  for (const item of checklist ?? []) {
+    if (item.severity && plain(item.text)) continue;
+    const result: ItemResult = { item: item.text || "Empty checklist item", decision: "review", reason: "missing or unrecognized severity or issue text" };
+    items.push(result);
+    ctx.onItem?.(rubric, result, result.item);
+  }
+  if (!findings.length && !items.length) return { guard: "severity", rubric: rubric.name, decision: "review", reason: "The report has no `- [ ] SEVERITY — issue` checklist to re-grade.", items: [] };
+  const invalid = items.length;
   const far: Array<{ f: { severity: Severity; text: string }; got: Severity }> = [];
   let agree = 0, near = 0;
   for (const f of findings) {
@@ -521,9 +532,40 @@ export async function severityGuard(ctx: GuardContext, report: string): Promise<
   const decision = worst(items.map((i) => i.decision));
   const reason =
     `${findings.length} findings re-graded: ${agree} agree, ${near} one level apart, ${far.length} two levels apart.` +
+    (invalid ? ` ${invalid} checklist item(s) need a recognized severity and issue text: ${quoteList(items.slice(0, invalid))}.` : "") +
     (far.length ? ` Re-check the severity of: ${far.slice(0, 5).map(({ f, got }) => `"${clip(f.text, 110)}" (stated ${f.severity}, rubric says ${got})`).join("; ")}.` : "") +
     outage(items);
   return { guard: "severity", rubric: rubric.name, decision, reason, items };
+}
+
+function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Doc[]): GuardResult {
+  const items: ItemResult[] = [];
+  const rubric = "checklist-evidence-v1";
+  if (!checklist.length) return { guard: "checklist-evidence", rubric, decision: "review", reason: "No attorney checklist was found to verify.", items };
+  for (const { text, evidence } of checklist) {
+    const item = text || "Empty checklist item";
+    const match = evidence.length === 1 && /^`([^`]+)`[ \t]+—[ \t]+(?:"(.*)"|“(.*)”)$/.exec(evidence[0].value.trimEnd());
+    if (!match || !(match[2] ?? match[3]).trim()) {
+      items.push({ item, decision: "review", reason: "needs one named source and exact quotation" });
+      continue;
+    }
+    const named = sources.filter(({ name }) => name === match[1]);
+    if (named.length !== 1) {
+      items.push({ item, decision: "review", reason: "named pinned source is unavailable or ambiguous" });
+      continue;
+    }
+    const quote = match[2] ?? match[3];
+    // Context-only appendices are never eligible, even in a selected source file.
+    const exact = markdownLines(named[0].text).some(({ raw, inContext }) => !inContext && locateVerbatimQuote(raw, quote));
+    items.push(exact
+      ? { item, decision: "pass", reason: "quotation is verbatim in the named source" }
+      : { item, decision: "block", reason: "quotation is absent verbatim from the named source outside context-only excerpts" });
+  }
+  const flagged = items.filter(({ decision }) => decision !== "pass");
+  const reason = `${items.length - flagged.length}/${items.length} checklist quotations verified in their named sources. Quote verification checks wording only.` +
+    flagged.slice(0, 5).map(i => ` "${clip(i.item, 90)}": ${i.reason}.`).join("") +
+    (flagged.length > 5 ? ` ${flagged.length - 5} more item(s) require review.` : "");
+  return { guard: "checklist-evidence", rubric, decision: worst(items.map((i) => i.decision)), reason, items };
 }
 
 /**
@@ -661,14 +703,15 @@ export interface GuardCheck {
   unsupported?: "block" | "review";
   strict?: string[];
 }
-export interface GuardSpec { step: string; checks: GuardCheck[] }
+export interface GuardSpec { step: string; checks: GuardCheck[]; checklist_version?: typeof CHECKLIST_VERSION }
 
-export const GUARD_TITLES: Record<GuardName, string> = {
+export const GUARD_TITLES: Record<ReportGuardName, string> = {
   citations: "Statements in the record (citation-in-record)",
   severity: "Checklist severity (severity-normalize)",
   privilege: "Privilege in the production set (privilege-coding)",
   signals: "Missed alerts (signal-classify)",
   coaching: "Witness coaching (witness-coaching)",
+  "checklist-evidence": "Checklist source quotations",
 };
 
 /** The raw YAML text of the orchestrator-guards block in a workflow file, if any. */
@@ -688,7 +731,11 @@ export function validateSpec(raw: unknown): GuardSpec {
   for (const c of checks) {
     if (!GUARDS.includes((c as GuardCheck).guard)) throw new Error(`orchestrator-guards: unknown guard '${(c as GuardCheck).guard}'`);
   }
-  return { step: typeof o.step === "string" && o.step ? o.step : "report", checks: checks as GuardCheck[] };
+  if (o.checklist_version !== undefined && o.checklist_version !== CHECKLIST_VERSION) {
+    throw new Error("orchestrator-guards: unknown checklist_version");
+  }
+  return { step: typeof o.step === "string" && o.step ? o.step : "report", checks: checks as GuardCheck[],
+    ...(o.checklist_version === CHECKLIST_VERSION && { checklist_version: CHECKLIST_VERSION }) };
 }
 
 /** Fill `{params.x}` from the run's params; an unknown or empty param becomes "". */
@@ -705,12 +752,23 @@ const LABEL: Record<Decision, string> = { pass: "Pass", review: "Review", block:
 
 /** Run every check in a spec over one report and render the "## Quality guards" section. */
 export async function runGuards(
-  ctx: GuardContext,
+  ctx: GuardContext | { decisionUnavailable: string },
   spec: GuardSpec,
-  input: { report: string; params: Record<string, unknown>; projectDir: string; stepOutput?: (label: string) => string | undefined; citationRecord?: readonly Doc[] },
+  input: { report: string; params: Record<string, unknown>; projectDir: string; stepOutput?: (label: string) => string | undefined;
+    citationRecord?: readonly Doc[]; checklistRecord?: readonly Doc[] },
 ): Promise<GuardRun> {
   const results: GuardResult[] = [];
+  const lines = spec.checklist_version === CHECKLIST_VERSION ? markdownLines(input.report) : undefined;
+  const checklist = lines && attorneyChecklist(lines);
+  // Evidence declarations are verified separately and should not take up citation sampling slots.
+  const evidenceLines = new Set(checklist?.flatMap(item => item.evidence.map(({ line }) => line)));
+  const citationReport = lines?.map(({ raw, inContext }, i) => inContext || evidenceLines.has(i) ? "" : raw).join("\n") ?? input.report;
   for (const raw of spec.checks) {
+    if ("decisionUnavailable" in ctx) {
+      results.push({ guard: raw.guard, rubric: raw.guard, decision: "review",
+        reason: `The decision model is unavailable (${ctx.decisionUnavailable}). A person must check this.`, items: [] });
+      continue;
+    }
     const c = fill(raw, input.params);
     const paths = (c.record ?? []).filter((p) => p && p.trim());
     let r: GuardResult;
@@ -723,10 +781,12 @@ export async function runGuards(
             if (t) docs.unshift({ name: `step ${label}`, text: t });
           }
           if (c.record_text?.trim()) docs.unshift({ name: "supplied facts", text: c.record_text });
-          r = await citationGuard(ctx, input.report, docs, { include: c.include, skip: c.skip, maxClaims: c.max_claims, unsupported: c.unsupported, strict: c.strict });
+          r = await citationGuard(ctx, citationReport, docs, { include: c.include,
+            skip: c.skip,
+            maxClaims: c.max_claims, unsupported: c.unsupported, strict: c.strict });
           break;
         }
-        case "severity": r = await severityGuard(ctx, selectSections(input.report, c.include, c.skip)); break;
+        case "severity": r = await severityGuard(ctx, selectSections(input.report, c.include, c.skip), checklist); break;
         case "privilege": r = await privilegeGuard(ctx, input.report, loadDocs(paths, input.projectDir), c.privilege_holders || "counsel and the legal department", c.matter || undefined); break;
         case "signals": {
           const portfolio = c.portfolio ? loadDocs([c.portfolio], input.projectDir).map((d) => d.text).join("\n") : "";
@@ -740,12 +800,14 @@ export async function runGuards(
     }
     results.push(r);
   }
+  if (checklist) results.push(checklistEvidenceGuard(checklist, input.checklistRecord ?? []));
   const decision = worst(results.map((r) => r.decision));
   const model = results.flatMap((r) => r.items).find((i) => i.result?.model)?.result?.model ?? "clef";
   const markdown = [
     "## Quality guards",
     "",
-    `Checked on this Mac by the decision model (${model}), not by the model that wrote this report. ` +
+    ("decisionUnavailable" in ctx ? "The decision model is unavailable. Local quotation checks still apply. " :
+      `Checked on this Mac by the decision model (${model}), not by the model that wrote this report. `) +
       "Pass: nothing found. Review: a person should look. Block: do not rely on the flagged text until it is verified.",
     "",
     ...results.map((r) => `- **${GUARD_TITLES[r.guard]}: ${LABEL[r.decision]}.** ${r.reason}`),

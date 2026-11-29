@@ -1,6 +1,7 @@
 // Calibration for the workflow quality guards: runs each workflow's own
 // ```orchestrator-guards block over reports already in the store, live against the
-// decision model, without writing anything back.
+// decision model, without writing anything back. These calibration replays use the legacy
+// guard contract. The current report_guard tool verifies checklist evidence against pinned sources.
 // Usage (from .pi/extensions/orchestrator):
 //   DECISION_BASE_URL=http://127.0.0.1:11434 npm run guards -- [--workflow=deal-memo] [--run=<id>] [--runs=2] [--verbose] [--dry] [--seeded]
 // --seeded also plants one known defect per guard in each stored report and checks the guard catches it.
@@ -30,7 +31,10 @@ for (const f of fs.readdirSync(wfDir).filter((f) => f.endsWith(".yaml")).sort())
   YAML.parse(text); // the file itself must still parse
   const block = guardBlock(text);
   if (!block) { console.log(`✗ ${name}: no orchestrator-guards block`); bad++; continue; }
-  try { specs.set(name, validateSpec(YAML.parse(block))); }
+  try {
+    const { step, checks } = validateSpec(YAML.parse(block));
+    specs.set(name, { step, checks });
+  }
   catch (e) { console.log(`✗ ${name}: ${(e as Error).message}`); bad++; }
 }
 console.log(`${specs.size} catalog workflows declare guards${bad ? `, ${bad} do not` : ""}.`);
