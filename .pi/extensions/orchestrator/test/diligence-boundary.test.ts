@@ -134,10 +134,11 @@ test("analyst association is resolved through inventory and a changed snapshot b
   const file = path.join(root, doc);
   fs.writeFileSync(file, "Financial results.\n");
   const manifest = createSourceManifest(root, { workflow: "due-diligence", params: { target: "room" } });
+  let runId = "run";
   const handlers = new Map<string, (event: any, ctx: any) => any>();
   const select = registerDiligenceAnalyst({ on: (event: string, cb: any) => handlers.set(event, cb) } as any, () => ({
     projectDir: root,
-    runForSession: () => ({ id: "run", workflow: "due-diligence", source_manifest_json: manifest }),
+    runForSession: () => ({ id: runId, workflow: "due-diligence", source_manifest_json: manifest }),
     latestStepOutput: () => JSON.stringify(inventory(doc)),
   }) as any);
   const ctx = { cwd: root, sessionManager: { getSessionFile: () => "child", getSessionDir: () => "run" } };
@@ -152,7 +153,28 @@ test("analyst association is resolved through inventory and a changed snapshot b
   assert.match(submit().reason, /Invalid diligence stage/);
   handlers.get("session_shutdown")!({}, ctx);
   assert.match(start("Diligence boundary: analyst 0\nReview the source").message.content, /Financial results\./);
-  assert.deepEqual(search(), { status: "exact", text: "Financial results." });
+  const selected = search();
+  assert.equal(selected.status, "exact");
+  assert.equal(selected.text, "Financial results.");
+  assert.ok(selected.selectionId);
+  assert.deepEqual(select({ kind: "quote", start: "Unverified." }, ctx), { status: "unsupported", reason: "requires_review" });
+  const direct = reviewed(readPinnedSources(root, manifest)[0]);
+  const submitReference = (selectionId: string, kind: "name" | "quote") => {
+    const result = kind === "name"
+      ? { ...direct, parties: [{ name: { selectionId }, role: "Issuer" }] }
+      : { ...direct, findings: [{ ...direct.findings[0], quote: { selectionId } }] };
+    const event = { toolName: "pi_agents_submit_result", input: { result } };
+    return { decision: handlers.get("tool_call")!(event, ctx), result: event.input.result };
+  };
+  assert.deepEqual(submitReference(selected.selectionId, "quote"), { decision: undefined, result: direct });
+  assert.match(submitReference(selected.selectionId, "name").decision.reason, /right kind/);
+  runId = "different-run";
+  assert.throws(search, /pin could not be verified/);
+  assert.match(submitReference(selected.selectionId, "quote").decision.reason, /pin could not be verified/);
+  runId = "run";
+  handlers.get("session_shutdown")!({}, ctx);
+  start("Diligence boundary: analyst 0\nReview the source");
+  assert.match(submitReference(selected.selectionId, "quote").decision.reason, /from this analyst/);
   assert.equal(submit(), undefined);
   fs.writeFileSync(file, "Updated results.\n");
   assert.throws(search, /pin could not be verified/);

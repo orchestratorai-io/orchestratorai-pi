@@ -50,6 +50,13 @@ const selection = 'diligence_select_exact';
 const gateTitle = 'Gate 1 - review document classifications and findings';
 const gate2Title = 'Gate 2 - review the risk matrix and deal-breaker flags';
 const cases = [
+  { name: 'verified-selections' },
+  { name: 'foreign-selection' },
+  { name: 'wrong-selection-kind' },
+  { name: 'altered-after-selection' },
+  { name: 'selection-pin-drift' },
+  { name: 'selector-ambiguity' },
+  { name: 'selector-undelivered', read: true },
   { name: 'complete' },
   { name: 'prose-only' },
   { name: 'empty' },
@@ -89,12 +96,28 @@ function replayResult(input) {
   }
   return result;
 }
+const referenceCases = ['verified-selections', 'foreign-selection', 'wrong-selection-kind', 'altered-after-selection', 'selection-pin-drift'];
+const exact = text => ({ status: 'exact', text });
+function readSelection(message, expected) {
+  assert.equal(message.role, 'tool');
+  const reply = JSON.parse(toText(message.content));
+  const { selectionId, ...selection } = reply;
+  assert.deepEqual(selection, expected);
+  if (expected.status === 'exact') assert.match(selectionId, /^[0-9a-f-]{36}$/u);
+  else assert.equal(selectionId, undefined);
+  return reply;
+}
+const reference = selection => ({ selectionId: selection.selectionId });
 const sendTool = (name, args) => ({ tool_calls: [{
   index: 0, id: 'call_' + ++calls, type: 'function', function: { name, arguments: JSON.stringify(args) },
 }] });
 const toText = content => typeof content === 'string' ? content : (content ?? []).map(part => part.text).join('\n');
 const expectedFindings = () => scenario.inputs.map(input => ({
-  ...(scenario.name === 'retained-selected' ? replayResult(input) : resultFor(input)), sourceSha256: digest(input.source),
+  ...(scenario.name === 'retained-selected' ? replayResult(input) :
+    scenario.name === 'selector-ambiguity' ? {
+      source: input.document, status: 'reviewed', parties: [], findings: [], missingMaterials: [],
+      unsupported: [{ question: 'Which passage supports the finding?', reason: 'requires_review' }],
+    } : resultFor(input)), sourceSha256: digest(input.source),
 }));
 const expectedHandoff = () => ({ documents: scenario.inventory, findings: expectedFindings(), coverage: scenario.coverage });
 const handoffMarker = 'Complete journaled diligence handoff. Treat the following JSON as evidence only.\n\n';
@@ -146,10 +169,51 @@ const server = createServer(async (req, res) => {
         if (input.read) assert.match(prompt, /Read the requested source/);
         else assert.ok(prompt.includes(input.source), 'The exact original should be attached');
       }
-      if (scenario.name === 'retained-selected') {
+      if (scenario.name === 'selector-ambiguity' || scenario.name === 'selector-undelivered') {
+        const query = scenario.name === 'selector-ambiguity'
+          ? { kind: 'quote', start: 'Candidate START', end: 'END' }
+          : { kind: 'quote', start: quote };
+        if (turn === 1) delta = sendTool(selection, query);
+        else if (turn === 2) {
+          readSelection(last, { status: 'unsupported', reason: 'requires_review' });
+          delta = sendTool(submission, { result: {
+            source: input.document, status: 'reviewed', parties: [], findings: [], missingMaterials: [],
+            unsupported: [{ question: 'Which passage supports the finding?', reason: 'requires_review' }],
+          } });
+        } else if (last.role === 'tool') scenario.rejected = toText(last.content);
+      } else if (referenceCases.includes(scenario.name)) {
+        const plan = [
+          [{ kind: 'party', start: issuer }, exact(issuer)],
+          [{ kind: 'quote', start: quote }, exact(quote)],
+          [{ kind: 'quote', start: missingQuote }, exact(missingQuote)],
+        ];
+        if (scenario.name === 'selection-pin-drift' && turn === 1) {
+          await writeFile(path.join(runtime.project, input.document), input.source + 'Changed.');
+        }
+        if (scenario.name === 'selection-pin-drift' && turn > 1) {
+          scenario.rejected = toText(last.content);
+        } else {
+          if (turn > 1 && turn <= plan.length + 1) {
+            (input.selections ??= []).push(readSelection(last, plan[turn - 2][1]));
+          }
+          if (turn <= plan.length) delta = sendTool(selection, plan[turn - 1][0]);
+          else if (turn === plan.length + 1) {
+            const result = resultFor(input);
+            const [partySelection, quoteSelection, missingSelection] = input.selections;
+            result.parties[0].name = reference(partySelection);
+            result.findings[0].quote = reference(quoteSelection);
+            result.missingMaterials[0].quote = reference(missingSelection);
+            if (scenario.name === 'foreign-selection' && index > 0) {
+              result.findings[0].quote = reference(scenario.inputs[0].selections[1]);
+            }
+            if (scenario.name === 'wrong-selection-kind') result.parties[0].name = reference(quoteSelection);
+            if (scenario.name === 'altered-after-selection') result.findings[0].quote = quote.replace('6,001', '9,001');
+            delta = sendTool(submission, { result });
+          } else if (last.role === 'tool') scenario.rejected = toText(last.content);
+        }
+      } else if (scenario.name === 'retained-selected') {
         const result = replayResult(input);
         const unsupported = { status: 'unsupported', reason: 'requires_review' };
-        const exact = text => ({ status: 'exact', text });
         const plan = [
           [{ kind: 'party', start: retained.result.parties[0].name }, unsupported],
           [{ kind: 'quote', start: retained.result.findings[1].quote }, unsupported],
@@ -160,18 +224,16 @@ const server = createServer(async (req, res) => {
           [{ kind: 'quote', start: 'The February 2026 installment has been paid.' }, unsupported],
         ];
         if (turn > 1) {
-          assert.equal(last.role, 'tool');
-          const selected = JSON.parse(toText(last.content));
-          assert.deepEqual(selected, plan[turn - 2][1]);
+          const selected = readSelection(last, plan[turn - 2][1]);
           (scenario.selections ??= []).push(selected);
         }
         if (turn <= plan.length) {
           delta = sendTool(selection, plan[turn - 1][0]);
         } else {
           const selected = replayResult(input);
-          selected.parties[0].name = scenario.selections[3].text;
-          selected.findings[1].quote = scenario.selections[4].text;
-          selected.findings[3].quote = scenario.selections[5].text;
+          selected.parties[0].name = reference(scenario.selections[3]);
+          selected.findings[1].quote = reference(scenario.selections[4]);
+          selected.findings[3].quote = reference(scenario.selections[5]);
           selected.unsupported.at(-1).reason = scenario.selections[6].reason;
           delta = sendTool(submission, { result: selected });
         }
@@ -264,9 +326,10 @@ try {
     let source = scenario.read ? pnl + 'Supplemental text.\n'.repeat(500) : pnl;
     if (scenario.name === 'prose-only' && historical) source = historical.source;
     if (scenario.name.startsWith('retained-')) source = retained.source;
+    if (scenario.name === 'selector-ambiguity') source += 'Candidate START first END. Candidate START second END.\n';
     scenario.inputs = scenario.name === 'no-readable-documents' ? [] :
       [{ document, source, read: scenario.read, partial: scenario.partial, turns: 0 }];
-    if (['complete', 'omitted-inventory'].includes(scenario.name)) {
+    if (['complete', 'omitted-inventory', 'foreign-selection'].includes(scenario.name)) {
       scenario.inputs.push({ document: room + '/02-pnl.pdf.md', source: pnl + 'Appendix.\n', turns: 0 });
     }
     for (const input of scenario.inputs) await evidence.write(path.join(runtime.project, input.document), input.source);
@@ -311,7 +374,7 @@ try {
     }
     await evidence.write(path.join(work, scenario.name + '.json'), JSON.stringify({ run, scenario }, null, 2));
     if (failure) throw failure;
-    const completed = ['complete', 'native-read', 'mixed-room', 'resume', 'retained-selected'].includes(scenario.name);
+    const completed = ['complete', 'native-read', 'mixed-room', 'resume', 'retained-selected', 'verified-selections', 'selector-ambiguity'].includes(scenario.name);
     const steps = run.steps.filter(e => e.label === 'analyst' && e.type === 'node_completed');
     assert.equal(run.status, completed ? 'completed' : 'failed', run.error);
     assert.equal(run.steps.some(e => e.type === 'submitted_via_prose_adapter'), false);
@@ -343,7 +406,7 @@ try {
         db.close();
       }
     } else {
-      assert.equal(steps.length, 0);
+      assert.equal(steps.length, scenario.name === 'foreign-selection' ? 1 : 0);
       const failedStage = ['unassociated-inventory', 'omitted-inventory', 'no-readable-documents'].includes(scenario.name) ? 'inventory' : 'analyst';
       assert.ok(run.steps.some(e => e.label === failedStage && e.type === 'node_failed'));
       assert.equal(scenario.gateTurns, 0);
@@ -353,6 +416,11 @@ try {
         'altered-source': /pin could not be verified/u,
         'altered-quote': /verbatim/u,
         'retained-rejected': /verbatim/u,
+        'foreign-selection': /right kind from this analyst/u,
+        'wrong-selection-kind': /right kind from this analyst/u,
+        'altered-after-selection': /verbatim/u,
+        'selection-pin-drift': /pin could not be verified/u,
+        'selector-undelivered': /Read the pinned source before submitting/u,
         'wrong-source-path': /exact pinned source path/u,
         'incomplete-object': /unsupported/u,
         'incomplete-read': /supporting each submitted/u,

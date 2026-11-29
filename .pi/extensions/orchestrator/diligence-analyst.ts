@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readPinnedSources, type Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
@@ -10,6 +11,9 @@ import {
 
 const RESULT_TOOL = "pi_agents_submit_result";
 const INLINE_BYTES = 8 * 1024;
+const MAX_SELECTIONS = 128;
+type SelectionKind = ExactSelection["kind"];
+type EvidenceInput = string | { selectionId: string };
 const GATE_TITLE = "Gate 1 - review document classifications and findings";
 const STAGE_HEADER = "Diligence boundary:";
 
@@ -56,13 +60,17 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
   let stage: Stage | undefined;
   let index = -1;
   let pin: Source | undefined;
+  let analystRun: string | undefined;
+  const selections = new Map<string, { kind: SelectionKind; text: string }>();
   let pages: { start: number; end: number }[] = [];
   let handoff: string | undefined;
   let gateResult: string | undefined;
   const pendingReads = new Set<string>();
 
   function samePin(ctx: ExtensionContext) {
-    const inventory = runContext(ctx, openStore(ctx.cwd)).inventory();
+    const run = runContext(ctx, openStore(ctx.cwd));
+    if (run.id !== analystRun) throw new Error(PIN_ERROR);
+    const inventory = run.inventory();
     const current = inventory.sources[index];
     if (!current || !pin || current.document !== pin.document || current.state !== pin.state || current.sha256 !== pin.sha256) {
       throw new Error(PIN_ERROR);
@@ -71,7 +79,8 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
   }
 
   pi.on("session_shutdown", () => {
-    stage = pin = handoff = gateResult = undefined;
+    stage = pin = handoff = gateResult = analystRun = undefined;
+    selections.clear();
     index = -1;
     pages = [];
     pendingReads.clear();
@@ -114,6 +123,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
     const inventory = run.inventory();
     pin = inventory.sources[index];
     if (!pin) throw new Error(PIN_ERROR);
+    analystRun = run.id;
     const { document, text, state, sha256 } = pin;
     let content = `Pinned source path: ${document}\nResult budget: ${inventory.perDocumentBytes} bytes.`;
     if (state !== "searched") {
@@ -211,11 +221,26 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
         const { source, budget } = samePin(ctx);
         if (source.state === "searched" && !pages.length) throw new Error("Read the pinned source before submitting.");
         // Pi validates the tool schema before invoking this hook.
-        const result = event.input.result as AnalystResult;
+        const submitted = event.input.result as AnalystResult<EvidenceInput>;
+        const resolve = (kind: SelectionKind, value: EvidenceInput) => {
+          if (typeof value === "string") return value;
+          const selection = selections.get(value.selectionId);
+          if (!selection || selection.kind !== kind) {
+            throw new Error("Use a verified selection ID of the right kind from this analyst, or record the unresolved evidence in unsupported.");
+          }
+          return selection.text;
+        };
+        const result: AnalystResult = {
+          ...submitted,
+          parties: submitted.parties.map(party => ({ ...party, name: resolve("party", party.name) })),
+          findings: submitted.findings.map(finding => ({ ...finding, quote: resolve("quote", finding.quote) })),
+          missingMaterials: submitted.missingMaterials.map(material => ({ ...material, quote: resolve("quote", material.quote) })),
+        };
         const problem = resultProblem(result, source, budget, value =>
           pages.some(({ start, end }) => source.text.slice(start, end).includes(value)));
         if (problem) throw new Error(problem);
         if (source.sha256) result.sourceSha256 = source.sha256;
+        event.input.result = result;
       }
     } catch (error) {
       return { block: true, reason: (error as Error).message };
@@ -226,6 +251,10 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
     if (stage !== "analyst") throw new Error("Exact text selection is only available during pinned document analysis.");
     const { source } = samePin(ctx);
     const text = source.state === "searched" ? selectExactText(source.text, pages, selection) : undefined;
-    return text === undefined ? { status: "unsupported", reason: "requires_review" } : { status: "exact", text };
+    if (text === undefined) return { status: "unsupported", reason: "requires_review" };
+    if (selections.size >= MAX_SELECTIONS) throw new Error("The analyst has reached the verified selection limit. Reuse an earlier selection or submit a verbatim literal.");
+    const selectionId = randomUUID();
+    selections.set(selectionId, { kind: selection.kind, text });
+    return { status: "exact", text, selectionId };
   };
 }
