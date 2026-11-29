@@ -133,6 +133,49 @@ test("checklist evidence requires item-level attribution and verbatim wording in
   }
 });
 
+test("context subtrees cannot author checklist items, supply evidence lines, or prove source quotes", async () => {
+  const evidence = '  Evidence: `' + pinnedTermSheet.name + '` — "' + consent + '"';
+  const context = " ## Source excerpts (mechanically attached)";
+  const nested = "### Verified source passages";
+  const evidenceGuard = (out: Awaited<ReturnType<typeof checklistRun>>) => out.results.find(r => r.guard === "checklist-evidence")!;
+  const hidden = [context, "   ### Attorney review focus", savedMemoItem, evidence].join("\r\n");
+  assert.equal(evidenceGuard(await checklistRun("deal-memo", hidden)).items.length, 0);
+  const report = ["## Attorney review focus", savedDiligenceItem, nested, evidence, savedMemoItem, evidence,
+    "### Next issue", savedDiligenceItem, evidence].join("\r\n");
+  const result = evidenceGuard(await checklistRun("due-diligence", report));
+  assert.deepEqual(result.items.map(i => i.decision), ["review", "pass"]);
+  const source = { ...pinnedTermSheet, text: ["# Term sheet", context, "### Consent", "> " + consent].join("\r\n") };
+  const authored = ["## Attorney review focus", savedDiligenceItem, evidence].join("\n");
+  assert.equal(evidenceGuard(await checklistRun("due-diligence", authored, [source])).decision, "block");
+  source.text += "\r\n   ## Original terms\r\n" + consent;
+  assert.equal(evidenceGuard(await checklistRun("due-diligence", authored, [source])).decision, "pass");
+});
+
+test("repeated focus headings retain unknown severity and missing evidence", async () => {
+  const report = ["## Attorney review focus", savedDiligenceItem,
+    '  Evidence: `' + pinnedTermSheet.name + '` — "' + consent + '"',
+    " ## Attorney review focus (continued)", "- [ ] SEVERITY URGENT - Check the citation.",
+    "## References", savedMemoItem].join("\n");
+  const { results } = await checklistRun("deal-memo", report);
+  for (const guard of ["severity", "checklist-evidence"]) {
+    const result = results.find(r => r.guard === guard)!;
+    assert.equal(result.decision, "review");
+    assert.equal(result.items.length, 2);
+    assert.equal(result.items.filter(i => i.decision === "review").length, 1);
+  }
+});
+
+test("an unconfigured decision model leaves deterministic quotation blocks in force", async () => {
+  const out = await runGuards({ decisionUnavailable: "missing endpoint" },
+    { step: "report", checklist_version: 1, checks: [{ guard: "citations" }, { guard: "severity" }] },
+    { report: ["## Attorney review focus", savedDiligenceItem,
+      '  Evidence: `' + pinnedTermSheet.name + '` — "' + consent.replace("both", "all") + '"'].join("\n"),
+      params: {}, projectDir, checklistRecord: [pinnedTermSheet] });
+  assert.equal(out.decision, "block");
+  assert.deepEqual(out.results.map(r => r.decision), ["review", "review", "block"]);
+  assert.match(out.markdown, /decision model is unavailable/);
+});
+
 test("unversioned replay retains the historical checklist contract", async () => {
   const out = await runGuards({ rubrics, client: stub(() => ({ severity: 2 })) },
     { step: "report", checks: [{ guard: "severity" }] },

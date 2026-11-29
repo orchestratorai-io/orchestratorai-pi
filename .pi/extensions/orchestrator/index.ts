@@ -412,7 +412,7 @@ export default function orchestrator(pi: any) {
       }
       if (report === undefined) return fallback(`The output of step '${spec.step}' was not found in the run journal.`);
 
-      let guardCtx: GuardContext;
+      let guardCtx: GuardContext | { decisionUnavailable: string };
       try {
         const { client, rubrics } = await decisions(ctx.cwd);
         guardCtx = {
@@ -425,7 +425,9 @@ export default function orchestrator(pi: any) {
           }),
         };
       } catch (e) {
-        return fallback(`The decision model is not available (${(e as Error).message}).`);
+        const message = (e as Error).message;
+        if (!spec.checklist_version) return fallback(`The decision model is not available (${message}).`);
+        guardCtx = { decisionUnavailable: message };
       }
       let runParams: Record<string, unknown> = {};
       try { runParams = JSON.parse(run.params_json) as Record<string, unknown>; } catch { /* none */ }

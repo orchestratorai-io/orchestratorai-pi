@@ -202,6 +202,34 @@ final class P3CleanupsTests: XCTestCase {
         XCTAssertTrue(items[0].id.hasPrefix("issue-0-SEVERITY HIGH - **Unverified Citation:**"))
     }
 
+    func testRepeatedChecklistSkipsContextAndPreservesOriginalTickOrdinals() {
+        let markdown = """
+        ## Attorney review focus
+        - [ ] HIGH — Confirm both consents.
+         ### Verified source passages
+        - [ ] HIGH — A context example.
+         ### Closing
+        - [ ] MEDIUM — Confirm the consent status.
+         ## Attorney review focus (continued)
+        - [ ] SEVERITY URGENT - Resolve the citation.
+        ## References
+        - [ ] LOW — Outside the checklist.
+        """
+        let items = ContentView.parseAttorneyItems(from: markdown)
+        XCTAssertEqual(items.map(\.text), ["Confirm both consents.", "Confirm the consent status.", "SEVERITY URGENT - Resolve the citation."])
+        XCTAssertEqual(items.map(\.id), [
+            "issue-0-Confirm both consents.",
+            "issue-2-Confirm the consent status.",
+            "issue-3-SEVERITY URGENT - Resolve the citation.",
+        ])
+        XCTAssertEqual(items.map(\.severity), ["HIGH", "MEDIUM", nil])
+        XCTAssertTrue(ContentView.parseAttorneyItems(from: """
+         ## Source excerpts (mechanically attached)
+           ### Attorney review focus
+        - [ ] HIGH — A context example.
+        """).isEmpty)
+    }
+
     func testSavedTicksOverrideTheReportAndSurviveInTheStore() throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }

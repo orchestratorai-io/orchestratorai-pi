@@ -13,7 +13,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { runRubric, type DecisionClient, type Rubric, type RubricResult } from "./decisions/index.ts";
-import { attorneyChecklist, CHECKLIST_VERSION, contextHeadings, type ChecklistItem } from "./attorney-checklist.ts";
+import { attorneyChecklist, CHECKLIST_VERSION, markdownLines, type ChecklistItem } from "./attorney-checklist.ts";
 
 export type Decision = "pass" | "review" | "block";
 export const GUARDS = ["citations", "severity", "privilege", "signals", "coaching"] as const;
@@ -556,8 +556,7 @@ function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Do
     }
     const quote = match[2] ?? match[3];
     // Context-only appendices are never eligible, even in a selected source file.
-    const retained = selectSections(named[0].text, [], contextHeadings);
-    const exact = locateVerbatimQuote(retained, quote);
+    const exact = markdownLines(named[0].text).some(({ raw, inContext }) => !inContext && locateVerbatimQuote(raw, quote));
     items.push(exact
       ? { item, decision: "pass", reason: "quotation is verbatim in the named source" }
       : { item, decision: "block", reason: "quotation is absent verbatim from the named source outside context-only excerpts" });
@@ -753,17 +752,23 @@ const LABEL: Record<Decision, string> = { pass: "Pass", review: "Review", block:
 
 /** Run every check in a spec over one report and render the "## Quality guards" section. */
 export async function runGuards(
-  ctx: GuardContext,
+  ctx: GuardContext | { decisionUnavailable: string },
   spec: GuardSpec,
   input: { report: string; params: Record<string, unknown>; projectDir: string; stepOutput?: (label: string) => string | undefined;
     citationRecord?: readonly Doc[]; checklistRecord?: readonly Doc[] },
 ): Promise<GuardRun> {
   const results: GuardResult[] = [];
-  const checklist = spec.checklist_version === CHECKLIST_VERSION ? attorneyChecklist(input.report) : undefined;
+  const lines = spec.checklist_version === CHECKLIST_VERSION ? markdownLines(input.report) : undefined;
+  const checklist = lines && attorneyChecklist(lines);
   // Evidence declarations are verified separately and should not take up citation sampling slots.
   const evidenceLines = new Set(checklist?.flatMap(item => item.evidence.map(({ line }) => line)));
-  const citationReport = evidenceLines.size ? input.report.split("\n").filter((_, i) => !evidenceLines.has(i)).join("\n") : input.report;
+  const citationReport = lines?.map(({ raw, inContext }, i) => inContext || evidenceLines.has(i) ? "" : raw).join("\n") ?? input.report;
   for (const raw of spec.checks) {
+    if ("decisionUnavailable" in ctx) {
+      results.push({ guard: raw.guard, rubric: raw.guard, decision: "review",
+        reason: `The decision model is unavailable (${ctx.decisionUnavailable}). A person must check this.`, items: [] });
+      continue;
+    }
     const c = fill(raw, input.params);
     const paths = (c.record ?? []).filter((p) => p && p.trim());
     let r: GuardResult;
@@ -777,7 +782,7 @@ export async function runGuards(
           }
           if (c.record_text?.trim()) docs.unshift({ name: "supplied facts", text: c.record_text });
           r = await citationGuard(ctx, citationReport, docs, { include: c.include,
-            skip: checklist ? [...(c.skip ?? []), ...contextHeadings] : c.skip,
+            skip: c.skip,
             maxClaims: c.max_claims, unsupported: c.unsupported, strict: c.strict });
           break;
         }
@@ -801,7 +806,8 @@ export async function runGuards(
   const markdown = [
     "## Quality guards",
     "",
-    `Checked on this Mac by the decision model (${model}), not by the model that wrote this report. ` +
+    ("decisionUnavailable" in ctx ? "The decision model is unavailable. Local quotation checks still apply. " :
+      `Checked on this Mac by the decision model (${model}), not by the model that wrote this report. `) +
       "Pass: nothing found. Review: a person should look. Block: do not rely on the flagged text until it is verified.",
     "",
     ...results.map((r) => `- **${GUARD_TITLES[r.guard]}: ${LABEL[r.decision]}.** ${r.reason}`),

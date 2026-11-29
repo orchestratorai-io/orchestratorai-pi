@@ -9,31 +9,47 @@ export interface ChecklistItem {
   evidence: { value: string; line: number }[];
 }
 
-export const contextHeadings = ["Source excerpts (mechanically attached)", "Verified source passages"];
+const contextHeading = /(?:^|[^a-z0-9])(?:Source excerpts \(mechanically attached\)|Verified source passages\b)/i;
 const checklistHeading = /^(?:Attorney (?:review|intake) focus|Issues requiring attorney review)\b/i;
 const box = /^\s*[-*]\s+\[[ xX]\][ \t]*(.*)$/;
 const severityPrefix = /^(?:SEVERITY[ \t]+)?(?:\*\*|\[)?(CRITICAL|HIGH|MEDIUM|LOW)(?:\*\*|\])?(?:[ \t]*[—–:-][ \t]*|[ \t]+(?![—–:-]))(\S.*)$/i;
 const evidenceLine = /^[ \t]+Evidence:[ \t]*(.*)$/i;
 
-export function attorneyChecklist(report: string): ChecklistItem[] {
-  const items: ChecklistItem[] = [];
-  let sectionLevel: number | undefined;
+/** Preserve original line indices and bytes while marking Markdown context subtrees. */
+export function markdownLines(markdown: string) {
   let fence: string | undefined;
-  let current: ChecklistItem | undefined;
-  for (const [lineNumber, line] of report.split(/\r?\n/).entries()) {
+  let contextLevel: number | undefined;
+  return markdown.split("\n").map(raw => {
+    const line = raw.replace(/\r$/, "");
     const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const fenced = !!(marker || fence);
     if (marker) {
       if (!fence) fence = marker[1];
       else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = undefined;
+    }
+    const heading = fenced ? null : /^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)/.exec(line);
+    const level = heading?.[1].length;
+    const title = heading?.[2] ?? "";
+    if (level !== undefined) {
+      if (contextLevel !== undefined && level <= contextLevel) contextLevel = undefined;
+      if (contextLevel === undefined && contextHeading.test(title.replace(/[*_`]/g, ""))) contextLevel = level;
+    }
+    return { raw, line, level, title, fenced, inContext: contextLevel !== undefined };
+  });
+}
+
+export function attorneyChecklist(lines: ReturnType<typeof markdownLines>): ChecklistItem[] {
+  const items: ChecklistItem[] = [];
+  let sectionLevel: number | undefined;
+  let current: ChecklistItem | undefined;
+  for (const [lineNumber, { line, level, title, fenced, inContext }] of lines.entries()) {
+    if (level !== undefined) {
+      if (!inContext && checklistHeading.test(title)) sectionLevel = level;
+      else if (sectionLevel !== undefined && level <= sectionLevel) break;
       current = undefined;
       continue;
     }
-    if (fence) continue;
-    const heading = /^ {0,3}(#{1,6})[ \t]+(.+)$/.exec(line);
-    if (heading) {
-      const level = heading[1].length;
-      if (sectionLevel !== undefined && level <= sectionLevel) break;
-      if (sectionLevel === undefined && checklistHeading.test(heading[2])) sectionLevel = level;
+    if (inContext || fenced) {
       current = undefined;
       continue;
     }
