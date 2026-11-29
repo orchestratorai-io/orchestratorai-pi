@@ -175,6 +175,25 @@ export function completeHandoff(inventory: ReturnType<typeof bindInventory>, fin
   return JSON.stringify(bundle);
 }
 
+// Check the saved task schema so a resumed UUID-only flow still receives UUIDs.
+const SHORT_QUOTE_SCHEMA = "^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|q[0-9a-f]{16})$";
+
+export function allowsShortQuoteIds(flowJson: string | null): boolean {
+  if (!flowJson) return false;
+  const flow = JSON.parse(flowJson);
+  const root = flow.kind === "workflow" ? flow.body : flow;
+  const analyst = root?.kind === "sequence"
+    ? root.steps?.find((step: { label?: string }) => step.label === "analyse")?.body
+    : undefined;
+  const quote = analyst?.json?.properties?.findings?.items?.properties?.quote;
+  return quote?.anyOf?.some((option: { properties?: { selectionId?: { pattern?: string } } }) =>
+    option.properties?.selectionId?.pattern === SHORT_QUOTE_SCHEMA) ?? false;
+}
+
+export function shortQuoteId(scope: string, selectionId: string): string {
+  return "q" + createHash("sha256").update(JSON.stringify([scope, selectionId])).digest("hex").slice(0, 16);
+}
+
 type Range = { start: number; end: number };
 
 export type ExactSelection = { kind: "party" | "quote"; start: string; end?: string };

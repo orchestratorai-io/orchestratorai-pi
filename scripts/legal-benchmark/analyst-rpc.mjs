@@ -50,7 +50,10 @@ const selection = 'diligence_select_exact';
 const gateTitle = 'Gate 1 - review document classifications and findings';
 const gate2Title = 'Gate 2 - review the risk matrix and deal-breaker flags';
 const cases = [
+  { name: 'catalog-uuid-only' },
   { name: 'catalog-inline' },
+  { name: 'catalog-malformed-alias' },
+  { name: 'catalog-wrong-kind' },
   { name: 'catalog-native-read', read: true },
   { name: 'catalog-foreign' },
   { name: 'catalog-drift' },
@@ -102,7 +105,8 @@ function replayResult(input) {
   }
   return result;
 }
-const catalogCases = ['catalog-inline', 'catalog-native-read', 'catalog-foreign', 'catalog-drift', 'catalog-unknown', 'catalog-no-grounded'];
+const catalogCases = ['catalog-inline', 'catalog-native-read', 'catalog-foreign', 'catalog-drift', 'catalog-unknown', 'catalog-no-grounded',
+  'catalog-uuid-only', 'catalog-malformed-alias', 'catalog-wrong-kind'];
 const catalogHeader = '\n\nVerified quote selections (bounded source excerpts; assess relevance independently):\n';
 function quoteCatalog(messages, input) {
   const blocks = messages.map(m => toText(m.content)).filter(text => text.includes(catalogHeader))
@@ -205,6 +209,7 @@ const server = createServer(async (req, res) => {
             const choice = offered.find(row => row.text === quote);
             assert.ok(choice, 'The delivered quote must be offered without a selector call');
             input.offeredQuote = choice.selectionId;
+            assert.match(choice.selectionId, scenario.name==='catalog-uuid-only' ? /^[0-9a-f-]{36}$/u : /^q[0-9a-f]{16}$/u);
             const result = resultFor(input);
             result.findings[0].quote = reference(choice);
             if (scenario.name === 'catalog-foreign' && index > 0) {
@@ -212,8 +217,10 @@ const server = createServer(async (req, res) => {
               result.findings[0].quote = { selectionId: scenario.inputs[0].offeredQuote };
             }
             if (scenario.name === 'catalog-unknown') {
-              result.findings[0].quote = { selectionId: '00000000-0000-0000-0000-000000000000' };
+              result.findings[0].quote = { selectionId: 'q0000000000000000' };
             }
+            if (scenario.name === 'catalog-malformed-alias') result.findings[0].quote = { selectionId: choice.selectionId.slice(0,-1) };
+            if (scenario.name === 'catalog-wrong-kind') result.parties[0].name = reference(choice);
             if (scenario.name === 'catalog-drift') {
               await writeFile(path.join(runtime.project, input.document), input.source + 'Changed.');
             }
@@ -362,11 +369,15 @@ try {
     models: [{ id: model, contextWindow: 262144, input: ['text'], reasoning: true }],
   } } }));
   // Exercise both production attorney gates without invoking any report grader.
-  await writeFile(workflowFile, yaml.stringify({
+  const testWorkflow = yaml.stringify({
     ...workflow, display: 'draft', flow: { kind: 'sequence', steps: workflow.flow.steps.filter(step => stages.includes(step.label)) },
-  }));
+  });
+  const aliasPattern = '^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|q[0-9a-f]{16})$';
+  const legacyPattern = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+  assert.ok(testWorkflow.includes(aliasPattern));
   await evidence.write(path.join(runtime.project, 'unrelated.md'), pnl);
   for (scenario of cases) {
+    await writeFile(workflowFile, scenario.name==='catalog-uuid-only' ? testWorkflow.replaceAll(aliasPattern,legacyPattern) : testWorkflow);
     scenario.inventoryTurns = scenario.gateTurns = scenario.synthesisTurns = scenario.gate2Turns = scenario.reportTurns = 0;
     const room = 'room/' + scenario.name;
     await evidence.createDirectory(path.join(runtime.project, room));
@@ -424,7 +435,7 @@ try {
     }
     await evidence.write(path.join(work, scenario.name + '.json'), JSON.stringify({ run, scenario }, null, 2));
     if (failure) throw failure;
-    const completed = ['complete', 'native-read', 'mixed-room', 'resume', 'retained-selected', 'verified-selections', 'selector-ambiguity', 'catalog-inline', 'catalog-native-read', 'catalog-no-grounded'].includes(scenario.name);
+    const completed = ['complete', 'native-read', 'mixed-room', 'resume', 'retained-selected', 'verified-selections', 'selector-ambiguity', 'catalog-inline', 'catalog-native-read', 'catalog-no-grounded', 'catalog-uuid-only'].includes(scenario.name);
     const steps = run.steps.filter(e => e.label === 'analyst' && e.type === 'node_completed');
     assert.equal(run.status, completed ? 'completed' : 'failed', run.error);
     assert.equal(run.steps.some(e => e.type === 'submitted_via_prose_adapter'), false);
@@ -469,6 +480,8 @@ try {
         'catalog-foreign': /right kind from this analyst/u,
         'catalog-drift': /pin could not be verified/u,
         'catalog-unknown': /right kind from this analyst/u,
+        'catalog-malformed-alias': /Validation failed for tool/u,
+        'catalog-wrong-kind': /right kind from this analyst/u,
         'foreign-selection': /right kind from this analyst/u,
         'wrong-selection-kind': /right kind from this analyst/u,
         'altered-after-selection': /verbatim/u,

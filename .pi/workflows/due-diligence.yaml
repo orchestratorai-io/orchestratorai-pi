@@ -126,7 +126,7 @@ flow:
                         type: object
                         required: [selectionId]
                         properties:
-                          selectionId: { type: string, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' }
+                          selectionId: { type: string, pattern: '^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|q[0-9a-f]{16})$' }
                         additionalProperties: false
                   role: { type: string, pattern: '\S', maxLength: 120 }
             findings:
