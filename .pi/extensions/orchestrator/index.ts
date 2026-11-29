@@ -50,6 +50,7 @@ import { registerDealMemoResult } from "./deal-memo-result.ts";
 import { registerRequiredSource } from "./require-source.ts";
 import { runFollowUp } from "./follow-up.ts";
 import { registerDiligenceEvidence } from "./diligence-evidence.ts";
+import { registerDiligenceAnalyst } from "./diligence-analyst.ts";
 
 const CALLER = "orchestratorai";
 const REPLY_TYPE = "orchestrator:reply";
@@ -145,6 +146,7 @@ export default function orchestrator(pi: any) {
     ollamaThinkingPayload(payload, ctx.model, pi.getThinkingLevel()));
   if (process.env.PI_AGENTS_DEPTH) {
     registerRequiredSource(pi);
+    registerDiligenceAnalyst(pi, openStore);
     registerDiligenceEvidence(pi);
     registerDealMemoResult(pi, (session) => rt.store?.recordAdaptedSubmission(session));
     registerSourcePassages(pi, openStore);
