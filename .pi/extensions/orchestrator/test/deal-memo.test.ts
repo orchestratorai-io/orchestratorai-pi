@@ -80,6 +80,41 @@ test("source passages preserve verbatim wording, replace model copies, and surfa
   assert.ok(parent.endsWith(evidence));
 });
 
+test("both diligence report headers replace excerpts using the journaled session's pin", t => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-diligence-excerpts-"));
+  const db = new RunStore(cwd);
+  t.after(() => { db.close(); rmSync(cwd, { recursive: true, force: true }); });
+  const source = "> Pinned synthetic excerpt.\n";
+  writeFileSync(path.join(cwd, "pinned.md"), source);
+  writeFileSync(path.join(cwd, "other.md"), "> Unrelated synthetic excerpt.\n");
+  db.createRun({ id: "diligence", workflow: "due-diligence", title: "Diligence", params: { target: "pinned.md" } });
+  db.appendEvent({ runId: "diligence", type: "node_session", summary: "Report session", detail: "report-session" });
+  const handlers = new Map<string, Function>();
+  registerSourcePassages({ on: (event: string, hook: Function) => handlers.set(event, hook) } as any, () => db);
+  const start = (prompt: string) => handlers.get("before_agent_start")!({ prompt });
+  const draft = "# Report\n\n## Source excerpts (mechanically attached)\n\n> Draft placeholder.";
+  const submit = (session: string, result = draft) => {
+    const input = { result };
+    const ctx = { cwd, sessionManager: { getSessionFile: () => session } };
+    const outcome = handlers.get("tool_call")!({ toolName: "pi_agents_submit_result", input }, ctx);
+    return { outcome, ...input };
+  };
+  const declaration = "Diligence evidence: other.md\nPreserve source passages.\n";
+  for (const header of ["", "Diligence boundary: report\n"]) {
+    start(header + declaration);
+    start(RESULT_RECOVERY_PROMPT);
+    const { result } = submit("report-session");
+    assert.ok(result.endsWith(
+      `Source: pinned.md (SHA-256 ${createHash("sha256").update(source).digest("hex")})\n\n> Pinned synthetic excerpt.`));
+    assert.doesNotMatch(result, /Draft placeholder|Unrelated synthetic excerpt/);
+    assert.match(submit("unassociated-session").result, /Source gap/);
+    assert.doesNotMatch(submit("unassociated-session").result, /excerpt\.\s*$/);
+    assert.equal(submit("report-session", "x".repeat(14950)).outcome.block, true);
+  }
+  start("Diligence boundary: synthesis\n" + declaration);
+  assert.equal(submit("report-session").result, draft);
+});
+
 test("Deal Memo binds the selected input to one completed export, including across sessions", async (t) => {
   const cwd = mkdtempSync(path.join(tmpdir(), "pi-sealed-diligence-"));
   mkdirSync(path.join(cwd, "room"));

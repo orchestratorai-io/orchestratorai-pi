@@ -5,10 +5,10 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { registerDiligenceAnalyst } from "../diligence-analyst.ts";
 import {
-  bindInventory, completeHandoff, deliveredRead, rememberDelivery, resultProblem, validReadRange,
+  bindInventory, completeHandoff, deliveredRead, INVENTORY_HEADER, InventoryCoverageError, rememberDelivery, resultProblem, validReadRange,
   type AnalystResult,
 } from "../diligence-boundary.ts";
-import { createSourceManifest, type Source } from "../follow-up-sources.ts";
+import { createSourceManifest, readPinnedSources, type Source } from "../follow-up-sources.ts";
 import { buildResumeFlow } from "../journal.ts";
 import type { RunRow } from "../store.ts";
 
@@ -31,6 +31,43 @@ test("inventory resolves canonical aliases once and refuses paths without one pi
     assert.throws(() => bindInventory(inventory(invalid), root, root, pins), /unambiguous paths/);
   }
   assert.throws(() => bindInventory(inventory(doc, root + "/" + doc), root, root, pins), /distinct documents/);
+});
+
+test("coverage accounts for the exact pinned room and rejects omitted readable entries", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-inventory-coverage-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "room"));
+  const excluded = "room/README.md";
+  const unsupported = "room/image.pdf";
+  const ambiguous = "room/room\u00a0notes.md";
+  const unreadable = "room/empty.md";
+  for (const file of [doc, second, excluded, unsupported, ambiguous, "other-matter.md"]) {
+    fs.writeFileSync(path.join(root, file), "Financial results.\n");
+  }
+  fs.writeFileSync(path.join(root, unreadable), "");
+  const manifest = createSourceManifest(root, { workflow: "due-diligence", params: { target: "room" } });
+  const pins = readPinnedSources(root, manifest);
+  const bind = (...files: string[]) => bindInventory(inventory(...files), root, root, pins, true);
+  const checked = bind(doc, `./${second}`);
+  assert.deepEqual(checked.sources.map(pin => pin.document), [doc, second]);
+  assert.deepEqual(checked.coverage, [
+    { document: excluded, status: "excluded", reason: "hidden entry or folder README" },
+    { document: second, status: "accepted", reason: "classified pinned readable document" },
+    { document: unreadable, status: "missing", reason: "missing, unstable or unreadable UTF-8" },
+    { document: unsupported, status: "unsupported", reason: "unsupported file type" },
+    { document: doc, status: "accepted", reason: "classified pinned readable document" },
+    { document: ambiguous, status: "unsupported", reason: "filename is ambiguous for the native read tool" },
+  ]);
+  assert.deepEqual(JSON.parse(completeHandoff(checked, checked.sources.map(reviewed))).coverage, checked.coverage);
+  for (const file of [excluded, unsupported, ambiguous, unreadable, "other-matter.md"]) {
+    assert.throws(() => bind(doc, second, file), /unambiguous paths/);
+  }
+  assert.throws(() => bind(doc), error =>
+    error instanceof InventoryCoverageError && error.message.includes(second) &&
+    error.coverage.find(row => row.document === second)?.status === "missing");
+  assert.throws(() => bind(), /omitted readable pinned documents/);
+  assert.throws(() => bindInventory(inventory(), root, root, [{ document: second, text: "", state: "limit_exceeded", reason: "entry limit" }], true),
+    /entry limit/);
 });
 
 test("complete handoff preserves ordered records and rejects missing, mismatched and oversized entries", () => {
@@ -121,4 +158,37 @@ test("resume checks inventory edits before relaunching the analyst map", t => {
   assert.equal(buildResumeFlow(run, completed, new Map(), root).resumeAt, 1);
   assert.throws(() => buildResumeFlow(run, completed, new Map([[0, inventory(second)]]), root), /unambiguous paths/);
   assert.throws(() => buildResumeFlow(run, completed, new Map([[1, []]]), root), /complete result/);
+});
+
+test("v2 resume requires completed coverage and preserves legacy partial inventories", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-inventory-resume-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "room"));
+  for (const file of [doc, second]) fs.writeFileSync(path.join(root, file), "Financial results.\n");
+  const flow = { kind: "sequence", steps: [
+    { kind: "agent", as: "inventory", task: INVENTORY_HEADER },
+    { kind: "map", as: "findings", body: { task: "Diligence boundary: analyst {index}" } },
+    { kind: "switch", as: "gate1", on: "{params.run_id}", else: { kind: "agent", task: "Review {params.context}" } },
+  ] };
+  const saved = () => JSON.stringify({ kind: "workflow", body: flow,
+    paramDefs: [{ name: "run_id", default: "" }, { name: "context", default: "Default context" }] });
+  const run = {
+    workflow: "due-diligence", params_json: '{"run_id":"app-run"}', flow_json: saved(),
+    source_manifest_json: createSourceManifest(root, { workflow: "due-diligence", params: { target: "room" } }),
+  } as RunRow;
+  const partial = new Map<number, unknown>([[0, inventory(doc)]]);
+  const complete = new Map<number, unknown>([[0, inventory(doc, second)]]);
+  const resume = buildResumeFlow(run, complete, new Map(), root);
+  assert.equal(resume.resumeAt, 1);
+  assert.equal(resume.resumeOffset, -1);
+  assert.deepEqual(resume.flow.steps[0], { kind: "value", as: "resumeParams", label: "resume:params",
+    value: { run_id: "app-run", context: "Default context" } });
+  assert.deepEqual(resume.flow.steps[3], { kind: "switch", as: "gate1", on: "{resumeParams.run_id}",
+    else: { kind: "agent", task: "Review Default context" } });
+  assert.throws(() => buildResumeFlow(run, partial, new Map(), root), /omitted readable pinned documents/);
+  for (const index of [0, 1]) {
+    assert.throws(() => buildResumeFlow(run, complete, new Map([[index, complete.get(0)]]), root), /Remove the Due Diligence.*override/);
+  }
+  flow.steps[0].task = "Diligence boundary: inventory";
+  assert.equal(buildResumeFlow({ ...run, flow_json: saved() }, partial, new Map(), root).resumeAt, 1);
 });

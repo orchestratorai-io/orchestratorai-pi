@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadDocs, sections, splitSentences, type Doc } from "./guards.ts";
 
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
@@ -96,12 +96,18 @@ export function withDiligenceFindings(draft: string, findings: Finding[]): strin
   return `${retained}\n\n## Source-checked findings\n\n${formatted.join("\n\n")}`;
 }
 
-export function registerDiligenceEvidence(pi: ExtensionAPI): void {
+export function registerDiligenceEvidence(pi: ExtensionAPI, pinnedRecord?: (ctx: ExtensionContext) => Doc[] | undefined): void {
   let findings: Finding[] = [];
   pi.on("before_agent_start", ({ prompt }, ctx) => {
-    const source = /^(?:(?:Required source: [^\r\n]+|Diligence boundary: synthesis)\r?\n)?Diligence evidence: ([^\r\n]+)/.exec(prompt)?.[1];
+    const source = /^(?:(?:Required source: [^\r\n]+|Diligence boundary: (?:synthesis|report))\r?\n)?Diligence evidence: ([^\r\n]+)/.exec(prompt)?.[1];
     // A result-recovery turn has no declaration and keeps the facts captured for this task.
-    if (prompt !== RESULT_RECOVERY_PROMPT) findings = source ? diligenceFindings(loadDocs([source], ctx.cwd)) : [];
+    if (prompt !== RESULT_RECOVERY_PROMPT) {
+      findings = [];
+      if (source) {
+        const record = prompt.startsWith("Diligence boundary: ") ? pinnedRecord?.(ctx) : undefined;
+        findings = diligenceFindings(record ?? loadDocs([source], ctx.cwd));
+      }
+    }
     if (!findings.length) return;
     return { message: {
       customType: "orchestrator:diligence-evidence",

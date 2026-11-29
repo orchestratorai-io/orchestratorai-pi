@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { inventorySourcePath } from "./diligence-boundary.ts";
 import type { Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
@@ -65,11 +66,11 @@ export function attachPassages(report: string, block: string): string {
 }
 
 export function registerSourcePassages(pi: ExtensionAPI, getStore: (cwd: string) => RunStore | undefined): void {
-  let diligence = false;
-  pi.on("session_shutdown", () => { diligence = false; });
+  let diligence: RegExpExecArray | null = null;
+  pi.on("session_shutdown", () => { diligence = null; });
   pi.on("before_agent_start", ({ prompt }) => {
     if (prompt === RESULT_RECOVERY_PROMPT) return;
-    diligence = /^Diligence evidence: [^\r\n]+\r?\nPreserve source passages\.\r?\n/.test(prompt);
+    diligence = /^(Diligence boundary: report\r?\n)?Diligence evidence: [^\r\n]+\r?\nPreserve source passages\.\r?\n/.exec(prompt);
   });
   pi.on("tool_call", (event, ctx) => {
     if (!diligence || event.toolName !== "pi_agents_submit_result" || typeof event.input.result !== "string") return;
@@ -77,7 +78,12 @@ export function registerSourcePassages(pi: ExtensionAPI, getStore: (cwd: string)
     try {
       const store = getStore(ctx.cwd);
       const session = ctx.sessionManager.getSessionFile();
-      if (store && session) block = sourcePassages(store.diligenceSourcesForSession(session));
+      if (store && session) {
+        const sources = store.diligenceSourcesForSession(session);
+        block = sourcePassages(diligence[1]
+          ? sources.filter(source => source.state !== "searched" || inventorySourcePath(source, store.projectDir))
+          : sources);
+      }
     } catch {
       // Legacy, unlinked and drifted records cannot establish source provenance.
     }

@@ -141,15 +141,16 @@ export async function verifyJournalFiles(evidence, dbPath, { allowMissing = fals
   for (const suffix of ['-wal', '-shm', '-journal']) await evidence.file(dbPath + suffix, true);
 }
 
-export async function drive(runtime, workflow, params, evidence, work, timeoutMs, signal) {
-  const id = randomUUID();
+export async function drive(runtime, workflow, params, evidence, work, timeoutMs, signal, resumeRunId) {
+  const id = resumeRunId ?? randomUUID();
+  const op = resumeRunId ? 'resume' : 'start';
   const { project, agent, dbPath } = runtime;
   const env = { ...npmEnv, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: '1', ORCHESTRATORAI_CONSOLE: '1',
     DECISION_BASE_URL: ollama, DECISION_MODEL: guardModel };
   await evidence.directory(work);
   await evidence.directory(agent);
   await verifyJournalFiles(evidence, dbPath, { allowMissing: true });
-  const log = createWriteStream(path.join(work, `${id}.stderr.log`), { flags: 'wx', mode: 0o600 });
+  const log = createWriteStream(path.join(work, `${id}${resumeRunId ? '.' + randomUUID() : ''}.stderr.log`), { flags: 'wx', mode: 0o600 });
   await new Promise((resolve, reject) => log.once('open', resolve).once('error', reject));
   const child = spawn(runtime.launcher, ['--mode', 'rpc', '--approve', '--no-session', '--provider', 'ollama', '--model', model],
     { cwd: project, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -162,7 +163,7 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
   lines.on('line', (line) => {
     const response = reply(line);
     if (response?.op === 'ping') ping = response;
-    if (response?.op === 'start') start = response;
+    if (response?.op === op) start = response;
   });
   const started = Date.now();
   const isTerminal = (state) => state && ['completed', 'failed', 'stopped'].includes(state.status);
@@ -177,11 +178,11 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
     getRun = db.prepare('SELECT * FROM runs WHERE id = ?');
     const pending = db.prepare("SELECT id, title FROM checkpoints WHERE run_id = ? AND kind = 'gate' AND status = 'pending'");
     const approve = db.prepare("UPDATE checkpoints SET status = 'approved', decision_comment = ?, decided_at = ? WHERE id = ? AND status = 'pending'");
-    send(child, id, 'start', { runId: id, workflow, model, params, sourceDocument: params.target });
+    send(child, id, op, resumeRunId ? { runId: id, model } : { runId: id, workflow, model, params, sourceDocument: params.target });
     while (!exited && !signal.aborted && Date.now() - started <= timeoutMs) {
       row = getRun.get(id);
-      if (isTerminal(row)) break;
       if (start?.ok === false) throw new Error(start.error);
+      if (isTerminal(row) && (!resumeRunId || start?.ok)) break;
       for (const gate of pending.all(id)) {
         if (!allowedGates[workflow].includes(gate.title)) throw new Error(`Unexpected benchmark gate: ${gate.title}`);
         approve.run(automated, new Date().toISOString(), gate.id);
@@ -223,6 +224,6 @@ export async function drive(runtime, workflow, params, evidence, work, timeoutMs
     wall_time_sec: row?.started_at && row.completed_at
       ? (Date.parse(row.completed_at) - Date.parse(row.started_at)) / 1000 : (Date.now() - started) / 1000,
     report: row?.result_markdown ?? null, checkpoints, guards, metrics,
-    steps: events.filter(({ type }) => ['node_completed', 'node_failed', 'node_model', 'gate_skipped', 'report_guard', 'submitted_via_prose_adapter'].includes(type)),
+    steps: events.filter(({ type }) => ['node_completed', 'node_failed', 'node_model', 'gate_skipped', 'report_guard', 'submitted_via_prose_adapter', 'diligence_inventory_coverage'].includes(type)),
   };
 }
