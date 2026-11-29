@@ -104,7 +104,9 @@ enum LegalWorkflowCatalog {
         let workflowsDir = projectDirectory.appendingPathComponent(".pi/workflows")
         var definitions = seed.map { entry -> WorkflowDefinition in
             let yamlURL = workflowsDir.appendingPathComponent("\(entry.id).yaml")
-            let launch = FileManager.default.fileExists(atPath: yamlURL.path) ? WorkflowLaunchSpec.load(from: yamlURL) : nil
+            let launch = WorkflowLaunchSpec.load(from: yamlURL).flatMap {
+                WorkflowCustomization.owns($0.workflowName) ? nil : $0
+            }
             return WorkflowDefinition(
                 id: launch?.workflowName ?? entry.id,
                 title: launch?.title ?? entry.title,
@@ -125,7 +127,17 @@ enum LegalWorkflowCatalog {
             .filter { $0.pathExtension == "yaml" || $0.pathExtension == "yml" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         for url in extra {
-            guard let launch = WorkflowLaunchSpec.load(from: url), !launch.groupId.isEmpty else { continue }
+            let filename = url.deletingPathExtension().lastPathComponent
+            let launch: WorkflowLaunchSpec?
+            if WorkflowCustomization.owns(filename) {
+                guard url.pathExtension == "yaml" else { continue }
+                launch = WorkflowCustomization(projectDirectory: projectDirectory).launchSpec(id: filename)
+            } else {
+                launch = WorkflowLaunchSpec.load(from: url).flatMap {
+                    WorkflowCustomization.owns($0.workflowName) ? nil : $0
+                }
+            }
+            guard let launch, !launch.groupId.isEmpty else { continue }
             let id = launch.workflowName
             guard !known.contains(id) else { continue }
             known.insert(id)

@@ -1,0 +1,141 @@
+import XCTest
+import Yams
+@testable import Pi
+
+final class WorkflowCustomizationTests: XCTestCase {
+    private func workspace(copyRecipes: Bool = false) throws -> URL {
+        let manager = FileManager.default
+        let project = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let workflows = project.appendingPathComponent(".pi/workflows")
+        try manager.createDirectory(at: project.appendingPathComponent(".pi"), withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: project) }
+        if copyRecipes {
+            let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+            try manager.copyItem(at: repo.appendingPathComponent(".pi/workflows"), to: workflows)
+        }
+        return project
+    }
+
+    private func yaml(_ id: String, in project: URL) -> URL {
+        project.appendingPathComponent(".pi/workflows/\(id).yaml")
+    }
+
+    func testReviewedRecipesRoundTripWithoutChangingRunGraphOrGuards() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        for id in WorkflowCustomization.reviewedRecipes.keys.sorted() {
+            let original = try String(contentsOf: yaml(id, in: project), encoding: .utf8)
+            let draft = try customizer.edit(id: id)
+            let saved = try customizer.save(draft)
+            let generated = try String(contentsOf: yaml(saved.id, in: project), encoding: .utf8)
+            let originalRoot = try XCTUnwrap(Yams.load(yaml: original) as? [String: Any])
+            let savedRoot = try XCTUnwrap(Yams.load(yaml: generated) as? [String: Any])
+            XCTAssertEqual(originalRoot["flow"] as? NSDictionary, savedRoot["flow"] as? NSDictionary, id)
+            XCTAssertEqual(originalRoot["display"] as? String, savedRoot["display"] as? String, id)
+            XCTAssertEqual(originalRoot["params"] as? NSArray, savedRoot["params"] as? NSArray, id)
+            XCTAssertNil(savedRoot["trigger"], id)
+            XCTAssertEqual(
+                WorkflowLaunchSpec.fencedBlock(named: "orchestrator-guards", in: originalRoot["doc"] as? String ?? ""),
+                WorkflowLaunchSpec.fencedBlock(named: "orchestrator-guards", in: savedRoot["doc"] as? String ?? ""), id
+            )
+            let launch = try XCTUnwrap(customizer.launchSpec(id: saved.id))
+            XCTAssertTrue(customizer.canLaunch(launch), id)
+            XCTAssertEqual(launch.fields, draft.recipe.launch.fields, id)
+            XCTAssertEqual(launch.review, draft.recipe.launch.review, id)
+            XCTAssertEqual(try String(contentsOf: yaml(id, in: project), encoding: .utf8), original, id)
+        }
+        let contract = try customizer.edit(id: "contract-review")
+        XCTAssertTrue(contract.recipe.steps.contains(where: \.isAttorneyGate))
+        XCTAssertTrue(contract.recipe.steps.contains { $0.title == "arbitrator" })
+    }
+
+    func testTemplateSavesOnlyOnRequestAndKeepsEarlierVersions() throws {
+        let project = try workspace()
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        var draft = try customizer.newDraft()
+        draft.values.title = "Synthetic intake"
+        draft.values.defaults["context"] = "Report gaps:\n```\nflow: {kind: command}\n\"\""
+        XCTAssertFalse(FileManager.default.fileExists(atPath: project.appendingPathComponent(".pi/workflows").path))
+
+        let first = try customizer.save(draft)
+        let initial = try Data(contentsOf: yaml(first.id, in: project))
+        XCTAssertThrowsError(try customizer.save(draft))
+        var revision = try customizer.edit(id: first.id)
+        revision.values.title = "Synthetic revised intake"
+        let second = try customizer.save(revision)
+        XCTAssertEqual(second.number, 2)
+        XCTAssertEqual(try Data(contentsOf: yaml(first.id, in: project)), initial)
+        XCTAssertEqual(try customizer.save(revision).number, 3)
+
+        let launch = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: first.id, projectDirectory: project)?.launch)
+        XCTAssertEqual(launch.initialValues()["context"], draft.values.defaults["context"])
+        XCTAssertEqual(launch.title, "Synthetic intake · v1")
+        XCTAssertFalse(launch.canStart(hasInput: false, values: launch.initialValues()))
+        XCTAssertTrue(customizer.canLaunch(launch))
+    }
+
+    func testDraftRejectsInvalidChoiceAndPathAndExtraInputs() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        var draft = try customizer.edit(id: "kb-query")
+        draft.values.slug = "../kb-query"
+        draft.values.defaults["mode"] = "Invented mode"
+        draft.values.defaults["knowledge_dir"] = "../private"
+        draft.values.defaults["run_id"] = "injected"
+        XCTAssertEqual(customizer.issues(in: draft).count, 4)
+        XCTAssertThrowsError(try customizer.save(draft))
+        draft.values.slug = "valid-id"
+        draft.values.defaults["mode"] = "Deep"
+        draft.values.defaults["knowledge_dir"] = "notes\nother"
+        draft.values.defaults.removeValue(forKey: "run_id")
+        XCTAssertEqual(customizer.issues(in: draft).count, 1)
+        XCTAssertThrowsError(try customizer.save(draft))
+    }
+
+    func testRejectsSymlinkedDestinationAndNeverReplacesExistingFile() throws {
+        let project = try workspace()
+        let outside = try workspace()
+        let manager = FileManager.default
+        let dir = project.appendingPathComponent(".pi/workflows")
+        try manager.createSymbolicLink(at: dir, withDestinationURL: outside)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let draft = try customizer.newDraft()
+        XCTAssertThrowsError(try customizer.save(draft))
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: outside.path), [".pi"])
+        try manager.removeItem(at: dir)
+        try manager.createDirectory(at: dir, withIntermediateDirectories: false)
+        let destination = yaml("pi-custom-document-intake-v1", in: project)
+        let sentinel = Data("existing".utf8)
+        try sentinel.write(to: destination)
+        XCTAssertThrowsError(try customizer.save(draft))
+        XCTAssertEqual(try Data(contentsOf: destination), sentinel)
+    }
+
+    func testTamperedVersionAndAliasesCannotLaunchOrBeRepublished() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let first = try customizer.save(customizer.edit(id: "contract-review"))
+        let launch = try XCTUnwrap(customizer.launchSpec(id: first.id))
+        let revision = try customizer.edit(id: first.id)
+
+        let alias = project.appendingPathComponent(".pi/workflows/alternate.json")
+        try "{\"name\":\"\(first.id)\"}".write(to: alias, atomically: true, encoding: .utf8)
+        XCTAssertFalse(customizer.canLaunch(launch))
+        try FileManager.default.removeItem(at: alias)
+        XCTAssertTrue(customizer.canLaunch(launch))
+
+        let url = yaml(first.id, in: project)
+        let content = try String(contentsOf: url, encoding: .utf8)
+        try content.replacingOccurrences(of: "profile: attorney-gate", with: "profile: unreviewed")
+            .write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertNil(customizer.launchSpec(id: first.id))
+        XCTAssertFalse(customizer.canLaunch(launch))
+        XCTAssertThrowsError(try customizer.save(revision))
+
+        let recipe = yaml("kb-query", in: project)
+        try (try String(contentsOf: recipe, encoding: .utf8) + "# changed\n")
+            .write(to: recipe, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try customizer.edit(id: "kb-query"))
+    }
+}

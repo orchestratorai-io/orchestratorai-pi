@@ -19,6 +19,7 @@ struct SidebarView: View {
     let workflows: [WorkflowDefinition]
     @Binding var selection: SidebarSelection?
     @Binding var expandedGroups: Set<String>
+    let onNewWorkflow: () -> Void
 
     private var inboxCount: Int {
         runner.attentionRuns.count
@@ -51,9 +52,18 @@ struct SidebarView: View {
         // Words only: what Pi is, said once where it is always on screen.
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
+                Button(action: onNewWorkflow) {
+                    Label("New Workflow…", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("customizer.new")
+                .padding(.vertical, 4)
                 Divider()
-                Text("Pi is free. It runs the OrchestratorAI Legal workflows on this Mac so you can try them.")
-                Text("Pi is part of OrchestratorAI Legal. The full suite is available from OrchestratorAI: matt@orchestratorai.io")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Pi is free. It runs the OrchestratorAI Legal workflows on this Mac so you can try them.")
+                    Text("Pi is part of OrchestratorAI Legal. The full suite is available from OrchestratorAI: matt@orchestratorai.io")
+                }
+                .accessibilityIdentifier("sidebar.about")
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -62,7 +72,6 @@ struct SidebarView: View {
             .padding(.bottom, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.bar)
-            .accessibilityIdentifier("sidebar.about")
         }
         .navigationTitle("Workflows")
         // Wide enough for the longest catalog title plus its badge without

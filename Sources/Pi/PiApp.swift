@@ -80,6 +80,9 @@ struct ContentView: View {
     @State private var projectDirectory = PiEnvironment.findProjectDirectory()
     @State private var projectTrusted = false
     @State private var workflows: [WorkflowDefinition] = []
+    @State private var customizationDraft: WorkflowCustomization.Draft?
+
+    private var customizer: WorkflowCustomization { WorkflowCustomization(projectDirectory: projectDirectory) }
 
     private var activeWorkflow: WorkflowDefinition? {
         DetailSelection.activeWorkflow(selected: selectedWorkflow, openRun: runner.selectedRun, in: workflows)
@@ -101,7 +104,8 @@ struct ContentView: View {
                 runner: runner,
                 workflows: workflows,
                 selection: $sidebarSelection,
-                expandedGroups: $expandedGroups
+                expandedGroups: $expandedGroups,
+                onNewWorkflow: { openCustomizer() }
             )
         } content: {
             RunListView(
@@ -151,6 +155,9 @@ struct ContentView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(item: $customizationDraft) { draft in
+            WorkflowCustomizerView(customizer: customizer, onSave: openSavedWorkflow, draft: draft)
+        }
         .onAppear {
             reloadProject()
             runner.attach(projectDirectory: projectDirectory)
@@ -237,6 +244,22 @@ struct ContentView: View {
         // A group only a user's own workflow names starts expanded, like Legal's five.
         expandedGroups.formUnion(Set(workflows.map(\.groupId)).subtracting(seenGroups).subtracting(LegalWorkflowCatalog.groups.map(\.id)))
         projectTrusted = PiEnvironment.isProjectTrusted(projectDirectory)
+    }
+
+    private func openCustomizer(for workflow: WorkflowDefinition? = nil) {
+        do {
+            customizationDraft = try workflow.map { try customizer.edit(id: $0.id) } ?? customizer.newDraft()
+        } catch {
+            runner.errorMessage = error.localizedDescription
+        }
+    }
+
+    private func openSavedWorkflow(_ version: WorkflowCustomization.Version) {
+        reloadProject()
+        expandedGroups.insert(WorkflowCustomization.group)
+        sidebarSelection = .workflow(version.id)
+        selectedWorkflow = version.id
+        startNewRun()
     }
 
     /// The launch fields for the active workflow; while a run is open, its saved params.
@@ -385,6 +408,17 @@ struct ContentView: View {
                             .foregroundStyle(.blue.opacity(0.75))
                     }
 
+                    if workflow.isReady, WorkflowCustomization.reviewedRecipes[workflow.id] != nil || WorkflowCustomization.owns(workflow.id) {
+                        Button {
+                            openCustomizer(for: workflow)
+                        } label: {
+                            Label(WorkflowCustomization.owns(workflow.id) ? "Customize…" : "Duplicate & Customize…",
+                                  systemImage: "square.on.square")
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("customizer.duplicate")
+                    }
+
                     if let launch = workflow.launch {
                         launchControls(workflow: workflow, launch: launch)
                     } else {
@@ -406,7 +440,12 @@ struct ContentView: View {
 
     /// Start is allowed once the input the launch block asks for is present and every required field is filled.
     private func canStart(_ launch: WorkflowLaunchSpec) -> Bool {
-        launch.canStart(hasInput: selectedFile != nil, values: paramValues)
+        launch.canStart(hasInput: selectedFile != nil, values: paramValues) && customFieldIssues(launch).isEmpty
+    }
+
+    private func customFieldIssues(_ launch: WorkflowLaunchSpec) -> [String] {
+        guard WorkflowCustomization.owns(launch.workflowName) else { return [] }
+        return WorkflowCustomization.fieldIssues(launch.fields, values: paramValues, project: projectDirectory)
     }
 
     @ViewBuilder
@@ -542,6 +581,12 @@ struct ContentView: View {
                             }
                         }
 
+                        if let issue = customFieldIssues(launch).first {
+                            Text(issue)
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                        }
+
                         HStack {
                             Text("Local model")
                                 .frame(width: 90, alignment: .leading)
@@ -580,6 +625,11 @@ struct ContentView: View {
     }
 
     private func startRun(workflow: WorkflowDefinition, launch: WorkflowLaunchSpec) {
+        guard canStart(launch), projectTrusted, !runner.isRunning else { return }
+        if WorkflowCustomization.owns(workflow.id), !customizer.canLaunch(launch) {
+            runner.errorMessage = "This customized workflow changed on disk. Reopen the workspace to verify it before starting."
+            return
+        }
         var params = paramValues
         params.removeValue(forKey: "run_id")
         let source: String
