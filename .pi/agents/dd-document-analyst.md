@@ -24,5 +24,8 @@ For data transfers, separately report the source's stated mechanism and any expr
 
 ## Delivery
 
+For each `missingMaterials` entry, first choose a quote that expressly says the material was missing or withheld. Copy `material` from that same quote, word for word and with the same capitalization. A quote ID supplies only the words in its excerpt.
+If the quote does not name the material or state its absence, omit the entry and put the unresolved document or availability question in `unsupported` with `requires_review`. Use an empty `missingMaterials` list when no item passes both checks.
+
 Write each optional assessment as one short sentence about conditional buyer impact. Keep it within 240 characters.
 Call `pi_agents_submit_result` with the complete deliverable under `result`, following the tool schema. When the schema defines separate fields, keep exact quotations, assessments, missing materials and unsupported questions in their respective fields. Use `error` with a concrete reason if the assignment cannot be completed. Chat messages are progress notes.
