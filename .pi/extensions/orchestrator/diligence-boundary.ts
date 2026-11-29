@@ -175,6 +175,31 @@ export function completeHandoff(inventory: ReturnType<typeof bindInventory>, fin
 }
 
 type Range = { start: number; end: number };
+
+export type ExactSelection = { kind: "party" | "quote"; start: string; end?: string };
+
+/** Copy one value from a verified delivered range. An anchor pair includes all intervening text. */
+export function selectExactText(source: string, pages: Range[], { kind, start, end }: ExactSelection): string | undefined {
+  const limit = kind === "party" ? 160 : 450;
+  if (!start.trim() || start.length > limit || (end !== undefined && (!end.trim() || end.length > limit))) return;
+  let selected: string | undefined;
+  for (const page of pages) {
+    const text = source.slice(page.start, page.end);
+    if (end === undefined) {
+      if (text.includes(start)) return start;
+      continue;
+    }
+    for (let first = text.indexOf(start); first !== -1; first = text.indexOf(start, first + 1)) {
+      const window = text.slice(first, first + limit);
+      const last = window.indexOf(end, start.length);
+      if (last === -1) continue;
+      const candidate = window.slice(0, last + end.length);
+      if ((selected !== undefined && candidate !== selected) || window.indexOf(end, last + 1) !== -1) return;
+      selected = candidate;
+    }
+  }
+  return selected;
+}
 type ReadInput = { offset?: unknown; limit?: unknown };
 
 export function validReadRange({ offset = 1, limit = 1 }: ReadInput): boolean {

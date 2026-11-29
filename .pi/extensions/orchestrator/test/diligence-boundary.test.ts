@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { registerDiligenceAnalyst } from "../diligence-analyst.ts";
 import {
-  bindInventory, completeHandoff, deliveredRead, INVENTORY_HEADER, InventoryCoverageError, rememberDelivery, resultProblem, validReadRange,
+  bindInventory, completeHandoff, deliveredRead, INVENTORY_HEADER, InventoryCoverageError, rememberDelivery, resultProblem, selectExactText, validReadRange,
   type AnalystResult,
 } from "../diligence-boundary.ts";
 import { createSourceManifest, readPinnedSources, type Source } from "../follow-up-sources.ts";
@@ -112,6 +112,21 @@ test("delivery requires pinned read bytes and supports legitimate continuation a
   assert.equal(resultProblem(reviewed(pin), pin, 1024, value => ranges.some(r => text.slice(r.start, r.end).includes(value))), undefined);
 });
 
+test("exact selection copies a bounded literal or the entire unambiguous span between exact anchors", () => {
+  const text = "NOVABRIDGE SOFTWARE INC.\n$6,001 thousand remains outstanding.\nNext section.";
+  const whole = [{ start: 0, end: text.length }];
+  assert.equal(selectExactText(text, whole, { kind: "party", start: "NOVABRIDGE", end: "INC." }), "NOVABRIDGE SOFTWARE INC.");
+  assert.equal(selectExactText(text, whole, { kind: "party", start: "Novabridge Software Inc." }), undefined);
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "$6,001 ... outstanding." }), undefined);
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "$6,001", end: "outstanding." }), "$6,001 thousand remains outstanding.");
+  const partial = [{ start: 0, end: text.indexOf("thousand") }, { start: text.indexOf("outstanding"), end: text.length }];
+  assert.equal(selectExactText(text, partial, { kind: "quote", start: "$6,001", end: "outstanding." }), undefined);
+  const ambiguous = "START One END START Two END";
+  assert.equal(selectExactText(ambiguous, [{ start: 0, end: ambiguous.length }], { kind: "quote", start: "START", end: "END" }), undefined);
+  const long = "A" + "x".repeat(159) + "B";
+  assert.equal(selectExactText(long, [{ start: 0, end: long.length }], { kind: "party", start: "A", end: "B" }), undefined);
+});
+
 test("analyst association is resolved through inventory and a changed snapshot blocks submission", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-analyst-boundary-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -120,7 +135,7 @@ test("analyst association is resolved through inventory and a changed snapshot b
   fs.writeFileSync(file, "Financial results.\n");
   const manifest = createSourceManifest(root, { workflow: "due-diligence", params: { target: "room" } });
   const handlers = new Map<string, (event: any, ctx: any) => any>();
-  registerDiligenceAnalyst({ on: (event: string, cb: any) => handlers.set(event, cb) } as any, () => ({
+  const select = registerDiligenceAnalyst({ on: (event: string, cb: any) => handlers.set(event, cb) } as any, () => ({
     projectDir: root,
     runForSession: () => ({ id: "run", workflow: "due-diligence", source_manifest_json: manifest }),
     latestStepOutput: () => JSON.stringify(inventory(doc)),
@@ -131,12 +146,16 @@ test("analyst association is resolved through inventory and a changed snapshot b
     const { sourceSha256, ...result } = reviewed(source(doc));
     return handlers.get("tool_call")!({ toolName: "pi_agents_submit_result", input: { result } }, ctx);
   };
+  const search = () => select({ kind: "quote", start: "Financial results." }, ctx);
+  assert.throws(search, /only available during pinned document analysis/);
   assert.throws(() => start("Diligence boundary: analyst unknown"), /Invalid diligence stage/);
   assert.match(submit().reason, /Invalid diligence stage/);
   handlers.get("session_shutdown")!({}, ctx);
   assert.match(start("Diligence boundary: analyst 0\nReview the source").message.content, /Financial results\./);
+  assert.deepEqual(search(), { status: "exact", text: "Financial results." });
   assert.equal(submit(), undefined);
   fs.writeFileSync(file, "Updated results.\n");
+  assert.throws(search, /pin could not be verified/);
   assert.match(submit().reason, /pin could not be verified/);
 });
 
