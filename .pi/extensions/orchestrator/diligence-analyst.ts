@@ -5,7 +5,7 @@ import { readPinnedSources, type Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
 import {
   allowsShortQuoteIds, bindInventory, canonicalInventoryPath, completeHandoff, deliveredQuoteSpans, deliveredRead, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
-  PIN_ERROR, rememberDelivery, resultProblem, selectExactText, shortQuoteId, validReadRange,
+  PIN_ERROR, projectDiligenceReferenceChoices, rememberDelivery, resultProblem, selectExactText, shortQuoteId, validReadRange,
   type AnalystResult, type ExactSelection,
 } from "./diligence-boundary.ts";
 
@@ -171,6 +171,19 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
       }
     }
     return { message: { customType: "orchestrator:diligence-analyst-source", content, display: false } };
+  });
+
+  pi.on("context_with_system", ({ messages }) => {
+    if (stage !== "analyst") return;
+    const shortIds = new Map([...quoteAliases].map(([alias, canonical]) => [canonical, alias]));
+    const issued: Record<SelectionKind, string[]> = { party: [], quote: [] };
+    for (const [id, { kind }] of selections) issued[kind].push(shortIds.get(id) ?? id);
+    return { messages: messages.map(message => {
+      if (message.role !== "system" || !message.toolsAdded?.some(tool => tool.name === RESULT_TOOL)) return message;
+      return { ...message, toolsAdded: message.toolsAdded.map(tool => tool.name === RESULT_TOOL
+        ? { ...tool, parameters: projectDiligenceReferenceChoices(tool.parameters, issued) }
+        : tool) };
+    }) };
   });
 
   pi.on("tool_result", (event, ctx) => {

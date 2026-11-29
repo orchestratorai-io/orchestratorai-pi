@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { registerDiligenceAnalyst } from "../diligence-analyst.ts";
 import {
-  bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, INVENTORY_HEADER, InventoryCoverageError, rememberDelivery, resultProblem, selectExactText, validReadRange,
+  bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, INVENTORY_HEADER, InventoryCoverageError, projectDiligenceReferenceChoices, rememberDelivery, resultProblem, selectExactText, validReadRange,
   type AnalystResult,
 } from "../diligence-boundary.ts";
 import { createSourceManifest, readPinnedSources, type Source } from "../follow-up-sources.ts";
@@ -139,6 +139,22 @@ test("quote excerpts are stable for a delivered line and scoped to its run and s
   assert.deepEqual(all.map(span => span.text), [first.trim(), second]);
   assert.notEqual(all[0].selectionId, [...deliveredQuoteSpans(text, { start: 0, end: text.length }, ["other", doc, "digest"])][0].selectionId);
   assert.notEqual(all[0].selectionId, [...deliveredQuoteSpans(text, { start: 0, end: text.length }, ["run", "other.md", "digest"])][0].selectionId);
+});
+
+test("model reference choices preserve literal input and do not mutate the saved schema", () => {
+  const selection = { type: "object", properties: { selectionId: { type: "string", pattern: "^id-[0-9]+$" } } };
+  const evidence = () => ({ anyOf: [{ type: "string", maxLength: 160 }, selection] });
+  const baseline = { properties: { result: { properties: {
+    parties: { items: { properties: { name: evidence() } } },
+    findings: { items: { properties: { quote: evidence() } } },
+    missingMaterials: { items: { properties: { quote: { type: "string" } } } },
+  } } } };
+  const projected = projectDiligenceReferenceChoices(baseline, { party: [], quote: ["id-7", "wrong-format"] }) as any;
+  const fields = projected.properties.result.properties;
+  assert.deepEqual(fields.parties.items.properties.name.anyOf, [{ type: "string", maxLength: 160 }]);
+  assert.deepEqual(fields.findings.items.properties.quote.anyOf[1].properties.selectionId.enum, ["id-7"]);
+  assert.deepEqual(fields.missingMaterials.items.properties.quote, { type: "string" });
+  assert.deepEqual(selection.properties.selectionId, { type: "string", pattern: "^id-[0-9]+$" });
 });
 
 test("analyst association is resolved through inventory and a changed snapshot blocks submission", t => {

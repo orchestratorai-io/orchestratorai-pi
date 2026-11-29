@@ -190,6 +190,37 @@ export function allowsShortQuoteIds(flowJson: string | null): boolean {
     option.properties?.selectionId?.pattern === SHORT_QUOTE_SCHEMA) ?? false;
 }
 
+type SelectionSchema = {
+  type?: string;
+  pattern?: string;
+  properties?: Record<string, SelectionSchema>;
+  items?: SelectionSchema;
+  anyOf?: SelectionSchema[];
+  enum?: string[];
+};
+
+/** Narrow the model's choices for this request, keeping the native result schema intact. */
+export function projectDiligenceReferenceChoices(parameters: object, issued: Record<ExactSelection["kind"], string[]>): object {
+  const projected = structuredClone(parameters) as SelectionSchema;
+  const result = projected.properties?.result?.properties;
+  function narrow(field: SelectionSchema | undefined, ids: string[]) {
+    if (!Array.isArray(field?.anyOf) || !field.anyOf.some(option => option.type === "string")) return;
+    field.anyOf = field.anyOf.flatMap(option => {
+      const id = option.properties?.selectionId;
+      if (id?.type !== "string") return [option];
+      const pattern = id.pattern === undefined ? undefined : new RegExp(id.pattern, "u");
+      const eligible = ids.filter(value => (!pattern || pattern.test(value)) && (!id.enum || id.enum.includes(value)));
+      return eligible.length
+        ? [{ ...option, properties: { ...option.properties, selectionId: { ...id, enum: eligible } } }]
+        : [];
+    });
+  }
+  narrow(result?.parties?.items?.properties?.name, issued.party);
+  narrow(result?.findings?.items?.properties?.quote, issued.quote);
+  narrow(result?.missingMaterials?.items?.properties?.quote, issued.quote);
+  return projected;
+}
+
 export function shortQuoteId(scope: string, selectionId: string): string {
   return "q" + createHash("sha256").update(JSON.stringify([scope, selectionId])).digest("hex").slice(0, 16);
 }
