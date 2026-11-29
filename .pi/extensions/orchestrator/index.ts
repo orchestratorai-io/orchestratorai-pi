@@ -373,7 +373,7 @@ export default function orchestrator(pi: any) {
     description:
       "Run this workflow's calibrated quality guards over its finished report and get back a Markdown " +
       "'## Quality guards' section: whether every dated, numbered or quoted statement is in the record, " +
-      "whether checklist severities are right, and (per workflow) privilege, missed alerts or witness " +
+      "whether checklist severities are right, and (per workflow) exact checklist quotations, privilege, missed alerts or witness " +
       "coaching. Each decision is pass, review or block. The tool reads the report, the record and the " +
       "guard settings itself. Call it only when your task tells you to.",
     parameters: Type.Object({
@@ -382,16 +382,18 @@ export default function orchestrator(pi: any) {
     async execute(_id: string, params: { run_id: string }, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: any) {
       const db = openStore(ctx.cwd);
       const projectDir = findProjectDir(ctx.cwd);
-      const run = (params.run_id && (db.getRun(params.run_id) ?? db.findRunByPiId(params.run_id))) || db.latestRunningRun();
+      const run = params.run_id ? db.getRun(params.run_id) ?? db.findRunByPiId(params.run_id) : db.latestRunningRun();
+      let spec: GuardSpec;
       const reply = (decision: string, markdown: string) => {
-        if (run) db.appendEvent({ runId: run.id, type: "report_guard", summary: `Quality guards → ${decision}`, detail: markdown });
+        if (run) db.appendEvent({ runId: run.id, type: "report_guard", summary: `Quality guards → ${decision}`, detail: markdown,
+          payload: spec?.checklist_version && { checklist_version: spec.checklist_version },
+        });
         return { content: [{ type: "text", text: markdown }], details: { decision } };
       };
       const fallback = (why: string) =>
         reply("review", `## Quality guards\n\n- **Quality guards: Review.** ${why} A person must check this report.`);
       if (!run) return fallback("No OrchestratorAI run was found, so the guards could not read the report.");
 
-      let spec: GuardSpec;
       try {
         const file = path.join(projectDir, ".pi", "workflows", `${run.workflow}.yaml`);
         const block = guardBlock(fs.readFileSync(file, "utf8"));
@@ -427,9 +429,27 @@ export default function orchestrator(pi: any) {
       }
       let runParams: Record<string, unknown> = {};
       try { runParams = JSON.parse(run.params_json) as Record<string, unknown>; } catch { /* none */ }
-      const memoInput = run.workflow === "deal-memo" ? db.verifyDealMemoHandoff(run).source : undefined;
+      let memo;
+      try {
+        if (run.workflow === "deal-memo") memo = db.verifyDealMemoHandoff(run);
+      } catch {
+        return fallback("The pinned Deal Memo input could not be verified.");
+      }
+      const checklistParent = run.workflow === "due-diligence" ? run : memo?.parent;
+      let checklistRecord;
+      if (spec.checklist_version && checklistParent) {
+        try {
+          checklistRecord = db.diligenceSourceContext(checklistParent)
+            .filter(({ state, sha256 }) => state === "searched" && sha256)
+            .map(({ document, text }) => ({ name: document, text }));
+        } catch {
+          // Missing or drifted originals leave the per-item source evidence in review.
+        }
+      }
+      const memoInput = memo?.source;
       const out = await runGuards(guardCtx, spec, {
         report, params: runParams, projectDir, citationRecord: memoInput ? [{ name: memoInput.document, text: memoInput.text }] : undefined,
+        checklistRecord,
         stepOutput: (label) => db.latestStepOutput(run.id, label),
       });
       return reply(out.decision, out.markdown);

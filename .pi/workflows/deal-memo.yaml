@@ -34,6 +34,7 @@ doc: |-
 
   ```orchestrator-guards
   step: report
+  checklist_version: 1
   checks:
     - { guard: citations, record: ["{params.target}"], skip: [Limitations, Change log, Quality guards, Source excerpts (mechanically attached)] }
     - { guard: severity }
@@ -228,9 +229,13 @@ flow:
         Keep the memo's sections, then append: ## Attorney review focus, ## References, ## Change log,
         ## Limitations.
 
-        Under ## Attorney review focus list unchecked tasks `- [ ] SEVERITY - issue; action`: every
+        Under ## Attorney review focus start each task with `- [ ] HIGH —`, `- [ ] MEDIUM —`, or `- [ ] LOW —`. Every
         unresolved deal-breaker is HIGH, every citation the synthesis could not validate is HIGH, open
         items are MEDIUM. Prefer 4-8 items.
+        Directly below each item add two spaces then Evidence: `path` — "exact quotation".
+        Use the project-relative path of the original room document and a single verbatim excerpt
+        that supports the finding. If the original or a supporting quotation is unavailable, use
+        `  Evidence: unavailable`. The mechanically attached room excerpts are context only.
         Keep the complete final memo under 2,700 words and at most 13,000 characters. Copy quoted
         excerpts verbatim from MEMO. Do not add facts or deal terms absent from MEMO; proposals must
         be clearly labelled as recommendations.

@@ -936,7 +936,7 @@ struct ContentView: View {
                         Label("Report has no attorney-review checklist", systemImage: "questionmark.circle")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.orange)
-                        Text("Expected unchecked items under “Attorney review focus” (`- [ ] SEVERITY — issue; action`). Open the final report below, or re-run if the model omitted the section.")
+                        Text("Expected unchecked items under “Attorney review focus” (`- [ ] HIGH — issue; action`). Open the final report below, or re-run if the model omitted the section.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1289,7 +1289,9 @@ struct ContentView: View {
             guard !value.isEmpty else { continue }
             let severity = parseSeverity(from: value)
             let display = stripSeverityPrefix(from: value)
-            items.append(AttorneyReviewItem(id: "issue-\(items.count)-\(display)", text: display, severity: severity, checkedInReport: checked))
+            // Earlier versions rendered the full prefixed line. Keep its saved tick key.
+            let tickText = value.range(of: #"^SEVERITY[ \t]+"#, options: [.regularExpression, .caseInsensitive]) == nil ? display : value
+            items.append(AttorneyReviewItem(id: "issue-\(items.count)-\(tickText)", text: display, severity: severity, checkedInReport: checked))
         }
         return items
     }
@@ -1301,7 +1303,7 @@ struct ContentView: View {
     }
 
     nonisolated private static func parseSeverity(from text: String) -> String? {
-        let pattern = #"^\**(CRITICAL|HIGH|MEDIUM|LOW|INFO)\**\b"#
+        let pattern = #"^(?:SEVERITY[ \t]+)?\**(CRITICAL|HIGH|MEDIUM|LOW|INFO)\**\b"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         guard let match = regex.firstMatch(in: text, options: [], range: range),
@@ -1312,7 +1314,7 @@ struct ContentView: View {
     nonisolated private static func stripSeverityPrefix(from text: String) -> String {
         var result = text
         if parseSeverity(from: text) != nil,
-           let range = result.range(of: #"^\**(CRITICAL|HIGH|MEDIUM|LOW|INFO)\**"#, options: [.regularExpression, .caseInsensitive]) {
+           let range = result.range(of: #"^(?:SEVERITY[ \t]+)?\**(CRITICAL|HIGH|MEDIUM|LOW|INFO)\**"#, options: [.regularExpression, .caseInsensitive]) {
             result.removeSubrange(range)
         }
         result = result.trimmingCharacters(in: .whitespaces)

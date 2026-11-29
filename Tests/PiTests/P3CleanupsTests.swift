@@ -190,6 +190,18 @@ final class P3CleanupsTests: XCTestCase {
         XCTAssertEqual(ContentView.parseAttorneyItems(from: markdown).map(\.text), ["One"])
     }
 
+    func testChecklistParsesSavedDealMemoSeverityPrefixAndKeepsItsTickKey() {
+        let items = ContentView.parseAttorneyItems(from: """
+        ## Attorney review focus
+        - [ ] SEVERITY HIGH - **Unverified Citation:** The citation `[R-11]` is referenced in the Covenants section but does not appear in the supplied diligence record
+        - [ ] SEVERITY URGENT - Resolve the citation
+        - [ ] Resolve the citation
+        """)
+        XCTAssertEqual(items.map(\.severity), ["HIGH", nil, nil])
+        XCTAssertTrue(items[0].text.hasPrefix("**Unverified Citation:**"))
+        XCTAssertTrue(items[0].id.hasPrefix("issue-0-SEVERITY HIGH - **Unverified Citation:**"))
+    }
+
     func testSavedTicksOverrideTheReportAndSurviveInTheStore() throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }

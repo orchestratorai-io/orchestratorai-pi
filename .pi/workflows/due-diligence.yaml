@@ -29,6 +29,7 @@ doc: |-
 
   ```orchestrator-guards
   step: report
+  checklist_version: 1
   checks:
     - { guard: citations, record: ["{params.target}"], skip: [Limitations, Reviewer decisions, Quality guards, Source excerpts (mechanically attached)] }
     - { guard: severity }
@@ -190,10 +191,14 @@ flow:
         Then: ## Executive summary, ## Attorney review focus, ## Risk matrix, ## Deal-breaker analysis,
         ## Cross-document findings, ## Missing materials, ## Reviewer decisions, ## Limitations.
 
-        Under ## Attorney review focus list unchecked tasks `- [ ] SEVERITY — issue; action`, mapping
+        Under ## Attorney review focus list unchecked tasks with the issue and action, mapping
         CRITICAL and HIGH risks to HIGH. Prefer 5-10 items; lead with deal-breakers.
         If either gate requested changes, address the COMMENT explicitly in the affected sections.
         Every checklist line MUST begin exactly with `- [ ] HIGH —`, `- [ ] MEDIUM —`, or `- [ ] LOW —`.
+        Directly below each item add two spaces then Evidence: `path` — "exact quotation".
+        Use the project-relative path of the original room document and a single verbatim excerpt
+        that supports the finding. If the original or a supporting quotation is unavailable, use
+        `  Evidence: unavailable`. The mechanically attached room excerpts are context only.
         A skipped gate records no correction. Keep the report under 1,600 words, preserve exact conditional
         language, and label every inference `Assessment:` and proposed action `Recommendation:`.
         Do not add outside law, regulatory history, fine caps, legal-validity conclusions, or market practice;

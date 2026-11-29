@@ -48,6 +48,13 @@ sandbox verifies the archived journal and digest separately. That memo input has
 in its own journal and therefore shows a source-context gap. Archived records without a projection pin
 retain their original projection and scorecard fields.
 
+The normal Deal Memo and Due Diligence report guards record checklist contract version 1
+on the report guard event. An indented `Evidence:` line under each checklist item identifies a
+pinned original and its quoted wording. Missing evidence routes to review. A quotation absent
+from an available named original blocks. The check verifies wording and leaves substantive
+support to the citation guard and attorney. Authored evidence remains in the benchmark projection.
+The historical `npm run guards` calibration command keeps the legacy contract.
+
 ## Replay
 
 Review each prepared packet and approve its exact digest through the authorized judging flow. Replay consumes that flow’s saved `judge.json` and requires the exact expected judge model ID. The command checks the canonical source text, saved record and rebuilt prompt against the receipt. The saved verdict must identify the same prompt and model. Historical records can replay from a scratch copy with the record, receipt, prompt and verdict. Preparing a new packet also requires the completed SQLite journal.
