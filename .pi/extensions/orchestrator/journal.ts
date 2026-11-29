@@ -12,7 +12,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { RunRow, RunStore } from "./store.ts";
-import { bindInventory, completeHandoff } from "./diligence-boundary.ts";
+import { bindInventory, completeHandoff, hasPinnedInventory } from "./diligence-boundary.ts";
 import { readPinnedSources } from "./follow-up-sources.ts";
 
 /** How often the owning Pi refreshes `heartbeat_at` for the runs it drives. */
@@ -190,21 +190,29 @@ function escapeBraces(value: unknown): unknown {
   return value;
 }
 
-/** Inline flows carry no params, so `{params.x}` in the remaining steps is replaced with the literal value. */
-function substituteParams(node: unknown, params: Record<string, string>): unknown {
+/** Inline flows carry no params. A switch selector must still resolve through a binding. */
+function substituteParams(node: unknown, params: Record<string, string>, switchParams: { binding: string; used: boolean }): unknown {
   if (typeof node === "string") {
     return node.replace(/\{params\.([A-Za-z0-9_-]+)\}/g, (whole, name: string) =>
       name in params ? (escapeBraces(params[name]) as string) : whole,
     );
   }
-  if (Array.isArray(node)) return node.map((n) => substituteParams(n, params));
+  if (Array.isArray(node)) return node.map((n) => substituteParams(n, params, switchParams));
   if (node && typeof node === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(node)) {
       // Expansion-derived fields cannot be author-supplied; pi-agents re-expands workflow refs by name.
       if (k === "body" && (node as { kind?: string }).kind === "workflow") continue;
       if (k === "paramDefs") continue;
-      out[k] = substituteParams(v, params);
+      const selector = k === "on" && (node as { kind?: string }).kind === "switch" && typeof v === "string"
+        ? /^\{params\.([A-Za-z0-9_-]+)\}$/.exec(v)?.[1]
+        : undefined;
+      if (selector && Object.hasOwn(params, selector)) {
+        switchParams.used = true;
+        out[k] = `{${switchParams.binding}.${selector}}`;
+      } else {
+        out[k] = substituteParams(v, params, switchParams);
+      }
     }
     return out;
   }
@@ -221,7 +229,12 @@ function substituteParams(node: unknown, params: Record<string, string>): unknow
  */
 export function buildResumeFlow(run: RunRow, completed: Map<number, unknown>, overrides: Map<number, unknown>, projectDir?: string) {
   if (!run.flow_json) throw new Error("run has no stored flow (started before resume support)");
-  const flow = JSON.parse(run.flow_json) as { kind: string; body?: { kind: string; steps?: unknown[] }; steps?: unknown[] };
+  const flow = JSON.parse(run.flow_json) as {
+    kind: string;
+    body?: { kind: string; steps?: unknown[] };
+    steps?: unknown[];
+    paramDefs?: { name: string; default?: string }[];
+  };
   const root = flow.kind === "workflow" ? flow.body : flow;
   if (!root || typeof root.kind !== "string") throw new Error("run has no resumable flow");
   // A single-node root (kb-query is one agent, not a sequence) is a one-step sequence:
@@ -233,14 +246,19 @@ export function buildResumeFlow(run: RunRow, completed: Map<number, unknown>, ov
   if (resumeAt >= steps.length) throw new Error("nothing to resume: every step already completed");
   const valueAt = (index: number) => overrides.has(index) ? overrides.get(index) : completed.get(index);
   const inventoryIndex = steps.findIndex(step => step.as === "inventory");
+  const findingsIndex = steps.findIndex(step => step.as === "findings");
+  const pinnedInventory = run.workflow === "due-diligence" && hasPinnedInventory(run.flow_json);
+  if (pinnedInventory && (overrides.has(inventoryIndex) || overrides.has(findingsIndex))) {
+    throw new Error("Remove the Due Diligence inventory or findings override before resuming. Use attorney gate comments to record corrections.");
+  }
   if (projectDir && run.workflow === "due-diligence" && inventoryIndex >= 0 && inventoryIndex < resumeAt &&
       steps.some(step => step.body?.task?.startsWith("Diligence boundary: analyst "))) {
     const pins = readPinnedSources(projectDir, run.source_manifest_json);
-    const inventory = bindInventory(valueAt(inventoryIndex), projectDir, projectDir, pins);
-    const findingsIndex = steps.findIndex(step => step.as === "findings");
+    const inventory = bindInventory(valueAt(inventoryIndex), projectDir, projectDir, pins, pinnedInventory);
     if (findingsIndex >= 0 && findingsIndex < resumeAt) completeHandoff(inventory, valueAt(findingsIndex));
   }
-  const params = JSON.parse(run.params_json) as Record<string, string>;
+  const defaults = (flow.paramDefs ?? []).map(param => [param.name, param.default ?? ""]);
+  const params = { ...Object.fromEntries(defaults), ...JSON.parse(run.params_json) } as Record<string, string>;
   const rebinds = [];
   for (let i = 0; i < resumeAt; i++) {
     const as = steps[i].as;
@@ -248,7 +266,12 @@ export function buildResumeFlow(run: RunRow, completed: Map<number, unknown>, ov
     const value = valueAt(i);
     rebinds.push({ kind: "value", value: escapeBraces(value), as, label: `resume:${as}` });
   }
-  const remaining = steps.slice(resumeAt).map((st) => substituteParams(st, params));
+  const switchParams = { binding: "resumeParams", used: false };
+  while (run.flow_json.includes(JSON.stringify(switchParams.binding))) switchParams.binding += "_";
+  const remaining = steps.slice(resumeAt).map((st) => substituteParams(st, params, switchParams));
+  if (switchParams.used) rebinds.unshift({
+    kind: "value", value: escapeBraces(params), as: switchParams.binding, label: "resume:params",
+  });
   // In the rebuilt flow, `$.steps[k]` is original step `k - rebinds.length + resumeAt`.
   const resumeOffset = resumeAt - rebinds.length;
   return { flow: { kind: "sequence", steps: [...rebinds, ...remaining] }, resumeAt, resumeOffset, rebinds: rebinds.length, display: run.display ?? undefined };

@@ -63,6 +63,18 @@ Every run is resumable from the store, without pi-agents support for it:
   Verified by killing Pi at the contract-review gate: resume ran two more agent calls, not five.
   A workflow whose root is one node rather than a sequence (kb-query is a single agent) resumes as a
   one-step sequence: that node runs again.
+- **Due Diligence inventory.** New runs check the submitted document list against the immutable source manifest.
+  Pi records a reason for each pinned entry. Classified readable files are accepted, omitted or unreadable files
+  are missing, unsupported file types are unsupported, and entries such as folder READMEs, hidden entries, and
+  symlinks are excluded. A submitted inventory that omits a readable file cannot proceed to analysis. A capped
+  manifest or a room without readable files also stops. Unreadable and byte-limited entries in a room with readable
+  files remain visible as record gaps. Inventory coverage is available in the run journal and to the first review,
+  synthesis, and report stages. The selected room defines the scope. Pi derives exclusions from the manifest's
+  file and folder rules. Select the intended deal room before starting.
+- **Due Diligence structured edits.** New runs require the journaled inventory and analyst results on resume.
+  Remove any direct inventory or findings override before resuming. Use attorney gate comments for corrections,
+  and start a new run to change the source scope or re-analyse source files. Older saved runs keep the behavior
+  of their saved flow.
 - **One Pi per run.** Each run row records the Pi process driving it (`owner_pid`), which refreshes
   `heartbeat_at` every 30 s while it lives, gates and slow models included. The app marks a run stopped
   only when that process is gone (or has not beaten for 10 minutes); rows from before this keep the old

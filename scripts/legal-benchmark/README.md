@@ -58,10 +58,12 @@ The historical `npm run guards` calibration command keeps the legacy contract.
 ## Installed analyst submission regression
 
 On macOS, install from the npm cache and exercise the pinned runtime with a local HTTP stub.
-The regression exercises the saved diligence inventory, analyst map, first attorney checkpoint,
-and synthesis using synthetic material. It checks that the checkpoint and synthesis receive every
-accepted record, and that an unassociated inventory entry or undelivered quotation stops the run.
-Structured results, rejection reasons, and checkpoint states stay in a private output directory.
+The regression exercises the saved diligence inventory, analyst map, both attorney checkpoints,
+synthesis, report, and RPC resume using synthetic material. It checks that coverage distinguishes
+an omitted readable file from a folder README exclusion and an unsupported file type, that an
+unassociated inventory entry or undelivered quotation stops the run, and that resume reuses the
+verified inventory. Structured results, coverage, rejection reasons, and checkpoint states stay
+in a private output directory.
 
 ```sh
 scratch=$(mktemp -d)

@@ -38,14 +38,14 @@ flow:
   kind: sequence
   steps:
     - kind: agent
-      profile: document-inventory
+      profile: dd-room-inventory
       label: inventory
       task: |-
-        Diligence boundary: inventory
-        Inventory every readable document in the folder {params.target}.
-        Use ls and find to enumerate it, then read enough of each file to classify it.
-        Each `path` must be the exact path a read tool can open (include the folder prefix).
-        Exclude README files, hidden files, and directory indexes from the deal-room corpus.
+        Diligence boundary: inventory v2
+        Classify the readable documents on Pi's pinned list for {params.target}.
+        Read enough of each listed file to classify it. Return one document entry per listed path.
+        Copy the paths exactly. Pi accounts for unavailable and excluded entries separately.
+        If the list is empty, submit an empty documents array so Pi can record the coverage.
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
       json:
@@ -54,7 +54,6 @@ flow:
         properties:
           documents:
             type: array
-            minItems: 1
             maxItems: 200
             items:
               type: object
@@ -198,7 +197,8 @@ flow:
         Carry forward only source locators actually supplied by the analysts. Never use a finding
         category or a report heading as a source locator.
         Carry forward missingMaterials with their quotes. Keep unsupported questions marked [VERIFY]
-        and identify any unavailable document status as a record gap.
+        and identify missing and unsupported documents from the coverage as record gaps.
+        Identify excluded entries and their reasons as scope limits.
         This is a closed-record synthesis: do not add outside law, regulatory history, fine caps, legal-validity
         conclusions, or market practice. Use `[VERIFY]` when the supplied findings do not establish a conclusion.
 
@@ -231,6 +231,7 @@ flow:
       profile: dd-report-writer
       label: report
       task: |-
+        Diligence boundary: report
         Diligence evidence: {params.target}
         Preserve source passages.
         Write the final diligence report for the deal room at {params.target}.
@@ -258,6 +259,8 @@ flow:
         locators from the matrix when available, or cite the exact path. List a missing material
         only when the matrix ties it to a source reference;
         prefix inferred document requests `Recommendation:` and never invent their title, date, meeting, or existence.
+        Under ## Limitations, use Pi's inventory coverage to identify missing and unsupported
+        documents as record gaps and excluded entries as scope limits. Give the pinned reasons.
         CHECKLIST CALIBRATION: include substantive risks only, never gate status or skipped-decision text. Litigation,
         IP title, regulatory, financing, consent, and price/escrow items must be HIGH or MEDIUM, never LOW. LOW is
         only for administrative/cosmetic follow-up that cannot materially affect closing, price, liability, or ownership.

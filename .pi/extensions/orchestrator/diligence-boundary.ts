@@ -8,6 +8,42 @@ export const PIN_ERROR = "The diligence source is outside the pinned room or its
 const INVENTORY_ERROR = "Diligence inventory must identify distinct documents in the pinned room using unambiguous paths.";
 const HANDOFF_ERROR = "The diligence handoff must contain one complete result for each pinned inventory entry.";
 export const ROOM_BUDGET_ERROR = "The complete diligence handoff exceeds its room budget. Split the room into smaller reviews.";
+export const INVENTORY_HEADER = "Diligence boundary: inventory v2";
+
+export function hasPinnedInventory(flowJson: string | null): boolean {
+  if (!flowJson) return false;
+  const flow = JSON.parse(flowJson);
+  const root = flow.kind === "workflow" ? flow.body : flow;
+  return root?.kind === "sequence" && root.steps?.some((step: { as?: string; task?: string }) =>
+    step.as === "inventory" && step.task?.split(/\r?\n/u, 1)[0] === INVENTORY_HEADER);
+}
+
+type CoverageRow = { document: string; status: "accepted" | "missing" | "unsupported" | "excluded"; reason: string };
+
+export class InventoryCoverageError extends Error {
+  readonly coverage: CoverageRow[];
+
+  constructor(message: string, coverage: CoverageRow[]) {
+    super(message);
+    this.coverage = coverage;
+  }
+}
+
+function inventoryCoverage(pins: Source[], accepted: ReadonlySet<Source>): CoverageRow[] {
+  return pins.map(pin => {
+    const { document, state, reason } = pin;
+    if (state === "searched") {
+      return accepted.has(pin)
+        ? { document, status: "accepted", reason: "classified pinned readable document" }
+        : { document, status: "missing", reason: "readable pinned document omitted from inventory" };
+    }
+    return {
+      document,
+      status: reason === "unsupported file type" ? "unsupported" : state === "excluded" ? "excluded" : "missing",
+      reason: reason ?? state,
+    };
+  });
+}
 
 export type AnalystResult = {
   source: string;
@@ -33,12 +69,13 @@ function unambiguousPath(value: unknown): value is string {
     value === value.trim() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u00a0\u2000-\u200a\u202f\u205f\u3000]/u.test(value);
 }
 
-export function bindInventory(value: unknown, cwd: string, project: string, pins: Source[]) {
+export function bindInventory(value: unknown, cwd: string, project: string, pins: Source[], verifyCoverage = false) {
   const documents = record(value)?.documents;
-  if (!Array.isArray(documents) || !documents.length || documents.length > 200) throw new Error(INVENTORY_ERROR);
+  if (!Array.isArray(documents) || (!verifyCoverage && !documents.length) || documents.length > 200) throw new Error(INVENTORY_ERROR);
   const bytes = jsonBytes(documents);
   if (bytes > INVENTORY_BYTES) throw new Error(ROOM_BUDGET_ERROR);
-  const pinned = new Map(pins.map(source => [path.resolve(project, source.document), source]));
+  const pinned = new Map(pins.filter(source => !verifyCoverage || source.state === "searched")
+    .map(source => [path.resolve(project, source.document), source]));
   const seen = new Set<string>();
   const sources = documents.map(document => {
     const input = record(document)?.path;
@@ -54,9 +91,24 @@ export function bindInventory(value: unknown, cwd: string, project: string, pins
     seen.add(file);
     return source;
   });
+  const accepted = new Set(sources);
+  const coverage = verifyCoverage ? inventoryCoverage(pins, accepted) : undefined;
+  if (coverage) {
+    if (pins.some(pin => pin.reason === "entry limit")) {
+      throw new InventoryCoverageError("The pinned room exceeded the entry limit. Split the room into smaller reviews.", coverage);
+    }
+    const omitted = pins.filter(pin => pin.state === "searched" && !accepted.has(pin));
+    if (omitted.length) {
+      throw new InventoryCoverageError(
+        "Diligence inventory omitted readable pinned documents: " + JSON.stringify(omitted.map(pin => pin.document)), coverage);
+    }
+    if (!sources.length) throw new InventoryCoverageError("The pinned room contains no readable documents.", coverage);
+  }
   // Compact JSON below serializes the same inventory and findings arrays supplied to both stages.
-  const perDocumentBytes = Math.min(RESULT_BYTES, Math.floor((HANDOFF_BYTES - bytes - 128) / sources.length) - 1);
-  return { documents, sources, perDocumentBytes };
+  const coverageBytes = coverage ? jsonBytes(coverage) : 0;
+  const perDocumentBytes = Math.min(RESULT_BYTES, Math.floor((HANDOFF_BYTES - bytes - coverageBytes - 128) / sources.length) - 1);
+  if (perDocumentBytes <= 0) throw new Error(ROOM_BUDGET_ERROR);
+  return { documents, sources, coverage, perDocumentBytes };
 }
 
 export function resultProblem(result: AnalystResult, source: Source, budget: number, witnessed: (value: string) => boolean): string | undefined {
@@ -93,7 +145,7 @@ export function resultProblem(result: AnalystResult, source: Source, budget: num
 
 export function completeHandoff(inventory: ReturnType<typeof bindInventory>, findings: unknown): string {
   if (!Array.isArray(findings) || findings.length !== inventory.sources.length) throw new Error(HANDOFF_ERROR);
-  const bundle = { documents: inventory.documents, findings };
+  const bundle = { documents: inventory.documents, findings, coverage: inventory.coverage };
   if (jsonBytes(bundle) > HANDOFF_BYTES) throw new Error(ROOM_BUDGET_ERROR);
   for (const [index, source] of inventory.sources.entries()) {
     const result = record(findings[index]);
