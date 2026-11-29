@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 /// Where Pi lives and whether it will load this project's resources.
 enum PiEnvironment {
@@ -19,7 +20,7 @@ enum PiEnvironment {
     }
 
     /// The managed launcher and both locked npm graphs live in the selected workspace.
-    static func findPiExecutable(projectDirectory: URL = findProjectDirectory()) -> String? {
+    static func findPiExecutable(projectDirectory: URL) -> String? {
         let launcher = projectDirectory.appendingPathComponent(".pi/runtime/pi").path
         return FileManager.default.isExecutableFile(atPath: launcher) ? launcher : nil
     }
@@ -106,8 +107,17 @@ enum PiEnvironment {
 
     // MARK: Project trust
 
-    private static var trustFile: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pi/agent/trust.json")
+    static func trustFile(for projectDirectory: URL) -> URL {
+        let agentDirectory: URL
+        if let configured = ProcessInfo.processInfo.environment["PI_CODING_AGENT_DIR"], !configured.isEmpty {
+            let path = (configured as NSString).expandingTildeInPath
+            agentDirectory = path.hasPrefix("/")
+                ? URL(fileURLWithPath: path, isDirectory: true)
+                : projectDirectory.appendingPathComponent(path, isDirectory: true)
+        } else {
+            agentDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pi/agent")
+        }
+        return agentDirectory.standardizedFileURL.appendingPathComponent("trust.json")
     }
 
     private static func canonical(_ url: URL) -> String {
@@ -115,11 +125,14 @@ enum PiEnvironment {
     }
 
     /// Delegated agents are spawned by pi-agents without `--approve`, so the
-    /// project must be trusted persistently in `~/.pi/agent/trust.json` or the
+    /// project must be trusted persistently in the Pi profile's `trust.json` or the
     /// children will not load project skills, profiles, or the gate tool.
-    static func isProjectTrusted(_ projectDirectory: URL) -> Bool {
-        guard let data = try? Data(contentsOf: trustFile),
+    static func isProjectTrusted(_ projectDirectory: URL, trustFile: URL? = nil) -> Bool {
+        guard let data = try? Data(contentsOf: trustFile ?? self.trustFile(for: projectDirectory)),
               let decisions = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        for value in decisions.values where !(value is NSNull) {
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        }
         var dir = canonical(projectDirectory)
         while true {
             if let decision = decisions[dir] as? Bool { return decision }
@@ -131,6 +144,7 @@ enum PiEnvironment {
 
     /// Same file and shape pi's own `/trust` command writes: `{ "<canonical dir>": true }`.
     static func trustProject(_ projectDirectory: URL) throws {
+        let trustFile = trustFile(for: projectDirectory)
         var decisions: [String: Any] = [:]
         if let data = try? Data(contentsOf: trustFile),
            let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {

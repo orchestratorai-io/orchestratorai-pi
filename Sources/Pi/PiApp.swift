@@ -600,12 +600,14 @@ struct ContentView: View {
     // MARK: Resume (crash recovery + edit-before-resume)
 
     private var resumeCard: some View {
-        Group {
+        let displayedProject = projectDirectory
+        return Group {
             if let run = displayedRun, let state = displayedState, state == .failed || state == .stopped, !runner.isRunning {
                 StepOutputsCard(
                     run: run,
                     steps: runner.stepOutputs,
-                    onResume: { runner.resume(run: run, model: model, fallbackModel: ContentView.defaultModel) },
+                    canResume: projectTrusted,
+                    onResume: { runner.resume(run: run, project: displayedProject, model: model, fallbackModel: ContentView.defaultModel) },
                     onOverride: { index, text in runner.overrideStep(runId: run.id, stepIndex: index, text: text, note: nil) },
                     onClearOverride: { index in runner.clearOverride(runId: run.id, stepIndex: index) }
                 )

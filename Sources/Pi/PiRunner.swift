@@ -46,6 +46,7 @@ final class PiRunner: ObservableObject {
     @Published var storeUnavailable = false
 
     private(set) var store: RunStore?
+    private let trustFile: URL?
     private var projectDirectory: URL?
     private var process: Process?
     private var inputPipe: Pipe?
@@ -69,6 +70,10 @@ final class PiRunner: ObservableObject {
     private var storeWatchers: [DispatchSourceFileSystemObject] = []
     private var fallbackTimer: Timer?
     private var refreshCoalescer: DispatchWorkItem?
+
+    init(trustFile: URL? = nil) {
+        self.trustFile = trustFile
+    }
 
     var selectedRun: RunRecord? {
         runs.first { $0.id == selectedRunId }
@@ -266,7 +271,9 @@ final class PiRunner: ObservableObject {
     /// Crash-resume: the extension rebuilds the remainder of the stored flow from the
     /// completed steps' values (and any attorney overrides) and starts it under the same run id.
     /// `model` is what the "Local model" box holds; see `ResumeModel.choose`.
-    func resume(run: RunRecord, model picked: String, fallbackModel: String) {
+    func resume(run: RunRecord, project: URL, model picked: String, fallbackModel: String) {
+        guard project.standardizedFileURL.resolvingSymlinksInPath() == projectDirectory,
+              store?.run(id: run.id)?.createdAt == run.createdAt else { return }
         let model = ResumeModel.choose(picked: picked, runModel: run.model, fallback: fallbackModel)
         launchPi(command: "resume", request: ["runId": run.id, "model": model], runId: run.id, model: model)
     }
@@ -274,11 +281,15 @@ final class PiRunner: ObservableObject {
     /// One Pi RPC process per launch; `/orchestrator <command> {json}` is the only thing sent.
     private func launchPi(command: String, request: [String: Any], runId: String, model: String) {
         guard let projectDirectory else { return }
-        guard let piPath = PiEnvironment.findPiExecutable(projectDirectory: projectDirectory) else {
-            errorMessage = PiEnvironment.runtimeSetupMessage
+        let transport: (Process, Pipe, Pipe)
+        do {
+            transport = try makePiTransport(projectDirectory: projectDirectory, model: model)
+        } catch {
+            errorMessage = error.localizedDescription
             return
         }
         stop()
+        errorMessage = nil
         guard let json = try? JSONSerialization.data(withJSONObject: request),
               let jsonText = String(data: json, encoding: .utf8) else {
             errorMessage = "Could not encode the launch request."
@@ -294,7 +305,7 @@ final class PiRunner: ObservableObject {
         isRunning = true
         status = "Starting Pi…"
 
-        let (process, input, output) = Self.makePiTransport(piPath: piPath, projectDirectory: projectDirectory, model: model)
+        let (process, input, output) = transport
         let buffer = LineBuffer()
 
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -346,14 +357,36 @@ final class PiRunner: ObservableObject {
         refresh()
     }
 
-    private static func makePiTransport(piPath: String, projectDirectory: URL, model: String) -> (Process, Pipe, Pipe) {
+    private enum LaunchError: LocalizedError {
+        case untrustedProject, missingRuntime
+
+        var errorDescription: String? {
+            switch self {
+            case .untrustedProject: return "Allow Pi to use this folder before launching a workflow or follow-up."
+            case .missingRuntime: return PiEnvironment.runtimeSetupMessage
+            }
+        }
+    }
+
+    private func makePiTransport(projectDirectory: URL, model: String) throws -> (Process, Pipe, Pipe) {
+        let trustFile = trustFile ?? PiEnvironment.trustFile(for: projectDirectory)
+        // The workspace owns the launcher itself, so enforce current trust before Pi can run.
+        guard PiEnvironment.isProjectTrusted(projectDirectory, trustFile: trustFile) else {
+            throw LaunchError.untrustedProject
+        }
+        guard let piPath = PiEnvironment.findPiExecutable(projectDirectory: projectDirectory) else {
+            throw LaunchError.missingRuntime
+        }
         let process = Process()
         let input = Pipe()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: piPath)
         process.arguments = ["--mode", "rpc", "--approve", "--no-session"] + LocalModelReference(model).arguments
         process.currentDirectoryURL = projectDirectory
-        process.environment = PiEnvironment.processEnvironment(piExecutable: piPath, projectDirectory: projectDirectory)
+        var environment = PiEnvironment.processEnvironment(piExecutable: piPath, projectDirectory: projectDirectory)
+        // A workspace .env cannot select a different trust profile for the child.
+        environment["PI_CODING_AGENT_DIR"] = trustFile.deletingLastPathComponent().path
+        process.environment = environment
         process.standardInput = input
         process.standardOutput = output
         process.standardError = output
@@ -362,16 +395,19 @@ final class PiRunner: ObservableObject {
 
     /// The follow-up transport has its own process and never owns the workflow's run ID.
     func followUp(run: RunRecord, project: URL, stage: String, topics: String, requestID: UUID, model: String) {
-        guard followUpProcess == nil,
+        guard followUpProcess == nil, let projectDirectory,
               project.standardizedFileURL.resolvingSymlinksInPath() == projectDirectory,
               store?.run(id: run.id)?.createdAt == run.createdAt else { return }
         followUpResults[run.id] = nil
-        guard let projectDirectory, let piPath = PiEnvironment.findPiExecutable(projectDirectory: projectDirectory) else {
-            followUpResults[run.id] = FollowUpResult(requestID: requestID, stage: stage, historical: false, version: nil, error: PiEnvironment.runtimeSetupMessage)
+        let transport: (Process, Pipe, Pipe)
+        do {
+            transport = try makePiTransport(projectDirectory: projectDirectory, model: model)
+        } catch {
+            followUpResults[run.id] = FollowUpResult(requestID: requestID, stage: stage, historical: false, version: nil, error: error.localizedDescription)
             return
         }
 
-        let (process, input, output) = Self.makePiTransport(piPath: piPath, projectDirectory: projectDirectory, model: model)
+        let (process, input, output) = transport
         let buffer = LineBuffer()
         followUpProcess = process
         followUpOutput = output

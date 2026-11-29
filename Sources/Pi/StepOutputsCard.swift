@@ -6,6 +6,7 @@ import SwiftUI
 struct StepOutputsCard: View {
     let run: RunRecord
     let steps: [RunStore.StepOutput]
+    let canResume: Bool
     let onResume: () -> Void
     let onOverride: (Int, String) -> Void
     let onClearOverride: (Int) -> Void
@@ -69,6 +70,7 @@ struct StepOutputsCard: View {
                     Label("Resume workflow", systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(!canResume)
                 .accessibilityIdentifier("run.resume")
             }
             .padding(8)
