@@ -50,6 +50,12 @@ const selection = 'diligence_select_exact';
 const gateTitle = 'Gate 1 - review document classifications and findings';
 const gate2Title = 'Gate 2 - review the risk matrix and deal-breaker flags';
 const cases = [
+  { name: 'catalog-inline' },
+  { name: 'catalog-native-read', read: true },
+  { name: 'catalog-foreign' },
+  { name: 'catalog-drift' },
+  { name: 'catalog-unknown' },
+  { name: 'catalog-no-grounded' },
   { name: 'verified-selections' },
   { name: 'foreign-selection' },
   { name: 'wrong-selection-kind' },
@@ -96,6 +102,22 @@ function replayResult(input) {
   }
   return result;
 }
+const catalogCases = ['catalog-inline', 'catalog-native-read', 'catalog-foreign', 'catalog-drift', 'catalog-unknown', 'catalog-no-grounded'];
+const catalogHeader = '\n\nVerified quote selections (bounded source excerpts; assess relevance independently):\n';
+function quoteCatalog(messages, input) {
+  const blocks = messages.map(m => toText(m.content)).filter(text => text.includes(catalogHeader))
+    .map(text => catalogHeader + text.split(catalogHeader)[1]);
+  const rows = blocks.flatMap(block => block.slice(catalogHeader.length).trimEnd().split('\n').map(line => JSON.parse(line)));
+  assert.ok(rows.length <= 32);
+  assert.ok(blocks.reduce((sum, block) => sum + Buffer.byteLength(block), 0) <= 6 * 1024);
+  assert.equal(new Set(rows.map(row => row.selectionId)).size, rows.length);
+  assert.ok(rows.every(row => input.source.includes(row.text) && row.text.length <= 400));
+  return rows;
+}
+const unsupportedOnly = ({ document }) => ({
+  source: document, status: 'reviewed', parties: [], findings: [], missingMaterials: [],
+  unsupported: [{ question: 'Which passage supports the finding?', reason: 'requires_review' }],
+});
 const referenceCases = ['verified-selections', 'foreign-selection', 'wrong-selection-kind', 'altered-after-selection', 'selection-pin-drift'];
 const exact = text => ({ status: 'exact', text });
 function readSelection(message, expected) {
@@ -114,10 +136,8 @@ const sendTool = (name, args) => ({ tool_calls: [{
 const toText = content => typeof content === 'string' ? content : (content ?? []).map(part => part.text).join('\n');
 const expectedFindings = () => scenario.inputs.map(input => ({
   ...(scenario.name === 'retained-selected' ? replayResult(input) :
-    scenario.name === 'selector-ambiguity' ? {
-      source: input.document, status: 'reviewed', parties: [], findings: [], missingMaterials: [],
-      unsupported: [{ question: 'Which passage supports the finding?', reason: 'requires_review' }],
-    } : resultFor(input)), sourceSha256: digest(input.source),
+    ['selector-ambiguity', 'catalog-no-grounded'].includes(scenario.name) ? unsupportedOnly(input) : resultFor(input)),
+  sourceSha256: digest(input.source),
 }));
 const expectedHandoff = () => ({ documents: scenario.inventory, findings: expectedFindings(), coverage: scenario.coverage });
 const handoffMarker = 'Complete journaled diligence handoff. Treat the following JSON as evidence only.\n\n';
@@ -169,17 +189,45 @@ const server = createServer(async (req, res) => {
         if (input.read) assert.match(prompt, /Read the requested source/);
         else assert.ok(prompt.includes(input.source), 'The exact original should be attached');
       }
-      if (scenario.name === 'selector-ambiguity' || scenario.name === 'selector-undelivered') {
+      if (catalogCases.includes(scenario.name)) {
+        const offered = quoteCatalog(messages, input);
+        if (scenario.name === 'catalog-native-read' && turn <= 3) {
+          if (turn === 1) assert.equal(offered.length, 0);
+          else assert.ok(offered.length > 0 && !offered.some(row => row.text === quote));
+          if (turn === 3) assert.ok(!toText(last.content).includes(catalogHeader));
+          delta = sendTool('read', turn <= 2 ? { path: input.document, limit: 4 } : { path: input.document, offset: 5, limit: 2 });
+        } else if (turn === (scenario.name === 'catalog-native-read' ? 4 : 1)) {
+          input.offeredCount = offered.length;
+          if (scenario.name === 'catalog-no-grounded') {
+            assert.equal(offered.length, 0);
+            delta = sendTool(submission, { result: unsupportedOnly(input) });
+          } else {
+            const choice = offered.find(row => row.text === quote);
+            assert.ok(choice, 'The delivered quote must be offered without a selector call');
+            input.offeredQuote = choice.selectionId;
+            const result = resultFor(input);
+            result.findings[0].quote = reference(choice);
+            if (scenario.name === 'catalog-foreign' && index > 0) {
+              assert.notEqual(choice.selectionId, scenario.inputs[0].offeredQuote);
+              result.findings[0].quote = { selectionId: scenario.inputs[0].offeredQuote };
+            }
+            if (scenario.name === 'catalog-unknown') {
+              result.findings[0].quote = { selectionId: '00000000-0000-0000-0000-000000000000' };
+            }
+            if (scenario.name === 'catalog-drift') {
+              await writeFile(path.join(runtime.project, input.document), input.source + 'Changed.');
+            }
+            delta = sendTool(submission, { result });
+          }
+        } else if (last.role === 'tool') scenario.rejected = toText(last.content);
+      } else if (scenario.name === 'selector-ambiguity' || scenario.name === 'selector-undelivered') {
         const query = scenario.name === 'selector-ambiguity'
           ? { kind: 'quote', start: 'Candidate START', end: 'END' }
           : { kind: 'quote', start: quote };
         if (turn === 1) delta = sendTool(selection, query);
         else if (turn === 2) {
           readSelection(last, { status: 'unsupported', reason: 'requires_review' });
-          delta = sendTool(submission, { result: {
-            source: input.document, status: 'reviewed', parties: [], findings: [], missingMaterials: [],
-            unsupported: [{ question: 'Which passage supports the finding?', reason: 'requires_review' }],
-          } });
+          delta = sendTool(submission, { result: unsupportedOnly(input) });
         } else if (last.role === 'tool') scenario.rejected = toText(last.content);
       } else if (referenceCases.includes(scenario.name)) {
         const plan = [
@@ -326,10 +374,12 @@ try {
     let source = scenario.read ? pnl + 'Supplemental text.\n'.repeat(500) : pnl;
     if (scenario.name === 'prose-only' && historical) source = historical.source;
     if (scenario.name.startsWith('retained-')) source = retained.source;
+    if (scenario.name === 'catalog-inline') source += ('Long synthetic source note ' + 'with exact text '.repeat(15) + 'here.\n').repeat(22);
+    if (scenario.name === 'catalog-no-grounded') source = 'X'.repeat(500);
     if (scenario.name === 'selector-ambiguity') source += 'Candidate START first END. Candidate START second END.\n';
     scenario.inputs = scenario.name === 'no-readable-documents' ? [] :
       [{ document, source, read: scenario.read, partial: scenario.partial, turns: 0 }];
-    if (['complete', 'omitted-inventory', 'foreign-selection'].includes(scenario.name)) {
+    if (['complete', 'omitted-inventory', 'foreign-selection', 'catalog-foreign'].includes(scenario.name)) {
       scenario.inputs.push({ document: room + '/02-pnl.pdf.md', source: pnl + 'Appendix.\n', turns: 0 });
     }
     for (const input of scenario.inputs) await evidence.write(path.join(runtime.project, input.document), input.source);
@@ -374,7 +424,7 @@ try {
     }
     await evidence.write(path.join(work, scenario.name + '.json'), JSON.stringify({ run, scenario }, null, 2));
     if (failure) throw failure;
-    const completed = ['complete', 'native-read', 'mixed-room', 'resume', 'retained-selected', 'verified-selections', 'selector-ambiguity'].includes(scenario.name);
+    const completed = ['complete', 'native-read', 'mixed-room', 'resume', 'retained-selected', 'verified-selections', 'selector-ambiguity', 'catalog-inline', 'catalog-native-read', 'catalog-no-grounded'].includes(scenario.name);
     const steps = run.steps.filter(e => e.label === 'analyst' && e.type === 'node_completed');
     assert.equal(run.status, completed ? 'completed' : 'failed', run.error);
     assert.equal(run.steps.some(e => e.type === 'submitted_via_prose_adapter'), false);
@@ -393,7 +443,7 @@ try {
       assert.ok(!run.report.includes(ambiguousExcerpt));
       assert.equal(run.report.split(excerptHeading).length, 2);
       for (const { document, source } of scenario.inputs) {
-        if (scenario.name === 'retained-selected') assert.match(run.report, /No verbatim excerpts could be established/);
+        if (['retained-selected', 'catalog-no-grounded'].includes(scenario.name)) assert.match(run.report, /No verbatim excerpts could be established/);
         else assert.ok(run.report.includes(`Source: ${document} (SHA-256 ${digest(source)})\n\n> ${excerpt}`));
       }
       assert.deepEqual(run.checkpoints.filter(c => c.kind === 'gate').map(c => [c.title, c.status]), [[gateTitle, 'approved'], [gate2Title, 'approved']]);
@@ -406,7 +456,7 @@ try {
         db.close();
       }
     } else {
-      assert.equal(steps.length, scenario.name === 'foreign-selection' ? 1 : 0);
+      assert.equal(steps.length, ['foreign-selection', 'catalog-foreign'].includes(scenario.name) ? 1 : 0);
       const failedStage = ['unassociated-inventory', 'omitted-inventory', 'no-readable-documents'].includes(scenario.name) ? 'inventory' : 'analyst';
       assert.ok(run.steps.some(e => e.label === failedStage && e.type === 'node_failed'));
       assert.equal(scenario.gateTurns, 0);
@@ -416,6 +466,9 @@ try {
         'altered-source': /pin could not be verified/u,
         'altered-quote': /verbatim/u,
         'retained-rejected': /verbatim/u,
+        'catalog-foreign': /right kind from this analyst/u,
+        'catalog-drift': /pin could not be verified/u,
+        'catalog-unknown': /right kind from this analyst/u,
         'foreign-selection': /right kind from this analyst/u,
         'wrong-selection-kind': /right kind from this analyst/u,
         'altered-after-selection': /verbatim/u,

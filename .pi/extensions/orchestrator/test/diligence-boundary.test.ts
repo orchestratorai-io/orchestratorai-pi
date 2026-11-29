@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { registerDiligenceAnalyst } from "../diligence-analyst.ts";
 import {
-  bindInventory, completeHandoff, deliveredRead, INVENTORY_HEADER, InventoryCoverageError, rememberDelivery, resultProblem, selectExactText, validReadRange,
+  bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, INVENTORY_HEADER, InventoryCoverageError, rememberDelivery, resultProblem, selectExactText, validReadRange,
   type AnalystResult,
 } from "../diligence-boundary.ts";
 import { createSourceManifest, readPinnedSources, type Source } from "../follow-up-sources.ts";
@@ -125,6 +125,20 @@ test("exact selection copies a bounded literal or the entire unambiguous span be
   assert.equal(selectExactText(ambiguous, [{ start: 0, end: ambiguous.length }], { kind: "quote", start: "START", end: "END" }), undefined);
   const long = "A" + "x".repeat(159) + "B";
   assert.equal(selectExactText(long, [{ start: 0, end: long.length }], { kind: "party", start: "A", end: "B" }), undefined);
+});
+
+test("quote excerpts are stable for a delivered line and scoped to its run and source", () => {
+  const first = "Statement with a figure of $6,001. ";
+  const second = "Only the next line mentions a later payment.";
+  const text = first + "\n" + second + "\n" + "x".repeat(401);
+  const scope = ["run", doc, "digest"];
+  const firstPage = [...deliveredQuoteSpans(text, { start: 0, end: first.length }, scope)];
+  const all = [...deliveredQuoteSpans(text, { start: 0, end: text.length }, scope)];
+  assert.equal(firstPage.length, 1);
+  assert.deepEqual(firstPage, all.slice(0, 1));
+  assert.deepEqual(all.map(span => span.text), [first.trim(), second]);
+  assert.notEqual(all[0].selectionId, [...deliveredQuoteSpans(text, { start: 0, end: text.length }, ["other", doc, "digest"])][0].selectionId);
+  assert.notEqual(all[0].selectionId, [...deliveredQuoteSpans(text, { start: 0, end: text.length }, ["run", "other.md", "digest"])][0].selectionId);
 });
 
 test("analyst association is resolved through inventory and a changed snapshot blocks submission", t => {

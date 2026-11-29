@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { createHash } from "node:crypto";
 import type { Source } from "./follow-up-sources.ts";
 
 const HANDOFF_BYTES = 160 * 1024;
@@ -177,6 +178,40 @@ export function completeHandoff(inventory: ReturnType<typeof bindInventory>, fin
 type Range = { start: number; end: number };
 
 export type ExactSelection = { kind: "party" | "quote"; start: string; end?: string };
+
+const QUOTE_SPAN_MAX = 400;
+const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
+
+/** Partition verified lines into exact excerpts without splitting tokens at the size boundary. */
+export function* deliveredQuoteSpans(source: string, page: Range, scope: string[]) {
+  let lineStart = page.start;
+  for (const line of source.slice(page.start, page.end).split("\n")) {
+    for (const { segment, index } of sentences.segment(line)) {
+      const offset = lineStart + index;
+      let first = -1;
+      let last = -1;
+      for (const word of segment.matchAll(/\S+/gu)) {
+        const end = word.index + word[0].length;
+        if (first >= 0 && end - first > QUOTE_SPAN_MAX) {
+          yield quoteSpan(source, offset + first, offset + last, scope);
+          first = -1;
+        }
+        if (word[0].length > QUOTE_SPAN_MAX) continue;
+        if (first < 0) first = word.index;
+        last = end;
+      }
+      if (first >= 0) yield quoteSpan(source, offset + first, offset + last, scope);
+    }
+    lineStart += line.length + 1;
+  }
+}
+
+function quoteSpan(source: string, start: number, end: number, scope: string[]) {
+  const hex = createHash("sha256").update(JSON.stringify([...scope, start, end])).digest("hex");
+  const selectionId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  return { selectionId, text: source.slice(start, end) };
+}
+
 
 /** Copy one value from a verified delivered range. An anchor pair includes all intervening text. */
 export function selectExactText(source: string, pages: Range[], { kind, start, end }: ExactSelection): string | undefined {
