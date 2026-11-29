@@ -149,10 +149,11 @@ test("analyst association is resolved through inventory and a changed snapshot b
   fs.writeFileSync(file, "Financial results.\n");
   const manifest = createSourceManifest(root, { workflow: "due-diligence", params: { target: "room" } });
   let runId = "run";
+  let flowJson: string | null = null;
   const handlers = new Map<string, (event: any, ctx: any) => any>();
   const select = registerDiligenceAnalyst({ on: (event: string, cb: any) => handlers.set(event, cb) } as any, () => ({
     projectDir: root,
-    runForSession: () => ({ id: runId, workflow: "due-diligence", source_manifest_json: manifest }),
+    runForSession: () => ({ id: runId, workflow: "due-diligence", source_manifest_json: manifest, flow_json: flowJson }),
     latestStepOutput: () => JSON.stringify(inventory(doc)),
   }) as any);
   const ctx = { cwd: root, sessionManager: { getSessionFile: () => "child", getSessionDir: () => "run" } };
@@ -190,6 +191,24 @@ test("analyst association is resolved through inventory and a changed snapshot b
   start("Diligence boundary: analyst 0\nReview the source");
   assert.match(submitReference(selected.selectionId, "quote").decision.reason, /from this analyst/);
   assert.equal(submit(), undefined);
+  const distributedQuoteId = () => JSON.parse(start("Diligence boundary: analyst 0\nReview the source")
+    .message.content.split("\n").at(-1)).selectionId as string;
+  handlers.get("session_shutdown")!({}, ctx);
+  assert.match(distributedQuoteId(), /^[0-9a-f-]{36}$/u);
+  flowJson = JSON.stringify({ kind: "sequence", steps: [{ label: "analyse", body: { json: { properties: {
+    findings: { items: { properties: { quote: { anyOf: [{ properties: { selectionId: {
+      pattern: "^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|q[0-9a-f]{16})$",
+    } } }] } } } },
+  } } } }] });
+  handlers.get("session_shutdown")!({}, ctx);
+  const firstAlias = distributedQuoteId();
+  assert.match(firstAlias, /^q[0-9a-f]{16}$/u);
+  assert.deepEqual(submitReference(firstAlias, "quote"), { decision: undefined, result: direct });
+  handlers.get("session_shutdown")!({}, ctx);
+  const nextAlias = distributedQuoteId();
+  assert.notEqual(nextAlias, firstAlias);
+  assert.match(submitReference(firstAlias, "quote").decision.reason, /from this analyst/);
+  assert.deepEqual(submitReference(nextAlias, "quote"), { decision: undefined, result: direct });
   fs.writeFileSync(file, "Updated results.\n");
   assert.throws(search, /pin could not be verified/);
   assert.match(submit().reason, /pin could not be verified/);

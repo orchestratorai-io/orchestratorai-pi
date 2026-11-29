@@ -4,8 +4,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { readPinnedSources, type Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
 import {
-  bindInventory, canonicalInventoryPath, completeHandoff, deliveredQuoteSpans, deliveredRead, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
-  PIN_ERROR, rememberDelivery, resultProblem, selectExactText, validReadRange,
+  allowsShortQuoteIds, bindInventory, canonicalInventoryPath, completeHandoff, deliveredQuoteSpans, deliveredRead, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
+  PIN_ERROR, rememberDelivery, resultProblem, selectExactText, shortQuoteId, validReadRange,
   type AnalystResult, type ExactSelection,
 } from "./diligence-boundary.ts";
 
@@ -47,6 +47,7 @@ function runContext(ctx: ExtensionContext, db: RunStore) {
     id,
     project: db.projectDir,
     pinnedInventory,
+    flowJson: run.flow_json,
     sources,
     inventory,
     handoff: () => completeHandoff(inventory(), JSON.parse(db.latestStepOutput(id, "analyse", "findings") ?? "null")),
@@ -65,6 +66,8 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
   let pin: Source | undefined;
   let analystRun: string | undefined;
   const selections = new Map<string, { kind: SelectionKind; text: string }>();
+  const quoteAliases = new Map<string, string>();
+  let quoteAliasScope: string | undefined;
   let catalogEntries = 0;
   let catalogBytes = 0;
   let pages: { start: number; end: number }[] = [];
@@ -89,13 +92,16 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
     for (const { selectionId, text } of deliveredQuoteSpans(source.text, page, [analystRun, source.document, source.sha256])) {
       if (catalogEntries >= QUOTE_CATALOG_ENTRIES) break;
       if (selections.has(selectionId)) continue;
-      const entry = (content ? "\n" : "\n\n" + QUOTE_CATALOG_HEADER + "\n") + JSON.stringify({ selectionId, text });
+      const alias = quoteAliasScope && shortQuoteId(quoteAliasScope, selectionId);
+      const offeredId = alias && !quoteAliases.has(alias) ? alias : selectionId;
+      const entry = (content ? "\n" : "\n\n" + QUOTE_CATALOG_HEADER + "\n") + JSON.stringify({ selectionId: offeredId, text });
       const bytes = Buffer.byteLength(entry);
       if (catalogBytes + bytes > QUOTE_CATALOG_BYTES) break;
       content += entry;
       catalogBytes += bytes;
       catalogEntries++;
       selections.set(selectionId, { kind: "quote", text });
+      if (offeredId !== selectionId) quoteAliases.set(offeredId, selectionId);
     }
     return content;
   }
@@ -103,6 +109,8 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
   pi.on("session_shutdown", () => {
     stage = pin = handoff = gateResult = analystRun = undefined;
     selections.clear();
+    quoteAliases.clear();
+    quoteAliasScope = undefined;
     catalogEntries = catalogBytes = 0;
     index = -1;
     pages = [];
@@ -147,6 +155,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
     pin = inventory.sources[index];
     if (!pin) throw new Error(PIN_ERROR);
     analystRun = run.id;
+    quoteAliasScope = allowsShortQuoteIds(run.flowJson) ? randomUUID() : undefined;
     const { document, text, state, sha256 } = pin;
     let content = `Pinned source path: ${document}\nResult budget: ${inventory.perDocumentBytes} bytes.`;
     if (state !== "searched") {
@@ -249,7 +258,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
         const submitted = event.input.result as AnalystResult<EvidenceInput>;
         const resolve = (kind: SelectionKind, value: EvidenceInput) => {
           if (typeof value === "string") return value;
-          const selection = selections.get(value.selectionId);
+          const selection = selections.get(quoteAliases.get(value.selectionId) ?? value.selectionId);
           if (!selection || selection.kind !== kind) {
             throw new Error("Use a verified selection ID of the right kind from this analyst, or record the unresolved evidence in unsupported.");
           }
