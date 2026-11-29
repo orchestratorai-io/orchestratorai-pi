@@ -118,6 +118,31 @@ function quoteCatalog(messages, input) {
   assert.ok(rows.every(row => input.source.includes(row.text) && row.text.length <= 400));
   return rows;
 }
+function assertModelReferenceChoices(messages, tools, input) {
+  const schema = tools.find(tool => tool.function.name === submission).function.parameters.properties.result.properties;
+  const partyChoices = new Set();
+  const quoteChoices = new Set(quoteCatalog(messages, input).map(row => row.selectionId));
+  const selectorKinds = new Map(messages.flatMap(message => message.tool_calls ?? [])
+    .filter(call => call.function?.name === selection)
+    .map(call => [call.id, JSON.parse(call.function.arguments).kind]));
+  for (const message of messages.filter(message => message.role === 'tool')) {
+    const kind = selectorKinds.get(message.tool_call_id);
+    if (!kind) continue;
+    const content = toText(message.content);
+    const response = content.startsWith('{') ? JSON.parse(content) : null;
+    if (response?.status === 'exact') (kind === 'party' ? partyChoices : quoteChoices).add(response.selectionId);
+  }
+  const check = (field, choices, maxLength) => {
+    assert.ok(field.anyOf.some(branch => branch.type === 'string' && branch.maxLength === maxLength));
+    const reference = field.anyOf.find(branch => branch.properties?.selectionId);
+    if (!choices.size) assert.equal(reference, undefined);
+    else assert.deepEqual(new Set(reference?.properties.selectionId.enum), choices);
+  };
+  check(schema.parties.items.properties.name, partyChoices, 160);
+  check(schema.findings.items.properties.quote, quoteChoices, 450);
+  check(schema.missingMaterials.items.properties.quote, quoteChoices, 450);
+  assert.equal(schema.findings.items.properties.assessment.maxLength, 240);
+}
 const unsupportedOnly = ({ document }) => ({
   source: document, status: 'reviewed', parties: [], findings: [], missingMaterials: [],
   unsupported: [{ question: 'Which passage supports the finding?', reason: 'requires_review' }],
@@ -185,6 +210,7 @@ const server = createServer(async (req, res) => {
       const index = Number(/Diligence boundary: analyst (\d+)/u.exec(prompt)[1]);
       const input = scenario.inputs[index];
       const turn = ++input.turns - (scenario.initialAnalystTurns ?? 0);
+      assertModelReferenceChoices(messages, data.tools, input);
       assert.deepEqual(data.tools.map(tool => tool.function.name).sort(), [selection, submission, 'read']);
       if (turn === 1) {
         const schema = data.tools.find(tool => tool.function.name === submission).function.parameters.properties.result;
