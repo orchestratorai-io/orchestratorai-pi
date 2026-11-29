@@ -4,8 +4,8 @@ import { readPinnedSources, type Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
 import {
   bindInventory, canonicalInventoryPath, completeHandoff, deliveredRead, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
-  PIN_ERROR, rememberDelivery, resultProblem, validReadRange,
-  type AnalystResult,
+  PIN_ERROR, rememberDelivery, resultProblem, selectExactText, validReadRange,
+  type AnalystResult, type ExactSelection,
 } from "./diligence-boundary.ts";
 
 const RESULT_TOOL = "pi_agents_submit_result";
@@ -52,7 +52,7 @@ export function diligenceEvidenceRecord(ctx: ExtensionContext, db: RunStore) {
 }
 
 /** Validate the native inventory, analyst and handoff stages against the same room snapshot. */
-export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: string) => RunStore): void {
+export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: string) => RunStore) {
   let stage: Stage | undefined;
   let index = -1;
   let pin: Source | undefined;
@@ -221,4 +221,11 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
       return { block: true, reason: (error as Error).message };
     }
   });
+
+  return (selection: ExactSelection, ctx: ExtensionContext) => {
+    if (stage !== "analyst") throw new Error("Exact text selection is only available during pinned document analysis.");
+    const { source } = samePin(ctx);
+    const text = source.state === "searched" ? selectExactText(source.text, pages, selection) : undefined;
+    return text === undefined ? { status: "unsupported", reason: "requires_review" } : { status: "exact", text };
+  };
 }

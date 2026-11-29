@@ -146,7 +146,21 @@ export default function orchestrator(pi: any) {
     ollamaThinkingPayload(payload, ctx.model, pi.getThinkingLevel()));
   if (process.env.PI_AGENTS_DEPTH) {
     registerRequiredSource(pi);
-    registerDiligenceAnalyst(pi, openStore);
+    const selectExact = registerDiligenceAnalyst(pi, openStore);
+    pi.registerTool({
+      name: "diligence_select_exact",
+      label: "Select exact source text",
+      description: "Copy a case-sensitive, contiguous party name or quotation from the pinned text already supplied to this analyst. Record unavailable or ambiguous selections under unsupported.",
+      parameters: Type.Object({
+        kind: Type.Union([Type.Literal("party"), Type.Literal("quote")]),
+        start: Type.String({ minLength: 1, maxLength: 450, description: "Exact full text or exact opening anchor." }),
+        end: Type.Optional(Type.String({ minLength: 1, maxLength: 450, description: "Exact closing anchor after start. All intervening text is included." })),
+      }, { additionalProperties: false }),
+      async execute(_id, selection, _signal, _onUpdate, ctx) {
+        const result = selectExact(selection, ctx);
+        return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
+      },
+    });
     registerDiligenceEvidence(pi, (ctx) => diligenceEvidenceRecord(ctx, openStore(ctx.cwd)));
     registerDealMemoResult(pi, (session) => rt.store?.recordAdaptedSubmission(session));
     registerSourcePassages(pi, openStore);

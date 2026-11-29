@@ -84,6 +84,10 @@ sandbox-exec -f "$scratch/mock.sb" node scripts/legal-benchmark/analyst-rpc.mjs 
 
 To replay a saved synthetic prose-only turn, add a private JSON file as the last argument.
 Its `source` and `prose` fields contain the original document and assistant response.
+To add the retained OAI-06 P&L rejection and exact-selection controls, pass a fourth
+argument containing a private JSON file with the original `source` and rejected
+`result` object. Pass `-` in the prose replay position to run only the P&L controls
+and the built-in scenarios.
 
 ## Replay
 

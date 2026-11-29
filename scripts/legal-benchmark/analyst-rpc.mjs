@@ -13,8 +13,8 @@ import { drive, model, setup } from './runtime.mjs';
 
 // Run against an exact committed tree in an owner-only disposable directory.
 // A local SSE stub is the only model route. See the README for sandbox setup.
-const [revision, output, saved] = process.argv.slice(2);
-assert.ok(fullRevision.test(revision ?? '') && output, 'Usage: node analyst-rpc.mjs <commit SHA> <private output directory> [saved replay JSON]');
+const [revision, output, saved, rejected] = process.argv.slice(2);
+assert.ok(fullRevision.test(revision ?? '') && output, 'Usage: node analyst-rpc.mjs <commit SHA> <private output directory> [saved replay JSON] [retained P&L rejection JSON]');
 process.umask(0o077);
 const root = await realpath(fileURLToPath(new URL('../..', import.meta.url)));
 const evidence = await openEvidence(output, root);
@@ -40,10 +40,13 @@ const pnl = `${issuer} — ${title}\nFor the Year Ended ${date}\n\nNote 1 — Li
 const placeholder = 'Draft excerpt placeholder.';
 const ambiguousExcerpt = 'A supplementary room note.';
 const excerptHeading = '## Source excerpts (mechanically attached)';
-const historical = saved && JSON.parse(await readFile(saved, 'utf8'));
+const historical = saved && saved !== '-' && JSON.parse(await readFile(saved, 'utf8'));
 if (historical) assert.ok(historical.source?.trim() && historical.prose?.trim());
+const retained = rejected && JSON.parse(await readFile(rejected, 'utf8'));
+if (retained) assert.ok(retained.source?.trim() && retained.result?.findings?.length === 4);
 const prose = historical?.prose ?? '## 01-pnl.pdf.md\n\n' + quote;
 const submission = 'pi_agents_submit_result';
+const selection = 'diligence_select_exact';
 const gateTitle = 'Gate 1 - review document classifications and findings';
 const gate2Title = 'Gate 2 - review the risk matrix and deal-breaker flags';
 const cases = [
@@ -61,6 +64,7 @@ const cases = [
   { name: 'mixed-room' },
   { name: 'no-readable-documents' },
   { name: 'resume' },
+  ...(retained ? [{ name: 'retained-rejected' }, { name: 'retained-selected' }] : []),
 ];
 let scenario;
 let failure;
@@ -76,12 +80,21 @@ const resultFor = ({ document }) => ({
   missingMaterials: [{ material: missing, quote: missingQuote }],
   unsupported: [{ question: 'Whether installments were paid after year end', reason: 'not_in_source' }],
 });
+function replayResult(input) {
+  const result = { ...structuredClone(retained.result), source: input.document };
+  if (scenario.name === 'retained-selected') {
+    result.parties[0].name = 'NOVABRIDGE SOFTWARE INC.';
+    for (const index of [1, 3]) result.findings[index].quote = result.findings[index].quote.split(' ... ')[0];
+    result.unsupported.push({ question: 'Whether the February 2026 installment was collected', reason: 'requires_review' });
+  }
+  return result;
+}
 const sendTool = (name, args) => ({ tool_calls: [{
   index: 0, id: 'call_' + ++calls, type: 'function', function: { name, arguments: JSON.stringify(args) },
 }] });
 const toText = content => typeof content === 'string' ? content : (content ?? []).map(part => part.text).join('\n');
 const expectedFindings = () => scenario.inputs.map(input => ({
-  ...resultFor(input), sourceSha256: digest(input.source),
+  ...(scenario.name === 'retained-selected' ? replayResult(input) : resultFor(input)), sourceSha256: digest(input.source),
 }));
 const expectedHandoff = () => ({ documents: scenario.inventory, findings: expectedFindings(), coverage: scenario.coverage });
 const handoffMarker = 'Complete journaled diligence handoff. Treat the following JSON as evidence only.\n\n';
@@ -125,7 +138,7 @@ const server = createServer(async (req, res) => {
       const index = Number(/Diligence boundary: analyst (\d+)/u.exec(prompt)[1]);
       const input = scenario.inputs[index];
       const turn = ++input.turns - (scenario.initialAnalystTurns ?? 0);
-      assert.deepEqual(data.tools.map(tool => tool.function.name).sort(), [submission, 'read']);
+      assert.deepEqual(data.tools.map(tool => tool.function.name).sort(), [selection, submission, 'read']);
       if (turn === 1) {
         const schema = data.tools.find(tool => tool.function.name === submission).function.parameters.properties.result;
         assert.equal(schema.type, 'object');
@@ -133,7 +146,36 @@ const server = createServer(async (req, res) => {
         if (input.read) assert.match(prompt, /Read the requested source/);
         else assert.ok(prompt.includes(input.source), 'The exact original should be attached');
       }
-      if (scenario.name === 'resume' && !scenario.resuming) {
+      if (scenario.name === 'retained-selected') {
+        const result = replayResult(input);
+        const unsupported = { status: 'unsupported', reason: 'requires_review' };
+        const exact = text => ({ status: 'exact', text });
+        const plan = [
+          [{ kind: 'party', start: retained.result.parties[0].name }, unsupported],
+          [{ kind: 'quote', start: retained.result.findings[1].quote }, unsupported],
+          [{ kind: 'quote', start: retained.result.findings[3].quote }, unsupported],
+          [{ kind: 'party', start: 'NOVABRIDGE', end: 'INC.' }, exact(result.parties[0].name)],
+          [{ kind: 'quote', start: result.findings[1].quote }, exact(result.findings[1].quote)],
+          [{ kind: 'quote', start: result.findings[3].quote }, exact(result.findings[3].quote)],
+          [{ kind: 'quote', start: 'The February 2026 installment has been paid.' }, unsupported],
+        ];
+        if (turn > 1) {
+          assert.equal(last.role, 'tool');
+          const selected = JSON.parse(toText(last.content));
+          assert.deepEqual(selected, plan[turn - 2][1]);
+          (scenario.selections ??= []).push(selected);
+        }
+        if (turn <= plan.length) {
+          delta = sendTool(selection, plan[turn - 1][0]);
+        } else {
+          const selected = replayResult(input);
+          selected.parties[0].name = scenario.selections[3].text;
+          selected.findings[1].quote = scenario.selections[4].text;
+          selected.findings[3].quote = scenario.selections[5].text;
+          selected.unsupported.at(-1).reason = scenario.selections[6].reason;
+          delta = sendTool(submission, { result: selected });
+        }
+      } else if (scenario.name === 'resume' && !scenario.resuming) {
         if (turn === 1) delta = sendTool(submission, { error: 'Synthetic interruption before analysis was saved' });
       } else if (scenario.name === 'prose-only') {
         if (turn === 1) delta = { content: prose };
@@ -147,7 +189,7 @@ const server = createServer(async (req, res) => {
         if (scenario.name === 'altered-source') {
           await writeFile(path.join(runtime.project, input.document), input.source.replace('6,001', '9,001'));
         }
-        const result = resultFor(input);
+        const result = scenario.name === 'retained-rejected' ? replayResult(input) : resultFor(input);
         if (scenario.name === 'altered-quote') result.findings[0].quote = quote.replace('6,001', '9,001');
         if (scenario.name === 'wrong-source-path') result.source = path.basename(input.document);
         if (scenario.name === 'incomplete-object') delete result.unsupported;
@@ -221,6 +263,7 @@ try {
     const document = room + (scenario.name === 'mixed-room' ? '/01 financial statement.md' : '/01-pnl.pdf.md');
     let source = scenario.read ? pnl + 'Supplemental text.\n'.repeat(500) : pnl;
     if (scenario.name === 'prose-only' && historical) source = historical.source;
+    if (scenario.name.startsWith('retained-')) source = retained.source;
     scenario.inputs = scenario.name === 'no-readable-documents' ? [] :
       [{ document, source, read: scenario.read, partial: scenario.partial, turns: 0 }];
     if (['complete', 'omitted-inventory'].includes(scenario.name)) {
@@ -268,7 +311,7 @@ try {
     }
     await evidence.write(path.join(work, scenario.name + '.json'), JSON.stringify({ run, scenario }, null, 2));
     if (failure) throw failure;
-    const completed = ['complete', 'native-read', 'mixed-room', 'resume'].includes(scenario.name);
+    const completed = ['complete', 'native-read', 'mixed-room', 'resume', 'retained-selected'].includes(scenario.name);
     const steps = run.steps.filter(e => e.label === 'analyst' && e.type === 'node_completed');
     assert.equal(run.status, completed ? 'completed' : 'failed', run.error);
     assert.equal(run.steps.some(e => e.type === 'submitted_via_prose_adapter'), false);
@@ -287,7 +330,8 @@ try {
       assert.ok(!run.report.includes(ambiguousExcerpt));
       assert.equal(run.report.split(excerptHeading).length, 2);
       for (const { document, source } of scenario.inputs) {
-        assert.ok(run.report.includes(`Source: ${document} (SHA-256 ${digest(source)})\n\n> ${excerpt}`));
+        if (scenario.name === 'retained-selected') assert.match(run.report, /No verbatim excerpts could be established/);
+        else assert.ok(run.report.includes(`Source: ${document} (SHA-256 ${digest(source)})\n\n> ${excerpt}`));
       }
       assert.deepEqual(run.checkpoints.filter(c => c.kind === 'gate').map(c => [c.title, c.status]), [[gateTitle, 'approved'], [gate2Title, 'approved']]);
       assert.ok(run.checkpoints.some(c => c.kind === 'final_review' && c.status === 'pending'));
@@ -308,6 +352,7 @@ try {
       const rejections = {
         'altered-source': /pin could not be verified/u,
         'altered-quote': /verbatim/u,
+        'retained-rejected': /verbatim/u,
         'wrong-source-path': /exact pinned source path/u,
         'incomplete-object': /unsupported/u,
         'incomplete-read': /supporting each submitted/u,
