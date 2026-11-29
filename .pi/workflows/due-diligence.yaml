@@ -90,8 +90,10 @@ flow:
           owns each consent right or remedy.
           CLOSED RECORD: aim for 350 words and use only this document. Do not add outside law, regulatory
           history/dates, fine caps, market practice, assumed documents, or arithmetic not printed in the source.
-          For Privacy Shield say only `the DPA relies on Privacy Shield; no SCCs are attached; [VERIFY] legal effect`.
-          Never mention invalidity, CJEU, Schrems, 2020, elapsed non-compliance, or fine amounts. List a missing
+          Include a privacy finding only if this document provides evidence for it. Do not infer the
+          existence of a data-processing agreement, a transfer mechanism, or missing attachments.
+          For source locators, copy the printed page, section, or note label if available. Otherwise give
+          the exact path with a short verbatim passage. List a missing
           material only if this document references it as absent; otherwise label the request `Recommendation:`.
 
           Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
@@ -143,6 +145,8 @@ flow:
         and conditional consequence. Reference risk IDs from the other sections instead of repeating
         the evidence or recommendations. Preserve exact source facts and conditional language; prefix
         every inference with `Assessment:` and every proposed action with `Recommendation:`.
+        Carry forward only source locators actually supplied by the analysts. Never use a finding
+        category or a report heading as a source locator.
         This is a closed-record synthesis: do not add outside law, regulatory history, fine caps, legal-validity
         conclusions, or market practice. Use `[VERIFY]` when the supplied findings do not establish a conclusion.
 
@@ -194,10 +198,9 @@ flow:
         language, and label every inference `Assessment:` and proposed action `Recommendation:`.
         Do not add outside law, regulatory history, fine caps, legal-validity conclusions, or market practice;
         keep unsupported legal conclusions marked `[VERIFY]`.
-        For Privacy Shield, state only that the DPA relies on it and no SCCs are attached, then `[VERIFY] legal effect`;
-        omit invalidity, CJEU, Schrems, 2020, elapsed non-compliance, and fine amounts even if the matrix added them.
-        FINAL SANITIZATION IS REQUIRED: replace every claim that Privacy Shield is invalid/non-compliant with the
-        record-only wording above. List a missing material only when the matrix ties it to a source reference;
+        Include privacy facts only when the matrix traces them to a source. Copy actual source
+        locators from the matrix when available, or cite the exact path. List a missing material
+        only when the matrix ties it to a source reference;
         prefix inferred document requests `Recommendation:` and never invent their title, date, meeting, or existence.
         CHECKLIST CALIBRATION: include substantive risks only, never gate status or skipped-decision text. Litigation,
         IP title, regulatory, financing, consent, and price/escrow items must be HIGH or MEDIUM, never LOW. LOW is

@@ -23,7 +23,7 @@ Referenced but not present in the room, and why each matters.
 Preserve severity from the per-document findings unless reading across documents changes it - if it does, say so explicitly.
 Keep every row traceable to exact source paths. Do not invent or extrapolate dates, amounts, percentages, deadlines, breach sequences, remedies, transaction structure, or legal consequences. Preserve conditional language and distinguish a document term from your `Assessment:` or `Recommendation:`. Do not perform unsupported arithmetic. Stay under 1,500 words. State a risk’s source and terms once and cross-reference its ID where needed.
 Use only the supplied findings: do not add outside law, regulatory history, fine caps, legal-validity conclusions, or market practice. If the record does not establish a legal conclusion, use `[VERIFY]` rather than supplying it from memory.
-For Privacy Shield, report only the record facts that the DPA relies on it and no SCCs are attached, followed by `[VERIFY] legal effect`; omit invalidity, CJEU, Schrems, 2020, elapsed non-compliance, and fine amounts.
+For data transfers, carry forward the stated mechanism and any separately documented missing attachment only when the findings give source evidence for each. Keep legal effect marked `[VERIFY]`.
 List a missing material only when a supplied document actually references it as absent. Put inferred diligence requests under `Recommendation:` and do not give them assumed titles, dates, meetings, authors, or existence.
 
 

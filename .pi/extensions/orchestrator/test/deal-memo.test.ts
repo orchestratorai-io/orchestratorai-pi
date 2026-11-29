@@ -134,6 +134,20 @@ test("Deal Memo binds the selected input to one completed export, including acro
   }
   assert.ok(start("Deal Memo handoff: intake memo-a").message.content.endsWith(input + "\n\nEnd of pinned source."));
   assert.ok(start("Deal Memo handoff: intake ").message.content.includes("Pinned primary source from memo-a.md"));
+  const single = db.getRun("parent-b")!.result_markdown!;
+  memo("memo-b", "parent-b", single);
+  const audited = start("Deal Memo handoff: intake memo-b").message.content;
+  assert.match(audited, /Pinned original from independent\.md \(SHA-256 [a-f0-9]{64}\)\./);
+  assert.ok(audited.endsWith("> Another parent’s excerpt.\n\n\nEnd of pinned original."));
+  assert.doesNotMatch(audited, /First excerpt/);
+  assert.equal(start("Deal Memo handoff: section memo-b"), undefined);
+
+  writeFileSync(path.join(cwd, "long.md"), "x".repeat(32 * 1024 + 1));
+  parent("parent-long", "long.md", otherDraft);
+  memo("memo-long", "parent-long", single);
+  assert.doesNotMatch(start("Deal Memo handoff: intake memo-long").message.content, /Pinned original/);
+
+  db.appendEvent({ runId: row.id, type: "node_session", summary: "Session", detail: session });
   db.markStarted(row.id, "native-run");
   const nativeContext = { cwd, sessionManager: {
     getSessionFile: () => undefined, getSessionDir: () => path.join(cwd, "pi-agents", "native-run"),
@@ -171,6 +185,7 @@ test("Deal Memo binds the selected input to one completed export, including acro
   assert.equal(db.verifyDealMemoHandoff(row).parent?.id, "parent-a");
 
   const standalone = memo("manual", "", "# Report\n\n## Verified source passages\n\n> Unverified.");
+  assert.doesNotMatch(start("Deal Memo handoff: intake manual").message.content, /Pinned original/);
   start("Deal Memo handoff: report manual");
   assert.match(submit("# Memo").result, /Source gap/);
   assert.equal(db.verifyDealMemoHandoff(standalone).parent, undefined);
@@ -178,6 +193,9 @@ test("Deal Memo binds the selected input to one completed export, including acro
   start("Deal Memo handoff: synthesis manual");
   assert.match(submit("# Memo").result, /Source gap/);
   assert.throws(() => db.diligenceSourceContext(db.getRun("parent-a")!), /pinned parent diligence sources changed/);
+  const changed = memo("memo-drift", "parent-b", single);
+  writeFileSync(path.join(cwd, "independent.md"), "> Changed after the parent completed.\n");
+  assert.throws(() => start(`Deal Memo handoff: intake ${changed.id}`), /pinned parent diligence sources changed/);
 
   // A swap after the last delegated stage cannot publish a final review.
   const terminal = memo("terminal", "parent-b", otherInput);
