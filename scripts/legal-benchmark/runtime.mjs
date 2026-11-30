@@ -1,12 +1,12 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { readFile, realpath, writeFile } from 'node:fs/promises';
+import { readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { git, save } from './interop.mjs';
+import { git, maxBuffer, save } from './interop.mjs';
 
 const ollama = 'http://127.0.0.1:11434';
 export const model = 'qwen3.6:35b-mlx';
@@ -21,13 +21,25 @@ const allowedGates = {
   'deal-memo': ['Deal memo ready for partner review'],
 };
 
+// Write the archive to a private file rather than a child-process buffer, so
+// the size of the committed .pi tree never matters. The file is always removed.
+export async function extractTree(root, revision, work, project) {
+  const archive = path.join(work, `pi-${randomUUID()}.tar`);
+  try {
+    git(root, ['archive', `--output=${archive}`, revision, '.pi']);
+    execFileSync('tar', ['-xf', archive], { cwd: project, maxBuffer });
+  } finally {
+    await rm(archive, { force: true });
+  }
+}
+
 export async function setup(root, revision, evidence, work, { inlineSourceBytes, memoThinkingOff }) {
   const project = path.join(work, 'project');
   const agent = path.join(work, 'agent');
   await evidence.createDirectory(project);
   await evidence.createDirectory(agent);
   await evidence.createDirectory(path.join(project, 'data'));
-  execFileSync('tar', ['-xf', '-'], { cwd: project, input: git(root, ['archive', revision, '.pi']) });
+  await extractTree(root, revision, work, project);
   if (inlineSourceBytes) {
     // The native source hook already inlines smaller files. Opt in to the
     // same full-text attachment for the one verified benchmark term sheet.
@@ -59,7 +71,7 @@ export async function setup(root, revision, evidence, work, { inlineSourceBytes,
       parts[1].replaceAll('profile: deal-memo-drafter', `profile: ${sectionProfile}`));
   }
   const runtimeDir = path.join(project, '.pi/runtime');
-  execFileSync(path.join(runtimeDir, 'install'), ['--offline'], { cwd: project, env: npmEnv });
+  execFileSync(path.join(runtimeDir, 'install'), ['--offline'], { cwd: project, env: npmEnv, maxBuffer });
   const packageDir = path.join(runtimeDir, 'agents');
   // pi-agents 0.21 hardcodes delegated sessions under the OS home even
   // when Pi has an isolated agent directory. Redirect that one path in

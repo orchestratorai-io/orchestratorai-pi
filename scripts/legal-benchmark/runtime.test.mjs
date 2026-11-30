@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -46,4 +48,38 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   assert.equal(result.journal_status, 'completed');
   assert.equal(result.report, 'Synthetic report');
   assert.equal(result.error, null);
+});
+
+test('a committed .pi tree larger than the default child-process buffer installs intact', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'pi-archive-fixture-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo');
+  const work = path.join(root, 'work');
+  const project = path.join(work, 'project');
+  await mkdir(path.join(repo, '.pi/extensions'), { recursive: true });
+  await mkdir(project, { recursive: true });
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'user.name', 'Synthetic fixture');
+  git('config', 'commit.gpgsign', 'false');
+  const large = randomBytes(3 * 1024 * 1024);
+  await writeFile(path.join(repo, '.pi/extensions/large.bin'), large);
+  await writeFile(path.join(repo, '.pi/settings.json'), '{}\n');
+  await writeFile(path.join(repo, 'outside.txt'), 'not part of the archive\n');
+  git('add', '.');
+  git('commit', '-qm', 'Synthetic .pi tree');
+  const revision = git('rev-parse', 'HEAD');
+  // The fixture must exceed the buffer that used to fail with ENOBUFS.
+  assert.throws(() => execFileSync('git', ['archive', revision, '.pi'], { cwd: repo }), { code: 'ENOBUFS' });
+
+  const { extractTree } = await import('./runtime.mjs');
+  await extractTree(repo, revision, work, project);
+  assert.deepEqual(await readFile(path.join(project, '.pi/extensions/large.bin')), large);
+  assert.equal(await readFile(path.join(project, '.pi/settings.json'), 'utf8'), '{}\n');
+  assert.deepEqual(await readdir(project), ['.pi']);
+  assert.deepEqual(await readdir(work), ['project']);
+
+  await assert.rejects(extractTree(repo, '0'.repeat(40), work, project));
+  assert.deepEqual(await readdir(work), ['project']);
 });
