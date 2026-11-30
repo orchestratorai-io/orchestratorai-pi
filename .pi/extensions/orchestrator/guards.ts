@@ -61,32 +61,60 @@ export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[
 }
 
 const WORD = /[\p{L}\p{N}]/u;
-const HYPHEN = /[-\u2010\u2011]/u;
-/** Whether `text[at]` continues the word that ends at `text[from]` (letters, digits, or a hyphen between them). */
-function continuesWord(text: string, from: number, at: number): boolean {
-  const ch = text[at];
-  if (ch === undefined || !WORD.test(text[from] ?? "")) return false;
-  if (WORD.test(ch)) return true;
-  const next = text[at + (at > from ? 1 : -1)];
-  return HYPHEN.test(ch) && next !== undefined && WORD.test(next);
+const LETTER = /\p{L}/u;
+const DIGIT = /\p{N}/u;
+const HYPHEN = /[-‐‑]/u;
+const APOSTROPHE = /['’]/u;
+const NUMBER_SEPARATOR = /[.,/]/u;
+const test = (pattern: RegExp, ch: string | undefined) => ch !== undefined && pattern.test(ch);
+
+/**
+ * Whether `joiner` holds `left` and `right` together as one word: a hyphen between letters or
+ * digits ("non-exclusive", "2026-01-15"), an apostrophe between letters ("can't", "Company’s"),
+ * or a separator between digits ("18.5", "1,000,000", "01/15").
+ */
+function joins(left: string | undefined, joiner: string | undefined, right: string | undefined): boolean {
+  if (test(HYPHEN, joiner)) return test(WORD, left) && test(WORD, right);
+  if (test(APOSTROPHE, joiner)) return test(LETTER, left) && test(LETTER, right);
+  if (test(NUMBER_SEPARATOR, joiner)) return test(DIGIT, left) && test(DIGIT, right);
+  return false;
 }
 
 /**
- * The first exact occurrence of a proposed quotation in one source that starts and ends on
- * whole words. No whitespace or Unicode folding. A hyphenated compound is one word, so
- * "exclusive licence" is not found in "non-exclusive licence", nor "reasonably withheld"
- * in "unreasonably withheld".
+ * Whether the quotation edge at `edge` runs on into the source character at `outside`
+ * (`outside` is `edge - 1` at the start, `edge + 1` at the end): the edge sits inside a longer
+ * word, number, contraction or compound rather than on its boundary. A quotation that begins or
+ * ends on a dangling joiner ("-exclusive", ".5%", ",000") continues the word it was cut from.
  */
-export function locateVerbatimQuote(source: string, quote: string): { start: number; end: number } | undefined {
+function continuesWord(text: string, edge: number, outside: number): boolean {
+  const step = outside - edge;
+  const inner = text[edge], outer = text[outside];
+  if (test(WORD, inner) && test(WORD, outer)) return true;
+  if (test(WORD, inner) && joins(inner, outer, text[outside + step])) return true;
+  return joins(outer, inner, text[edge - step]);
+}
+
+/**
+ * The first exact occurrence of a proposed quotation in one source, at or after `fromIndex`,
+ * that starts and ends on whole words. No whitespace or Unicode folding. Hyphenated compounds,
+ * formatted numbers and contractions are whole words, so "exclusive licence" is not found in
+ * "non-exclusive licence", "reasonably withheld" in "unreasonably withheld", "5% per annum" in
+ * "18.5% per annum", nor "that Buyer can" in "that Buyer can't".
+ */
+export function locateVerbatimQuote(source: string, quote: string, fromIndex = 0): { start: number; end: number } | undefined {
   if (!quote.trim()) return;
-  for (let start = source.indexOf(quote); start >= 0; start = source.indexOf(quote, start + 1)) {
+  for (let start = source.indexOf(quote, fromIndex); start >= 0; start = source.indexOf(quote, start + 1)) {
     const end = start + quote.length;
     if (!continuesWord(source, start, start - 1) && !continuesWord(source, end - 1, end)) return { start, end };
   }
 }
 
-/** Letter-or-digit runs: the words a quotation carries. */
-export const quoteWords = (quote: string) => quote.match(/[\p{L}\p{N}]+/gu) ?? [];
+/**
+ * The words a quotation carries, on the same boundaries `locateVerbatimQuote` matches:
+ * "$1,000,000", "2026-01-15" and "change-of-control" are one word each, "Company's consent" two.
+ */
+export const quoteWords = (quote: string) =>
+  quote.match(/[\p{L}\p{N}]+(?:(?:[-‐‑]|(?<=\p{L})['’](?=\p{L})|(?<=\p{N})[.,/](?=\p{N}))[\p{L}\p{N}]+)*/gu) ?? [];
 
 /** The direct quotations in a claim that cannot be verified in its cited evidence. */
 export function unsupportedQuotes(claim: string, record: Doc[]): string[] {
@@ -587,11 +615,6 @@ function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Do
       continue;
     }
     const quote = match[2] ?? match[3];
-    // A word or two is found almost anywhere and shows nothing about the item.
-    if (quoteWords(quote).length < MIN_QUOTE_WORDS) {
-      items.push({ item, decision: "review", reason: `quotation is too short to show support; quote at least ${MIN_QUOTE_WORDS} words of the clause` });
-      continue;
-    }
     // Context-only appendices are never eligible, even in a selected source file.
     const eligible = markdownLines(named[0].text).filter(({ inContext }) => !inContext);
     if (!eligible.some(({ raw }) => locateVerbatimQuote(raw, quote))) {
@@ -600,6 +623,12 @@ function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Do
       items.push({ item, decision: "block", reason: partial
         ? "quotation appears in the named source only inside longer words, which can reverse its meaning"
         : "quotation is absent verbatim from the named source outside context-only excerpts" });
+      continue;
+    }
+    // A word or two is found almost anywhere and shows nothing about the item. Checked only
+    // once the wording is proven verbatim, so a short fabricated or partial-word quotation blocks.
+    if (quoteWords(quote).length < MIN_QUOTE_WORDS) {
+      items.push({ item, decision: "review", reason: `quotation is too short to show support; quote at least ${MIN_QUOTE_WORDS} words of the clause` });
       continue;
     }
     // A verbatim quotation of the wrong term is still the wrong term: the item's

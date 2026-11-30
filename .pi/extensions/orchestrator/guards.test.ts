@@ -12,7 +12,7 @@ import { loadRubricDir } from "./decisions/node.ts";
 import {
   datesIn, missingDates, splitSentences, extractClaims, extractFindings, selectSections, pickRecord, loadDocs,
   mentions, mentionedUnder, guardBlock, validateSpec, fill, citationGuard, severityGuard, privilegeGuard, signalGuard,
-  coachingGuard, runGuards, locateVerbatimQuote, unsupportedQuotes, type Doc,
+  coachingGuard, runGuards, locateVerbatimQuote, quoteWords, unsupportedQuotes, type Doc,
 } from "./guards.ts";
 
 const projectDir = path.resolve(import.meta.dirname, "..", "..", "..");
@@ -213,6 +213,52 @@ test("quotations match whole words, so a fragment of a longer word cannot revers
   assert.deepEqual(unsupportedQuotes('The licence is "non-exclusive licence for a".', [{ name: "a", text: clause }]), []);
 });
 
+test("numbers, contractions, possessives and hyphenated words are whole words of a quotation", () => {
+  const clause = "Interest accrues at 18.5% per annum. Liability is capped at $1,000,000 in total. " +
+    "The Seller warrants that Buyer can't assign without the Company\u2019s consent. " +
+    "The Licensee receives a non-exclusive licence to the Platform, and a non\u2011exclusive one to the Tools. Closing is 2026-01-15.";
+  for (const [quote, found] of [
+    ["5% per annum", false],
+    [".5% per annum", false],
+    ["8.5% per annum", false],
+    ["Interest accrues at 18.", false],
+    ["capped at $1", false],
+    ["capped at $1,000", false],
+    [",000 in total", false],
+    ["000 in total", false],
+    ["that Buyer can", false],
+    ["t assign without", false],
+    ["without the Company", false],
+    ["-exclusive licence to the Platform", false],
+    ["exclusive licence to the Platform", false],
+    ["exclusive one to the Tools", false],
+    ["Closing is 2026-01", false],
+    ["01-15.", false],
+    ["at 18.5% per annum", true],
+    ["capped at $1,000,000 in total", true],
+    ["$1,000,000 in total", true],
+    ["that Buyer can't assign", true],
+    ["without the Company\u2019s consent", true],
+    ["a non-exclusive licence to the Platform", true],
+    ["Closing is 2026-01-15.", true],
+  ] as const) assert.equal(!!locateVerbatimQuote(clause, quote), found, quote);
+  // A quotation ending on a full stop or comma before a space is still whole.
+  assert.ok(locateVerbatimQuote("Interest is 5. Fees, if any, are due.", "Interest is 5."));
+  assert.ok(locateVerbatimQuote("Fees, if any, are due.", "Fees, if any,"));
+  // fromIndex skips earlier occurrences and still enforces whole words.
+  const twice = "a non-exclusive licence to use; an exclusive licence to use";
+  assert.deepEqual(locateVerbatimQuote(twice, "exclusive licence to use"), { start: 35, end: 59 });
+  assert.equal(locateVerbatimQuote("an exclusive licence to use; a non-exclusive licence to use", "exclusive licence to use", 4), undefined);
+});
+
+test("quoteWords counts compounds, formatted numbers and possessives as single words", () => {
+  for (const [quote, count] of [
+    ["$1,000,000", 1], ["2026-01-15", 1], ["change-of-control", 1], ["Company's consent", 2],
+    ["Company\u2019s consent", 2], ["can't assign", 2], ["18.5% per annum", 3], ["01/15/2026", 1],
+    ["the parties' consent", 3], ["Fees, if any, are due.", 5], ["non\u2011exclusive licence", 2],
+  ] as const) assert.equal(quoteWords(quote).length, count, quote);
+});
+
 test("checklist quotations must be at least three whole words of the named source", async () => {
   const licence = { name: "room/03-licence.pdf.md", text: [
     "# Licence agreement",
@@ -230,6 +276,12 @@ test("checklist quotations must be at least three whole words of the named sourc
     ["The licence is exclusive; confirm field-of-use limits.", "Licensee", "review", short],
     ["The licence is exclusive; confirm field-of-use limits.", "non-exclusive", "review", short],
     ["Assignment needs consent.", "Consent to", "review", short],
+    // Too short to support an item, but fabricated or partial-word wording still blocks first.
+    ["Liquidated damages apply on delay.", "liquidated damages", "block", "quotation is absent verbatim from the named source outside context-only excerpts"],
+    ["The licence is exclusive; confirm field-of-use limits.", "exclusive licence", "block", partial],
+    ["The licensor may refuse consent to assignment at will.", "reasonably withheld", "block", partial],
+    ["The licence is exclusive; confirm field-of-use limits.", "-exclusive licence", "block", partial],
+    ["The licence is non-exclusive; confirm the scope.", "non-exclusive licence", "review", short],
     ["Assignment needs consent.", "exclusive licence to the Licensor", "block", "quotation is absent verbatim from the named source outside context-only excerpts"],
     ["Consent to assignment cannot be unreasonably withheld.", "shall not be unreasonably withheld", "pass", "quotation is verbatim in the named source"],
     ["The licence is non-exclusive; confirm the scope.", "a non-exclusive licence", "pass", "quotation is verbatim in the named source"],
