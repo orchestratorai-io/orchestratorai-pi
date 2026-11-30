@@ -1,7 +1,7 @@
 import type { Question, SystemOneRequest, SystemOneResponse } from "./types.ts";
 
 export interface DecisionClientOptions {
-  /** e.g. http://gg-macstudio:11434. Defaults to DECISION_BASE_URL. */
+  /** e.g. http://studio.local:11434. Defaults to DECISION_BASE_URL. */
   baseUrl?: string;
   /** clef or clef-flash. Defaults to DECISION_MODEL, then clef. */
   model?: string;
@@ -48,7 +48,7 @@ export class DecisionClient {
   constructor(options: DecisionClientOptions = {}) {
     const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
     const baseUrl = options.baseUrl ?? env.DECISION_BASE_URL;
-    if (!baseUrl) throw new DecisionError("DECISION_BASE_URL is not set: point it at Ollama on the Mac Studio, e.g. http://gg-macstudio:11434");
+    if (!baseUrl) throw new DecisionError("DECISION_BASE_URL is not set: point it at Ollama on the Mac Studio, e.g. http://studio.local:11434");
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.model = options.model || env.DECISION_MODEL || DEFAULT_DECISION_MODEL;
     this.apiKey = options.apiKey ?? env.DECISION_API_KEY ?? "";

@@ -180,7 +180,7 @@ There is no workflow row, no New run button and no Start button, because there
 is no project to show. What the live window actually said:
 
 ```
-Could not open data/orchestrator.sqlite in /Users/golfergeek/projects/orchestratorai/orchestratorai-pi
+Could not open data/orchestrator.sqlite in <repo>
 0 of 0 runs
 Pi has not trusted this project yet
 Not installed yet — No .pi/workflows/contract-review.yaml in this project
@@ -201,7 +201,7 @@ in an `.app` bundle signed the same three ways:
 |---|---|---|
 | ad-hoc, no hardened runtime | yes | **ok** — `0.85.1` |
 | hardened runtime, no entitlements | yes | **ok** — `0.85.1` |
-| hardened runtime + App Sandbox | **no** | **fails** — `NSCocoaErrorDomain Code=4 "The file "cli.js" doesn't exist." NSFilePath=/Users/golfergeek/.npm-global/bin/pi` |
+| hardened runtime + App Sandbox | **no** | **fails** — `NSCocoaErrorDomain Code=4 "The file "cli.js" doesn't exist." NSFilePath=~/.npm-global/bin/pi` |
 
 The sandboxed probe's `HOME` is rewritten to
 `~/Library/Containers/com.orchestratorai.spawnprobe/Data`, and the npm prefix is

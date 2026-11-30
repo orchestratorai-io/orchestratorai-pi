@@ -14,7 +14,8 @@ NOTE="${2:-Verified in the 2026-09-28 click-through.}"
 TOKEN="ct-$(date +%s)-$$"
 NOTE="$NOTE [$TOKEN]"
 MAXMIN="${3:-60}"
-REPO=/Users/golfergeek/projects/orchestratorai/orchestratorai-pi
+# The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
+REPO="${PI_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 DB=$REPO/data/orchestrator.sqlite
 D=/tmp/pidrv/d
 T=/tmp/pidrv/t

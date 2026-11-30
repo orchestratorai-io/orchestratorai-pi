@@ -1,6 +1,9 @@
 #!/bin/bash
 # screens.sh — walks every screen and asserts its controls are really on screen.
 set -u
+# The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
+REPO="${PI_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+DB=$REPO/data/orchestrator.sqlite
 D=/tmp/pidrv/d
 say(){ echo "[$(date +%H:%M:%S)] $*"; }
 chk(){ # chk <label> <identifier>
@@ -48,7 +51,7 @@ say "step outputs / resume rows: $($D ids | grep -c 'resume\.step\.')"
 say "--- an orphaned run: resume card ---"
 # Find one rather than hardcoding an id: the run this was written against has since
 # been resumed and approved, and a stale id made the check report a false failure.
-ORPH=$(sqlite3 /Users/golfergeek/projects/orchestratorai/orchestratorai-pi/data/orchestrator.sqlite \
+ORPH=$(sqlite3 "$DB" \
   "select workflow||' '||id from runs where status in ('stopped','failed')
      and workflow in ('document-onboarding','contract-review','due-diligence','deal-memo','adversarial-brief',
                       'discovery-review','deposition-prep','cross-exam-simulation','monte-carlo-trial-simulator',
