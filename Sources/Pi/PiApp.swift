@@ -81,6 +81,7 @@ struct ContentView: View {
     @State private var projectTrusted = false
     @State private var workflows: [WorkflowDefinition] = []
     @State private var customizationDraft: WorkflowCustomization.Draft?
+    @State private var copyPendingRemoval: WorkflowCustomization.RemovalTicket?
 
     private var customizer: WorkflowCustomization { WorkflowCustomization(projectDirectory: projectDirectory) }
 
@@ -226,6 +227,15 @@ struct ContentView: View {
         } message: {
             Text("This permanently removes the run and everything stored with it on this Mac: its journal, attorney checkpoints, edits, live agent text and agent session files.\n\n\(runPendingDeletion?.title ?? "This run")")
         }
+        .alert("Remove this changed copy?", isPresented: Binding(
+            get: { copyPendingRemoval != nil },
+            set: { if !$0 { copyPendingRemoval = nil } }
+        ), presenting: copyPendingRemoval) { ticket in
+            Button("Remove Copy", role: .destructive) { removeUnverifiedCopy(ticket) }
+            Button("Cancel", role: .cancel) { copyPendingRemoval = nil }
+        } message: { ticket in
+            Text("\(WorkflowCustomization.RemovalTicket.warning)\n\n.pi/workflows/\(ticket.fileName)")
+        }
         .alert("Clear approved runs?", isPresented: $showingClearApprovedConfirmation) {
             Button("Delete \(runsPendingClear.count) Approved", role: .destructive) {
                 for run in runsPendingClear { runner.deleteRun(run) }
@@ -251,6 +261,30 @@ struct ContentView: View {
             customizationDraft = try workflow.map { try customizer.edit(id: $0.id) } ?? customizer.newDraft()
         } catch {
             runner.errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Pins the file the confirmation names, so only that file can be removed.
+    private func confirmRemoval(of workflow: WorkflowDefinition) {
+        if let ticket = customizer.removalTicket(id: workflow.id) {
+            copyPendingRemoval = ticket
+        } else {
+            runner.errorMessage = WorkflowCustomization.RemovalTicket.notRemovable
+        }
+    }
+
+    private func removeUnverifiedCopy(_ ticket: WorkflowCustomization.RemovalTicket) {
+        copyPendingRemoval = nil
+        do {
+            try customizer.remove(ticket)
+        } catch {
+            runner.errorMessage = error.localizedDescription
+        }
+        reloadProject()
+        if !workflows.contains(where: { $0.id == selectedWorkflow }) {
+            sidebarSelection = .workflow("contract-review")
+            selectedWorkflow = "contract-review"
+            startNewRun()
         }
     }
 
@@ -591,12 +625,19 @@ struct ContentView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            Button(role: .destructive) {
+                confirmRemoval(of: workflow)
+            } label: {
+                Label("Remove This Copy…", systemImage: "trash")
+            }
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("customizer.removeUnverified")
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.orange.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("customizer.unverified")
     }
 
