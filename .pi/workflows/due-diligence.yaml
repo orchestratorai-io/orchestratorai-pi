@@ -263,7 +263,10 @@ flow:
         Every checklist line MUST begin exactly with `- [ ] HIGH —`, `- [ ] MEDIUM —`, or `- [ ] LOW —`.
         Directly below each item add two spaces then Evidence: `path` — "exact quotation".
         Use the project-relative path of the original room document and a single verbatim excerpt
-        that supports the finding. If the original or a supporting quotation is unavailable, use
+        that supports the finding: at least three whole words copied character for character from
+        one line of that document, starting and ending on whole words, never part of a longer word
+        or number, and stating every period and rate the item states. If the original or a
+        supporting quotation is unavailable, use
         `  Evidence: unavailable`. The mechanically attached room excerpts are context only.
         A skipped gate records no correction. Keep the report under 1,600 words, preserve exact conditional
         language, and label every inference `Assessment:` and proposed action `Recommendation:`.

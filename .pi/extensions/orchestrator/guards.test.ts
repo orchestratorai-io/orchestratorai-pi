@@ -12,7 +12,7 @@ import { loadRubricDir } from "./decisions/node.ts";
 import {
   datesIn, missingDates, splitSentences, extractClaims, extractFindings, selectSections, pickRecord, loadDocs,
   mentions, mentionedUnder, guardBlock, validateSpec, fill, citationGuard, severityGuard, privilegeGuard, signalGuard,
-  coachingGuard, runGuards, locateVerbatimQuote, quoteWords, unsupportedQuotes, type Doc,
+  coachingGuard, runGuards, locateVerbatimQuote, quoteWords, unsupportedQuotes, MIN_QUOTE_WORDS, type Doc,
 } from "./guards.ts";
 
 const projectDir = path.resolve(import.meta.dirname, "..", "..", "..");
@@ -359,6 +359,48 @@ test("checklist quotations must be at least three whole words of the named sourc
     "  Evidence: `" + licence.name + "` — \"reasonably withheld or delayed\"", [withContext])).results.find(r => r.guard === "checklist-evidence")!;
   assert.equal(hidden.decision, "block");
   assert.equal(hidden.items[0].reason, partial);
+});
+
+test("the Deal Memo and Due Diligence report prompts ask for the quotation the checklist guard verifies", async () => {
+  // Each report step's own instruction, so a writer that follows it passes and is never sent to review.
+  const evidenceTask = (workflow: string) => {
+    const tasks: string[] = [];
+    const walk = (node: unknown): void => {
+      if (typeof node === "string") { if (node.includes("Evidence: `path`")) tasks.push(node); }
+      else if (node && typeof node === "object") Object.values(node).forEach(walk);
+    };
+    walk(YAML.parse(fs.readFileSync(path.join(projectDir, ".pi", "workflows", workflow + ".yaml"), "utf8")).flow);
+    assert.equal(tasks.length, 1, workflow);
+    return tasks[0].replace(/\s+/g, " ");
+  };
+  const numberWords = ["zero", "one", "two", "three", "four", "five"];
+  const clause = { name: "room/02-spa.pdf.md", text: [
+    "# Share purchase agreement",
+    "The general representations shall survive for twelve (12) months after Closing.",
+    "Interest accrues at 18.5% per annum on late payments.",
+  ].join("\n") };
+  for (const workflow of ["deal-memo", "due-diligence"]) {
+    const task = evidenceTask(workflow);
+    assert.match(task, new RegExp(`at least ${numberWords[MIN_QUOTE_WORDS]} whole words copied character for character from one line of that document`), workflow);
+    assert.match(task, /starting and ending on whole words, never part of a longer word or number/, workflow);
+    assert.match(task, /stating every period and rate the item states/, workflow);
+    assert.match(task, /The mechanically attached room excerpts are context only/, workflow);
+    const run = async (item: string, quote: string) => (await checklistRun(workflow,
+      "## Attorney review focus\n- [ ] HIGH — " + item + "\n  Evidence: `" + clause.name + "` — \"" + quote + "\"",
+      [clause])).results.find(r => r.guard === "checklist-evidence")!;
+    for (const [item, quote, decision] of [
+      // Each requirement the prompt states, met and then broken.
+      ["Survival runs twelve (12) months after Closing.", "shall survive for twelve (12) months", "pass"],
+      ["Survival runs twelve (12) months after Closing.", "twelve (12)", "review"],
+      // Two source lines joined into one quotation are not on any one line.
+      ["Survival runs twelve (12) months after Closing.", "months after Closing. Interest accrues", "block"],
+      ["Late payments accrue interest at 5% per annum.", "5% per annum on", "block"],
+      ["Survival runs twenty-four (24) months after Closing.", "shall survive for twelve (12) months", "review"],
+      ["Late payments accrue interest at 18.5% per annum.", "accrues at 18.5% per annum", "pass"],
+    ] as const) {
+      assert.equal((await run(item, quote)).decision, decision, `${workflow}: ${quote}`);
+    }
+  }
 });
 
 test("termMismatch names the side of a checklist quotation to fix", () => {
