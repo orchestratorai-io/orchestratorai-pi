@@ -42,6 +42,10 @@ when its path and digest match that attachment. It removes adjacent, explicitly 
 excerpt copies for that source. Independent citations and quotations in the authored findings
 stay in the report. Other formatting and paraphrases are outside this rule. Records pinned to
 `exclude-source-excerpts-v1` keep their section-only projection.
+New records pin `exclude-source-excerpts-v3`. It keeps v2's source handling and
+removes recognized standalone synthetic approval entries from Reviewer decisions
+and Change log while retaining substantive notes in those sections. Earlier
+projection pins retain their original checkpoint handling for saved verdict replay.
 The product export and journal retain the excerpts. Fresh Deal Memo generation pins the
 completed local parent, export digest, and staged input before launch. Recovery from a different
 sandbox verifies the archived journal and digest separately. That memo input has no matching parent

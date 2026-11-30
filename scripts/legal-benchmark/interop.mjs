@@ -85,10 +85,13 @@ export function diligenceRecord(report) {
 export const stageName = (workflow) => workflow === 'deal-memo' ? 'memo-parent' : workflow;
 
 const sectionOnlyProjection = 'exclude-source-excerpts-v1';
-export const currentReportProjection = 'exclude-source-excerpts-v2';
+const referenceCopiesProjection = 'exclude-source-excerpts-v2';
+export const currentReportProjection = 'exclude-source-excerpts-v3';
 
 const contextHeading = /^## (?:Source excerpts \(mechanically attached\)|Verified source passages)[ \t]*(?:\r?\n|$)/iu;
 const referencesHeading = /^## References[ \t]*(?:\r?\n|$)/iu;
+const reviewHeading = /^## (?:Reviewer decisions|Change log)[ \t]*(?:\r?\n|$)/iu;
+const checkpointComment = 'Approved by the synthetic benchmark runner. No substantive attorney direction.';
 
 function sourceMetadata(text) {
   const match = /^(?:\*\*Source:\*\*|\*\*Source\*\*:|Source:)\s+(.+?) \(SHA-256 ([a-f0-9]{64})\)$/iu.exec(text);
@@ -143,19 +146,34 @@ function removeReferenceCopies(section, sources) {
   return kept.some(line => line.trim()) ? heading + kept.join('') : '';
 }
 
-// These authored sections contain the synthetic checkpoint transcript. Keep
-// substantive findings and any genuinely substantive change log as written.
+function removeSyntheticCheckpoints(section) {
+  if (!reviewHeading.test(section)) return section;
+  const [heading, ...lines] = section.match(/[^\n]*\n|[^\n]+$/gu);
+  const kept = lines.filter(raw => {
+    const line = raw.trim().replace(/^(?:[-+*]|\d+[.)])[ \t]+/u, '');
+    const comment = line
+      .replace(/^\*\*(Gate \d+ Decision:)\*\*/iu, '$1')
+      .replace(/^Gate \d+ Decision:[ \t]+(?:Decision:[ \t]+)?approved\.[ \t]+comment:[ \t]+/iu, '');
+    return comment.toLowerCase() !== checkpointComment.toLowerCase() &&
+      !/^Transaction approved by synthetic benchmark runner with no substantive attorney direction\.$/iu.test(line);
+  });
+  if (kept.length === lines.length) return section;
+  return kept.some(line => line.trim()) ? heading + kept.join('') : '';
+}
+
 export function deliverableForJudge(draft, projection) {
-  if (projection !== undefined && projection !== sectionOnlyProjection && projection !== currentReportProjection) {
+  if (projection !== undefined && ![sectionOnlyProjection, referenceCopiesProjection, currentReportProjection].includes(projection)) {
     throw new Error('Unknown report projection');
   }
   const sections = draft.split(/(?=^##[ \t])/mu);
-  const sources = projection === currentReportProjection ? attachedQuotes(sections) : undefined;
-  return sections.filter((section) =>
-    (projection === undefined || !contextHeading.test(section)) &&
-    !(/^## (?:Reviewer decisions|Change log)[ \t]*(?:\r?\n|$)/iu.test(section) &&
-      /(?:approved by the synthetic benchmark runner|no substantive attorney direction)/iu.test(section))
-  ).map(section => sources ? removeReferenceCopies(section, sources) : section)
-    .join('').replace(/Approved by the synthetic benchmark runner\. No substantive attorney direction\./gu,
-      'No substantive attorney direction.');
+  const sources = projection === referenceCopiesProjection || projection === currentReportProjection
+    ? attachedQuotes(sections) : undefined;
+  const deliverable = sections.filter(section => projection === undefined || !contextHeading.test(section))
+    .map(section => sources ? removeReferenceCopies(section, sources) : section);
+  // The earlier projections are part of the saved prompt digest.
+  const reviews = projection === currentReportProjection
+    ? deliverable.map(removeSyntheticCheckpoints)
+    : deliverable.filter(section => !(reviewHeading.test(section) &&
+      /(?:approved by the synthetic benchmark runner|no substantive attorney direction)/iu.test(section)));
+  return reviews.join('').replaceAll(checkpointComment, 'No substantive attorney direction.');
 }

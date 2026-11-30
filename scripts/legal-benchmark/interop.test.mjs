@@ -32,6 +32,29 @@ test('judge projection removes an automated checkpoint transcript', () => {
   assert.equal(deliverableForJudge(summary + decisions + remainder), summary + remainder);
 });
 
+test('new projection preserves substantive review notes beside synthetic approvals', () => {
+  const summary = '# Report\r\n\r\n';
+  const approval = 'Approved by the synthetic benchmark runner. No substantive attorney direction.';
+  const decisions = '## Reviewer decisions\r\n' +
+    '*   **Gate 1 Decision:** DECISION: approved. COMMENT: ' + approval + '\r\n' +
+    '* **Assessment:** Keep the consent condition for final review.\r\n' +
+    'Gate 2 Decision: APPROVED. Comment: ' + approval + '\r\n\r\n';
+  const changes = '## Change log\r\n' +
+    '- Corrected the cited consent deadline.\r\n' +
+    '- Transaction approved by synthetic benchmark runner with no substantive attorney direction.\r\n' +
+    '- Flag the missing approval exhibit. ' + approval + '\r\n\r\n';
+  const empty = '## Reviewer decisions\r\n\r\n' + approval + '\r\n\r\n';
+  const ending = '## Limitations\r\nNo substantive attorney direction was recorded for the second exhibit.';
+  const report = summary + decisions + changes + empty + ending;
+  assert.equal(deliverableForJudge(report, currentReportProjection), summary +
+    '## Reviewer decisions\r\n* **Assessment:** Keep the consent condition for final review.\r\n\r\n' +
+    '## Change log\r\n- Corrected the cited consent deadline.\r\n' +
+    '- Flag the missing approval exhibit. No substantive attorney direction.\r\n\r\n' + ending);
+  for (const historical of [undefined, 'exclude-source-excerpts-v1', 'exclude-source-excerpts-v2']) {
+    assert.equal(deliverableForJudge(report, historical), summary + ending);
+  }
+});
+
 test('new judge packets exclude attached context while legacy projection is byte-for-byte unchanged', () => {
   const claim = "# Memo\n\n## Findings\nThe contract says “Consent is required.”\n\n";
   const legacy = "## Verified source passages\n\n> This archival line was included.\n\n";
@@ -236,7 +259,7 @@ test('offline replay binds the fixture receipt, prompt and saved judge, and writ
   assert.match(outbound.stderr, /Usage: run.mjs check\|generate\|prepare\|replay/);
 });
 
-test('offline replay uses the saved v1 or v2 report projection without changing saved evidence', async (context) => {
+test('offline replay uses the saved report projection without changing saved evidence', async (context) => {
   const { directory, evaluator, fixtureRevision, fixture, content } = await fixtureHarness(context, 'deal-memo');
   const shared = await loadHarness(evaluator, { fixtureRevision }, path.join(directory, 'trusted'));
   const evidence = path.join(directory, 'private');
@@ -245,10 +268,16 @@ test('offline replay uses the saved v1 or v2 report projection without changing 
   await mkdir(caseDir, { recursive: true, mode: 0o700 });
   const findings = '# Memo\n\nSee the Term Sheet §4.\n\n';
   const copy = '## References\n- ' + sourceCopy + '\n  - Excerpt: "' + copiedClause + '"\n\n';
-  const draft = findings + copy + attachment;
+  const correction = '## Change log\n- Corrected a cited date.\n';
+  const approval = '- Transaction approved by synthetic benchmark runner with no substantive attorney direction.\n';
+  const draft = findings + copy + correction + approval + '\n' + attachment;
   const date = '2000-01-01T00:00:00.000Z';
   const documents = [{ document: 'D1', name: 'source.md', file_sha256: sha256(content), input_text_sha256: sha256(content) }];
-  for (const [projection, expected] of [[sectionOnlyProjection, findings + copy], [currentReportProjection, findings]]) {
+  for (const [projection, expected] of [
+    [sectionOnlyProjection, findings + copy],
+    ['exclude-source-excerpts-v2', findings],
+    [currentReportProjection, findings + correction + '\n'],
+  ]) {
     const record = { stack: 'pi', run_id: runId, workflow: fixture.workflow, showcase_case: fixture.showcase_case,
       fixture_revision: fixtureRevision, report_projection: projection, status: 'completed', input: { documents },
       runs: [{ workflow: fixture.workflow, status: 'completed', started_at: date, completed_at: date,
