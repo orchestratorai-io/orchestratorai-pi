@@ -75,10 +75,14 @@ struct WorkflowCustomization {
         let launch: WorkflowLaunchSpec
         let steps: [Step]
         var isTemplate: Bool { id == templateID }
-        /// Whether the recipe declares the report guard fence the runtime enforces.
-        var hasReportGuards: Bool { WorkflowCustomization.declaresGuards(doc) }
+        /// Whether the runtime would run report guards for this recipe: its
+        /// guard fence is present and passes the runtime's validation.
+        var hasReportGuards: Bool { !reportChecks.isEmpty }
+        /// Whether the recipe has a guard fence that the runtime would reject,
+        /// so no report checks run and the report is marked for review instead.
+        var hasUnreadableReportGuards: Bool { WorkflowCustomization.hasUnreadableGuards(doc: doc, launch: launch) }
         /// The declared report guards in plain words, in fence order; empty when
-        /// the recipe has none or its fence cannot be read.
+        /// the recipe has none or the runtime would reject its fence.
         var reportChecks: [ReportCheck] { WorkflowCustomization.reportChecks(doc: doc, launch: launch) }
 
         fileprivate let yaml: Node
@@ -96,8 +100,8 @@ struct WorkflowCustomization {
         /// The step whose output is checked, as its label in the recipe.
         let step: String
 
-        /// Shown when a recipe declares guards that this preview cannot list.
-        static let unlisted = "This workflow declares report checks that cannot be listed here. They still run, but read its orchestrator-guards block before relying on this preview."
+        /// Shown when a recipe's guard fence would be rejected by the runtime.
+        static let unreadable = "This workflow's orchestrator-guards block cannot be read, so no automated report checks run. The report is marked for attorney review instead."
         static let none = "This workflow has no automated report checks. Only attorney review checks the report."
         static let howChecked = "Checked on this Mac after the report is written, independently of the model that wrote it. Results appear in the report's Quality guards section."
     }
@@ -122,7 +126,6 @@ struct WorkflowCustomization {
     }
 
     private static let header = "# Pi customized workflow 1: "
-    private static let guardFence = "orchestrator-guards"
     private static let maximumBytes = 256 * 1024
     private static let templateID = "document-intake-template"
 
@@ -567,18 +570,76 @@ struct WorkflowCustomization {
     }
 
     // Older saves can match the reviewed recipe after parsing but hide its guard
-    // fence from the runtime, which looks for the fence in the raw YAML.
+    // fence from the runtime, which looks for the fence in the raw YAML. Any
+    // saved file whose raw text the runtime would read differently needs a new version.
     private static func needsNewVersion(recipe: Recipe, yaml: String) -> Bool {
-        recipe.hasReportGuards && !declaresGuards(yaml)
+        reportChecks(doc: yaml, launch: recipe.launch) != recipe.reportChecks
     }
 
-    /// Reads the guard fence the same way the runtime does: `step` defaults
-    /// to "report", and checks must be a non-empty list of named guards.
+    /// Whether the text has a guard block that the runtime would reject.
+    static func hasUnreadableGuards(doc: String, launch: WorkflowLaunchSpec) -> Bool {
+        guardBlock(doc) != nil && reportChecks(doc: doc, launch: launch).isEmpty
+    }
+
+    /// The guard names `validateSpec` in guards.ts accepts.
+    private static let runtimeGuards: Set<String> = ["citations", "severity", "privilege", "signals", "coaching"]
+
+    /// The YAML 1.2 core schema the runtime's `yaml` package uses, so `yes`
+    /// stays a string and only `true`/`false` are booleans.
+    // swiftlint:disable force_try
+    private static var coreSchema: Resolver { try! Resolver.basic
+        .appending(.null, "^(?:~|null|Null|NULL|)$")
+        .appending(.bool, "^(?:true|True|TRUE|false|False|FALSE)$")
+        .appending(.int, "^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$")
+        .appending(.float, "^(?:[-+]?(?:\\.[0-9]+|[0-9]+(?:\\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\\.(?:inf|Inf|INF)|\\.(?:nan|NaN|NAN))$") }
+    // swiftlint:enable force_try
+
+    /// The guard block text, found and unindented the way `guardBlock` in guards.ts does.
+    static func guardBlock(_ text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: "```orchestrator-guards\\s*\\n([\\s\\S]*?)\\n\\s*```"),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let range = Range(match.range(at: 1), in: text) else { return nil }
+        let lines = text[range].split(separator: "\n", omittingEmptySubsequences: false)
+        let indents = lines.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { $0.prefix(while: { $0 == " " }).count }
+        guard let indent = indents.min() else { return lines.map { _ in "" }.joined(separator: "\n") }
+        return lines.map { String($0.dropFirst(indent)) }.joined(separator: "\n")
+    }
+
+    /// Whether `validateSpec` in guards.ts accepts the parsed fence: a mapping
+    /// whose `checks` is a non-empty list of known guards, and whose
+    /// `checklist_version`, when present at all, is the number 1.
+    /// Returns the step the runtime reads, or nil when it rejects the fence.
+    private static func runtimeStep(_ raw: Any?) -> String? {
+        guard let root = raw as? [AnyHashable: Any],
+              let checks = root["checks"] as? [Any], !checks.isEmpty else { return nil }
+        for check in checks {
+            guard let name = (check as? [AnyHashable: Any])?["guard"] as? String,
+                  runtimeGuards.contains(name) else { return nil }
+        }
+        if let version = root["checklist_version"] {
+            // A YAML boolean can bridge to a number, so rule it out first.
+            guard !(version is Bool) else { return nil }
+            if let int = version as? Int {
+                guard int == 1 else { return nil }
+            } else if let double = version as? Double {
+                guard double == 1 else { return nil }
+            } else {
+                return nil
+            }
+        }
+        guard let step = root["step"] as? String, !step.isEmpty else { return "report" }
+        return step
+    }
+
+    /// Reads the guard fence the same way the runtime does: the whole fence is
+    /// rejected unless `validateSpec` would accept it, and `step` is used only
+    /// when it is a non-empty string, otherwise "report".
     static func reportChecks(doc: String, launch: WorkflowLaunchSpec) -> [ReportCheck] {
-        guard case .body(let block) = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: doc),
-              let root = try? Yams.compose(yaml: block),
-              let checks = root["checks"]?.array(), !checks.isEmpty else { return [] }
-        let stepName = root["step"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "report"
+        guard let block = guardBlock(doc),
+              let stepName = runtimeStep(try? Yams.load(yaml: block, coreSchema)),
+              let root = try? Yams.compose(yaml: block, coreSchema),
+              let checks = root["checks"]?.array() else { return [] }
         var result: [ReportCheck] = []
         for check in checks {
             guard let name = check["guard"]?.string else { return [] }
@@ -602,8 +663,7 @@ struct WorkflowCustomization {
                 title = "Witness coaching"
                 detail = "The report is checked independently for language that could coach a witness."
             default:
-                title = name
-                detail = "A report check this preview does not describe."
+                return []
             }
             result.append(ReportCheck(id: result.count, guardName: name, title: title, detail: detail, step: stepName))
         }
@@ -665,11 +725,6 @@ struct WorkflowCustomization {
         if !included.isEmpty { scope += " Only \(sections(included)) \(included.count == 1 ? "is" : "are") checked." }
         if !skipped.isEmpty { scope += " Not checked: \(sections(skipped))." }
         return scope
-    }
-
-    fileprivate static func declaresGuards(_ text: String) -> Bool {
-        if case .body = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: text) { return true }
-        return false
     }
 
     private static func validSavedID(_ id: String) -> Bool {

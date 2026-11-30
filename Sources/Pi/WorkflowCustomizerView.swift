@@ -149,11 +149,11 @@ struct WorkflowCustomizerView: View {
             Text("Report Checks")
                 .font(.subheadline.weight(.semibold))
             if checks.isEmpty {
-                Text(draft.recipe.hasReportGuards
-                     ? WorkflowCustomization.ReportCheck.unlisted
+                Text(draft.recipe.hasUnreadableReportGuards
+                     ? WorkflowCustomization.ReportCheck.unreadable
                      : WorkflowCustomization.ReportCheck.none)
                     .font(.caption)
-                    .foregroundStyle(draft.recipe.hasReportGuards ? Color.orange : Color.secondary)
+                    .foregroundStyle(draft.recipe.hasUnreadableReportGuards ? Color.orange : Color.secondary)
                     .accessibilityIdentifier("customizer.checks.empty")
             } else {
                 Text("Run on the \(checks[0].step) step's report. \(WorkflowCustomization.ReportCheck.howChecked)")

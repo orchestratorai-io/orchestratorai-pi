@@ -277,23 +277,58 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertEqual(one.map(\.step), ["report"])
         XCTAssertEqual(one.first?.detail,
                        "Dates, numbers, and quotations in the report are checked against the chosen contract, the Matter input, the other input, and the supplied facts. Only the Findings section is checked.")
-        // Checklist versions add the local quotation check after the declared ones.
+        // Checklist version 1 adds the local quotation check after the declared ones.
         let versioned = try checks("""
         ```orchestrator-guards
         step: memo
         checklist_version: 1
         checks:
           - { guard: severity }
-          - { guard: novel }
+          - { guard: coaching }
         ```
         """)
-        XCTAssertEqual(versioned.map(\.guardName), ["severity", "novel", "checklist-evidence"])
+        XCTAssertEqual(versioned.map(\.guardName), ["severity", "coaching", "checklist-evidence"])
         XCTAssertEqual(versioned.map(\.step), ["memo", "memo", "memo"])
-        XCTAssertEqual(versioned[1].detail, "A report check this preview does not describe.")
-        // Fences the runtime would reject list nothing rather than a partial outline.
-        for fence in ["```orchestrator-guards\nchecks: []\n```", "```orchestrator-guards\nchecks:\n  - { record: [a] }\n```",
-                      "```orchestrator-guards\nchecks: [\n```", "no fence"] {
+        // The runtime accepts only the number 1, so a float 1 counts too.
+        XCTAssertEqual(try checks("```orchestrator-guards\nchecklist_version: 1.0\nchecks: [{ guard: severity }]\n```").map(\.guardName),
+                       ["severity", "checklist-evidence"])
+        // Fences the runtime would reject list nothing rather than a partial outline,
+        // and are never described as running report guards.
+        let rejected = [
+            "```orchestrator-guards\nchecks: []\n```",
+            "```orchestrator-guards\nchecks:\n  - { record: [a] }\n```",
+            "```orchestrator-guards\nchecks: [\n```",
+            "```orchestrator-guards\n```",
+            "```orchestrator-guards\n\n```",
+            "```orchestrator-guards\nstep: report\n```",
+            "```orchestrator-guards\n- { guard: severity }\n```",
+            "```orchestrator-guards\nchecks: [severity]\n```",
+            "```orchestrator-guards\nchecks: [null]\n```",
+            "```orchestrator-guards\nchecks: [{ guard: severity }, { guard: novel }]\n```",
+            "```orchestrator-guards\nchecks: [{ guard: Severity }]\n```",
+            "```orchestrator-guards\nchecks: [{ guard: [severity] }]\n```",
+            "no fence",
+        ] + ["2", "\"1\"", "'1'", "false", "true", "null", "~", "", "[1]", "{ v: 1 }", "one"].map {
+            "```orchestrator-guards\nchecklist_version: \($0)\nchecks: [{ guard: severity }]\n```"
+        }
+        for fence in rejected {
             XCTAssertEqual(try checks(fence), [], fence)
+        }
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: x\ndoc: |-\n  ```orchestrator-launch\n  title: X\n  file: none\n  ```\nflow: { kind: agent, profile: p }"))
+        // The runtime's block pattern finds no block in a fence with no body line, so it has no checks to read.
+        let noBlock = ["no fence", "```orchestrator-guards\n```"]
+        for fence in rejected {
+            XCTAssertEqual(WorkflowCustomization.hasUnreadableGuards(doc: fence, launch: launch), !noBlock.contains(fence), fence)
+        }
+        XCTAssertFalse(WorkflowCustomization.hasUnreadableGuards(doc: "```orchestrator-guards\nchecks: [{ guard: severity }]\n```", launch: launch))
+        // Like the runtime, a step that is not a non-empty string reads as "report".
+        for step in ["5", "true", "null", "\"\"", "[memo]", "{ a: b }"] {
+            XCTAssertEqual(try checks("```orchestrator-guards\nstep: \(step)\nchecks: [{ guard: severity }]\n```").map(\.step), ["report"], step)
+        }
+        // The runtime reads YAML 1.2, where these are strings, not booleans or numbers.
+        for step in ["yes", "on", "\"5\"", "0b1"] {
+            XCTAssertEqual(try checks("```orchestrator-guards\nstep: \(step)\nchecks: [{ guard: severity }]\n```").map(\.step),
+                           [step.trimmingCharacters(in: ["\""])], step)
         }
         // With no file input, a target param is named as an input, not a chosen file.
         let typed = try checks("```orchestrator-guards\nchecks:\n  - { guard: citations, record: [\"{params.target}\"] }\n```",
