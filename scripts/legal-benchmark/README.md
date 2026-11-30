@@ -46,6 +46,8 @@ New records pin `exclude-source-excerpts-v3`. It keeps v2's source handling and
 removes recognized standalone synthetic approval entries from Reviewer decisions
 and Change log while retaining substantive notes in those sections. Earlier
 projection pins retain their original checkpoint handling for saved verdict replay.
+V3 also drops the standalone partner approval in Change log when it contains
+only the approval or the standard memo-finalization text alongside it.
 The product export and journal retain the excerpts. Fresh Deal Memo generation pins the
 completed local parent, export digest, and staged input before launch. Recovery from a different
 sandbox verifies the archived journal and digest separately. That memo input has no matching parent
