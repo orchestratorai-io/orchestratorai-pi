@@ -1,5 +1,11 @@
+import { createRequire } from "node:module";
 import { locateVerbatimQuote, missingDates, unsupportedQuotes } from "./guards.ts";
 import type { Source, SourceAudit } from "./follow-up-sources.ts";
+
+// Use the Markdown parser installed with the pinned workspace runtime.
+const requireRuntime = createRequire(new URL("../../runtime/package.json", import.meta.url));
+const { Marked } = requireRuntime("marked");
+const sourceMarkdown: { lexer(text: string): { type: string; raw: string }[] } = new Marked();
 
 const PASSAGE_SIZE = 1_400;
 const OVERLAP = 500;
@@ -101,26 +107,14 @@ export function prepareSearch(topics: string[], sources: Source[]) {
 }
 
 function precedingHeading(lines: string[]): string | undefined {
-  let heading: string | undefined;
-  let fence: string | undefined;
-  for (const line of lines) {
-    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    const marker = match?.[1];
-    const rest = match?.[2] ?? "";
-    if (fence) {
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length && !rest.trim()) {
-        fence = undefined;
-      }
-      continue;
-    }
-    if (marker && (marker[0] === "~" || !rest.includes("`"))) {
-      fence = marker;
-      continue;
-    }
-    const title = /^#{1,6}[ \t]+(.+)$/.exec(line)?.[1];
-    if (title) heading = title.trimStart();
-  }
-  return heading;
+  // Only a top-level ATX heading can label the quoted lines. Lexing complete
+  // preceding lines keeps container boundaries and fence rules in the parser.
+  // The pinned lexer accepts a bare delimiter where a trailing tab would
+  // keep the fence open. Strip only ASCII spacing after delimiter-only lines.
+  const prefix = (lines.join("\n") + "\n").replace(/(^[ \t]*(?:`{3,}|~{3,}))[ \t]+$/gm, "$1");
+  return sourceMarkdown.lexer(prefix).findLast((token) =>
+    token.type === "heading" && /^#{1,6}[ \t]+/.test(token.raw))?.raw
+    .match(/^#{1,6}[ \t]+([^\n]*)/)?.[1].trimStart();
 }
 
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {

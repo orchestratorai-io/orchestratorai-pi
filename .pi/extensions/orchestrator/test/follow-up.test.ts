@@ -127,6 +127,54 @@ test("follow-up quotes use the source heading outside fenced exhibits", () => {
   }]);
 });
 
+test("gate follow-up anchors quotes after list fences and nonbreaking-space false closers", async (t) => {
+  const cases = [
+    {
+      name: "list-item fence ends before the next section",
+      lines: ["# Agreement", "", "- Exhibit", "  ~~~text", "  Exhibit content.", "", "## Assignment", QUOTE],
+    },
+    {
+      name: "a trailing ASCII tab still permits a fence to close",
+      lines: ["# Agreement", "", "~~~text", "### Exhibit label", "~~~~\t", "", "## Assignment", QUOTE],
+    },
+    {
+      name: "nonbreaking space prevents a fence from closing",
+      lines: ["## Assignment", "", "~~~~text", "~~~~\u00a0", "### Exhibit label", "~~~~", "", QUOTE],
+    },
+  ];
+  for (const { name, lines } of cases) {
+    await t.test(name, async (child) => {
+      const source = lines.join("\r\n");
+      const { db, request, revisions } = fixture(child, {
+        gate: true,
+        seed: (root) => fs.writeFileSync(path.join(root, "matter", "agreement.md"), source),
+      });
+      const run = db.getRun("run");
+      const checkpoint = db.getCheckpoint("gate");
+      const ctx = fake(child);
+      await runFollowUp(db, request, ctx);
+      const before = revisions();
+      assert.equal(before[0]?.markdown, GATE_BASE);
+      await runFollowUp(db, { ...request, requestId: randomUUID() }, ctx);
+      assert.deepEqual(db.getRun("run"), run);
+      assert.deepEqual(db.getCheckpoint("gate"), checkpoint);
+      assert.equal(checkpoint?.status, "pending");
+      const after = revisions();
+      assert.equal(after.length, before.length + 1);
+      assert.deepEqual(after.slice(0, before.length), before);
+      const pass = JSON.parse(after.at(-1)!.pass_json!);
+      const [quote] = pass.findings[0].verbatim_quotes;
+      const start = source.indexOf(QUOTE);
+      assert.deepEqual(quote, {
+        document: "matter/agreement.md", location: "Assignment · line 8",
+        start, end: start + QUOTE.length, text: QUOTE,
+      });
+      assert.equal(source.slice(quote.start, quote.end), QUOTE);
+      assert.match(after.at(-1)!.markdown, /matter\/agreement\\\.md · Assignment · line 8/);
+    });
+  }
+});
+
 test("completed run saves verified quotes, scoped no-match, audit and immutable cumulative revisions", async (t) => {
   const { db, root, sql, request, revisions } = fixture(t);
   let calls = 0;
