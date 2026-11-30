@@ -5,7 +5,13 @@ import type { Source, SourceAudit } from "./follow-up-sources.ts";
 // Use the Markdown parser installed with the pinned workspace runtime.
 const requireRuntime = createRequire(new URL("../../runtime/package.json", import.meta.url));
 const { Marked } = requireRuntime("marked");
-const sourceMarkdown: { lexer(text: string): { type: string; raw: string }[] } = new Marked();
+interface MarkdownToken {
+  type: string;
+  raw: string;
+  text?: string;
+  tokens?: MarkdownToken[];
+}
+const sourceMarkdown: { lexer(text: string): MarkdownToken[] } = new Marked();
 
 const PASSAGE_SIZE = 1_400;
 const OVERLAP = 500;
@@ -106,15 +112,78 @@ export function prepareSearch(topics: string[], sources: Source[]) {
   };
 }
 
+interface CommentSpan {
+  start: number;
+  end: number;
+}
+
+function linkLabelOffsets(raw: string, text: string, start: number): number[] | undefined {
+  // Marked removes escapes before brackets when tokenizing link and image labels.
+  // Map child token offsets back to the author’s spelling before cutting spans.
+  const offsets = [start];
+  let cursor = start;
+  for (let i = 0; i < text.length; i++) {
+    if (raw[cursor] === "\\" && (raw[cursor + 1] === "[" || raw[cursor + 1] === "]")) cursor++;
+    if (raw[cursor] !== text[i]) return;
+    offsets.push(++cursor);
+  }
+  if (raw[cursor] === "]") return offsets;
+}
+
+function commentSpans(source: string, tokens: MarkdownToken[]): CommentSpan[] {
+  const spans: CommentSpan[] = [];
+  let offset = 0;
+  for (const { type, raw, text, tokens: children } of tokens) {
+    if (!source.startsWith(raw, offset)) return [];
+    const end = offset + raw.length;
+    if (type === "html" && raw.startsWith("<!--")) {
+      spans.push({ start: offset, end });
+    } else if (children && text?.includes("<!--")) {
+      const nested = commentSpans(text, children);
+      if (type === "link" || type === "image") {
+        const opener = type === "image" ? "![" : "[";
+        const offsets = raw.startsWith(opener) && linkLabelOffsets(raw, text, opener.length);
+        if (offsets) {
+          for (const span of nested) spans.push({
+            start: offset + offsets[span.start], end: offset + offsets[span.end],
+          });
+        }
+      } else {
+        // Inline emphasis and strikethrough have matched delimiters around the child text.
+        const start = (raw.length - text.length) / 2;
+        if (Number.isInteger(start) && raw.slice(start, start + text.length) === text) {
+          for (const span of nested) spans.push({
+            start: offset + start + span.start, end: offset + start + span.end,
+          });
+        }
+      }
+    }
+    offset = end;
+  }
+  return offset === source.length ? spans : [];
+}
+
 function precedingHeading(lines: string[]): string | undefined {
   // Only a top-level ATX heading can label the quoted lines. Lexing complete
   // preceding lines keeps container boundaries and fence rules in the parser.
   // The pinned lexer accepts a bare delimiter where a trailing tab would
   // keep the fence open. Strip only ASCII spacing after delimiter-only lines.
   const prefix = (lines.join("\n") + "\n").replace(/(^[ \t]*(?:`{3,}|~{3,}))[ \t]+$/gm, "$1");
-  return sourceMarkdown.lexer(prefix).findLast((token) =>
-    token.type === "heading" && /^#{1,6}[ \t]+/.test(token.raw))?.raw
-    .match(/^#{1,6}[ \t]+([^\n]*)/)?.[1].trimStart();
+  const heading = sourceMarkdown.lexer(prefix).findLast((token) =>
+    token.type === "heading" && /^#{1,6}[ \t]+/.test(token.raw));
+  const label = heading?.raw.match(/^#{1,6}[ \t]+([^\n]*)/)?.[1].trimStart();
+  if (!heading?.tokens || !heading.text?.includes("<!--") || !label?.startsWith(heading.text)) return label;
+
+  const spans = commentSpans(heading.text, heading.tokens);
+  if (!spans.length) return label;
+  let visible = "";
+  let offset = 0;
+  for (const { start, end } of spans) {
+    visible += heading.text.slice(offset, start);
+    offset = end;
+  }
+  visible = (visible + heading.text.slice(offset)).trim();
+  return visible ? visible + label.slice(heading.text.length) : undefined;
 }
 
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
