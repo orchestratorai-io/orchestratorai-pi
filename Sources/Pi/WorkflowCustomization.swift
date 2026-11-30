@@ -44,6 +44,8 @@ struct WorkflowCustomization {
         let launch: WorkflowLaunchSpec
         let steps: [Step]
         var isTemplate: Bool { id == templateID }
+        /// Whether the recipe declares the report guard fence the runtime enforces.
+        var hasReportGuards: Bool { WorkflowCustomization.declaresGuards(doc) }
 
         fileprivate let yaml: Node
         fileprivate let launchYAML: Node
@@ -190,6 +192,41 @@ struct WorkflowCustomization {
         }
         issues.append(contentsOf: Self.fieldIssues(fields, values: values.defaults, project: projectDirectory))
         return issues
+    }
+
+    /// One reviewed value the draft would change, in launch-card order.
+    struct Change: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let from: String
+        let to: String
+
+        /// How a compared value reads in the summary; blank values read as empty.
+        static func display(_ value: String) -> String {
+            value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(empty)" : value
+        }
+    }
+
+    /// What saving would change: against the previous version when revising,
+    /// otherwise against the reviewed recipe. Steps and guards never change.
+    func changes(in draft: Draft) -> (baseline: String, changes: [Change]) {
+        let launch = draft.recipe.launch
+        let base = draft.previous?.values ?? Values(
+            slug: "", title: launch.title, description: launch.description,
+            defaults: Dictionary(uniqueKeysWithValues: launch.fields.map { ($0.param, $0.defaultValue) })
+        )
+        let baseline = draft.previous.map { "v\($0.number)" } ?? launch.title
+        var changes: [Change] = []
+        func compare(_ id: String, _ label: String, _ from: String, _ to: String) {
+            if from != to { changes.append(Change(id: id, label: label, from: from, to: to)) }
+        }
+        compare("title", "Title", base.title, draft.values.title)
+        compare("description", "Description", base.description, draft.values.description)
+        for field in launch.fields {
+            compare("default.\(field.param)", field.label,
+                    base.defaults[field.param] ?? "", draft.values.defaults[field.param] ?? "")
+        }
+        return (baseline, changes)
     }
 
     private static func validText(_ value: String, limit: Int, multiline: Bool) -> Bool {
@@ -430,9 +467,12 @@ struct WorkflowCustomization {
     // Older saves can match the reviewed recipe after parsing but hide its guard
     // fence from the runtime, which looks for the fence in the raw YAML.
     private static func needsNewVersion(recipe: Recipe, yaml: String) -> Bool {
-        guard case .body = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: recipe.doc) else { return false }
-        if case .body = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: yaml) { return false }
-        return true
+        recipe.hasReportGuards && !declaresGuards(yaml)
+    }
+
+    fileprivate static func declaresGuards(_ text: String) -> Bool {
+        if case .body = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: text) { return true }
+        return false
     }
 
     private func verified(id: String) -> (Version, Recipe, String)? {

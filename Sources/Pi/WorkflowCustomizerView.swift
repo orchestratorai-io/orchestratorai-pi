@@ -104,6 +104,38 @@ struct WorkflowCustomizerView: View {
         .formStyle(.grouped)
     }
 
+    private var changeSummary: some View {
+        let summary = customizer.changes(in: draft)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(summary.changes.isEmpty
+                 ? "No changes from \(summary.baseline)"
+                 : "Changes from \(summary.baseline)")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityIdentifier("customizer.changes.heading")
+            ForEach(summary.changes) { change in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(change.label)
+                        .font(.caption.weight(.semibold))
+                    Text(WorkflowCustomization.Change.display(change.from))
+                        .strikethrough()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Text(WorkflowCustomization.Change.display(change.to))
+                        .lineLimit(2)
+                }
+                .font(.caption)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("customizer.change.\(change.id)")
+            }
+            Text(draft.recipe.hasReportGuards
+                 ? "Steps, agents, and report guards stay as reviewed."
+                 : "Steps and agents stay as reviewed.")
+                .font(.caption)
+                .accessibilityIdentifier("customizer.changes.unchanged")
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var preview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -119,6 +151,8 @@ struct WorkflowCustomizerView: View {
                      : "Attorney review during the workflow and after the report")
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("customizer.review")
+                Divider()
+                changeSummary
                 Divider()
                 ForEach(draft.recipe.steps) { step in
                     HStack(alignment: .top, spacing: 8) {
