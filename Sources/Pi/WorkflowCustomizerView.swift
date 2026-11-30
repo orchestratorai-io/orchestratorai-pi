@@ -13,12 +13,19 @@ struct WorkflowCustomizerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(draft.previous == nil
+                Text(draft.restores != nil ? "Restore Workflow"
+                     : draft.previous == nil
                      ? (draft.recipe.isTemplate ? "New Workflow" : "Duplicate & Customize")
                      : "Customize Workflow")
                     .font(.title2.weight(.semibold))
                 Text("Based on \(draft.recipe.launch.title). Saved versions appear under Custom Workflows.")
                     .foregroundStyle(.secondary)
+                if draft.restores != nil {
+                    Text("Rebuilds the steps, agents, and report guards from the reviewed recipe. Edits made to the file outside Pi are not kept, and the changed file stays on disk until you remove it.")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("customizer.restore_note")
+                }
             }
             .padding(20)
 
@@ -44,7 +51,7 @@ struct WorkflowCustomizerView: View {
                     Spacer()
                     Button("Cancel", role: .cancel) { dismiss() }
                         .accessibilityIdentifier("customizer.cancel")
-                    Button(draft.previous == nil ? "Save Workflow" : "Save New Version") {
+                    Button(draft.previous == nil && draft.restores == nil ? "Save Workflow" : "Save New Version") {
                         do {
                             let version = try customizer.save(draft)
                             onSave(version)
@@ -72,7 +79,7 @@ struct WorkflowCustomizerView: View {
                 TextField("Title", text: $draft.values.title)
                     .accessibilityIdentifier("customizer.title")
                 TextField("Workflow ID", text: $draft.values.slug)
-                    .disabled(draft.previous != nil)
+                    .disabled(draft.previous != nil || draft.restores != nil)
                     .accessibilityIdentifier("customizer.slug")
                 TextField("Description", text: $draft.values.description, axis: .vertical)
                     .lineLimit(2...5)

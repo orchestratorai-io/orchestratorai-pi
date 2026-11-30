@@ -413,8 +413,12 @@ struct ContentView: View {
                         Button {
                             openCustomizer(for: workflow)
                         } label: {
-                            Label(WorkflowCustomization.owns(workflow.id) ? "Customize…" : "Duplicate & Customize…",
-                                  systemImage: "square.on.square")
+                            if workflow.status == .unverified {
+                                Label("Restore from Reviewed Recipe…", systemImage: "arrow.uturn.backward")
+                            } else {
+                                Label(WorkflowCustomization.owns(workflow.id) ? "Customize…" : "Duplicate & Customize…",
+                                      systemImage: "square.on.square")
+                            }
                         }
                         .buttonStyle(.bordered)
                         .accessibilityIdentifier("customizer.duplicate")
@@ -427,7 +431,9 @@ struct ContentView: View {
                         EmptyView()
                     }
 
-                    if let launch = workflow.launch {
+                    if workflow.status == .unverified {
+                        unverifiedCopy(workflow: workflow)
+                    } else if let launch = workflow.launch {
                         launchControls(workflow: workflow, launch: launch)
                     } else {
                         notInstalled(workflow: workflow)
@@ -471,7 +477,7 @@ struct ContentView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("customizer.launch_blocked")
-        case .ready, .comingSoon:
+        case .ready, .comingSoon, .unverified:
             launchInputs(launch)
         }
 
@@ -556,6 +562,29 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    /// A saved copy that changed on disk: say why it cannot start and what to do.
+    private func unverifiedCopy(workflow: WorkflowDefinition) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Changed outside Pi", systemImage: "exclamationmark.triangle")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text("`.pi/workflows/\(workflow.id).yaml`")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+            if workflow.customization == .available {
+                Text(WorkflowCustomization.UnverifiedCopy.restoreAdvice)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("customizer.unverified")
     }
 
     private func notInstalled(workflow: WorkflowDefinition) -> some View {

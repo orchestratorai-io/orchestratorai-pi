@@ -388,4 +388,91 @@ final class WorkflowCustomizationTests: XCTestCase {
             .write(to: recipe, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try customizer.edit(id: "document-onboarding"))
     }
+
+    func testHandEditedCopyStaysListedCannotLaunchAndRestoresFromReviewedRecipe() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        var draft = try customizer.edit(id: "contract-review")
+        draft.values.slug = "acme-msa"
+        draft.values.title = "Acme MSA Review"
+        let first = try customizer.save(draft)
+        let url = yaml(first.id, in: project)
+        let tampered = try String(contentsOf: url, encoding: .utf8)
+            .replacingOccurrences(of: "profile: attorney-gate", with: "profile: unreviewed")
+        try tampered.write(to: url, atomically: true, encoding: .utf8)
+
+        // Listed with a reason instead of vanishing, and never launchable.
+        let entry = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: first.id, projectDirectory: project))
+        XCTAssertEqual(entry.status, .unverified)
+        XCTAssertEqual(entry.status.label, "Can't verify")
+        XCTAssertEqual(entry.title, "Acme MSA Review · v1")
+        XCTAssertEqual(entry.groupId, WorkflowCustomization.group)
+        XCTAssertEqual(entry.description, WorkflowCustomization.UnverifiedCopy.explanation)
+        XCTAssertNil(entry.launch)
+        XCTAssertFalse(entry.isReady)
+        XCTAssertEqual(entry.customization, .available)
+
+        // Restoring keeps the saved values and ID but rebuilds the run graph.
+        var restore = try customizer.edit(id: first.id)
+        XCTAssertEqual(restore.restores, first.id)
+        XCTAssertNil(restore.previous)
+        XCTAssertEqual(restore.values, first.values)
+        XCTAssertTrue(restore.recipe.steps.contains(where: \.isAttorneyGate))
+        XCTAssertTrue(restore.recipe.hasReportGuards)
+        XCTAssertTrue(customizer.issues(in: restore).isEmpty)
+        restore.values.slug = "other-id"
+        XCTAssertFalse(customizer.issues(in: restore).isEmpty)
+        restore.values.slug = first.values.slug
+
+        let second = try customizer.save(restore)
+        XCTAssertEqual(second.number, 2)
+        XCTAssertEqual(second.values, first.values)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), tampered)
+        let restored = try String(contentsOf: yaml(second.id, in: project), encoding: .utf8)
+        XCTAssertTrue(restored.contains("profile: attorney-gate"))
+        XCTAssertFalse(restored.contains("profile: unreviewed"))
+        let ready = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: second.id, projectDirectory: project))
+        XCTAssertTrue(ready.isReady)
+        XCTAssertTrue(customizer.canLaunch(try XCTUnwrap(ready.launch)))
+        XCTAssertEqual(LegalWorkflowCatalog.workflow(id: first.id, projectDirectory: project)?.status, .unverified)
+
+        // Without a restore draft, a taken workflow ID still cannot be reused.
+        var fresh = try customizer.edit(id: "contract-review")
+        fresh.values.slug = first.values.slug
+        XCTAssertThrowsError(try customizer.save(fresh)) { XCTAssertTrue($0 is WorkflowCustomization.DuplicateWorkflowID) }
+    }
+
+    func testUnreadableCopyIsListedWithRemovalAdviceAndNoRestore() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let first = try customizer.save(customizer.edit(id: "document-onboarding"))
+        let url = yaml(first.id, in: project)
+        try "name: \(first.id)\nflow: [unterminated\n".write(to: url, atomically: true, encoding: .utf8)
+
+        let entry = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: first.id, projectDirectory: project))
+        XCTAssertEqual(entry.status, .unverified)
+        XCTAssertEqual(entry.title, first.id)
+        XCTAssertNil(entry.launch)
+        XCTAssertEqual(entry.customization, .restricted(WorkflowCustomization.UnverifiedCopy.removeAdvice))
+        XCTAssertThrowsError(try customizer.edit(id: first.id))
+        XCTAssertNil(customizer.unverifiedCopy(id: "contract-review"))
+
+        // A valid header whose recipe no longer matches cannot be restored either.
+        let other = try customizer.save(customizer.edit(id: "compliance-audit"))
+        let otherURL = yaml(other.id, in: project)
+        try (try String(contentsOf: otherURL, encoding: .utf8) + "# hand edit\n")
+            .write(to: otherURL, atomically: true, encoding: .utf8)
+        let recipe = yaml("compliance-audit", in: project)
+        try (try String(contentsOf: recipe, encoding: .utf8) + "# changed\n")
+            .write(to: recipe, atomically: true, encoding: .utf8)
+        let otherEntry = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: other.id, projectDirectory: project))
+        XCTAssertEqual(otherEntry.status, .unverified)
+        XCTAssertEqual(otherEntry.customization, .restricted(WorkflowCustomization.UnverifiedCopy.removeAdvice))
+        XCTAssertThrowsError(try customizer.edit(id: other.id))
+
+        // A verified copy is never reported as unverified.
+        let good = try customizer.save(customizer.edit(id: "discovery-review"))
+        XCTAssertNil(customizer.unverifiedCopy(id: good.id))
+        XCTAssertEqual(LegalWorkflowCatalog.workflow(id: good.id, projectDirectory: project)?.status, .ready)
+    }
 }
