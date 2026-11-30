@@ -481,7 +481,9 @@ export async function checkClaim(client: DecisionClient, rubric: Rubric, claim: 
   const isFact = !fact || fact.type !== "noul" || fact.noul >= 0.5;
   // Dates are checked against the whole record, not the excerpt the model was shown.
   const missing = isFact ? missingDates(claim, fullRecord) : [];
-  if (missing.length && result.decision !== "block") {
+  // The date reason wins even when the rubric blocked too: a lenient citation guard turns the
+  // rubric's own blocks into review, and a date the record never states must stay a block.
+  if (missing.length) {
     return { decision: "block", reason: `states a date the record does not (${missing.join(", ")})`, result: { ...result, decision: "block" } };
   }
   return { decision: result.decision, reason: result.reason, result };

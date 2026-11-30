@@ -599,6 +599,60 @@ test("the Legal Research writing prompts ask for the Verified authorities quotat
   assert.notEqual(await run("Unverified authorities", "employees may use Residuals for every purpose"), "block");
 });
 
+test("the Legal Research writing prompts allow only the calendar dates the citation guard can find", async () => {
+  const yaml = fs.readFileSync(path.join(projectDir, ".pi", "workflows", "legal-research.yaml"), "utf8");
+  const spec = validateSpec(YAML.parse(guardBlock(yaml)!));
+  const check = spec.checks.find((c) => c.guard === "citations")!;
+  assert.equal(check.unsupported, "review");
+  assert.equal(check.record_text, "{params.question} {params.key_facts}");
+  const tasks = new Map<string, string>();
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    const { label, task } = node as { label?: unknown; task?: unknown };
+    if (typeof label === "string" && typeof task === "string") tasks.set(label, task.replace(/\s+/g, " "));
+    Object.values(node).forEach(walk);
+  };
+  walk(YAML.parse(yaml).flow);
+  // Every step whose text the citation guard reads: the memo is appended to the report verbatim.
+  for (const label of ["memo", "memo-revision", "report"]) {
+    const task = tasks.get(label);
+    assert.ok(task, label);
+    assert.match(task, /Write a calendar date \(a day, or a month and year, such as March 3, 2019 or March 2019\) only when that date appears in a file in \{params\.knowledge_dir\} or in the question or key facts;/, label);
+    assert.match(task, /any other calendar date blocks the whole report, even under Unverified authorities\./, label);
+    assert.match(task, /Cite an authority from outside that folder by its name, citation and year alone\./, label);
+  }
+  // The record the runtime builds: the supplied question and key facts, then the knowledge folder.
+  const record = [
+    { name: "supplied facts", text: fill(check.record_text!, {
+      question: "Can the recipient rely on the residuals clause?",
+      key_facts: "The NDA was signed on January 15, 2024 and the recipient hired two of the discloser's engineers." }) },
+    { name: "nda.md", text: "# Mutual NDA\nDated 2 February 2024.\nSection 7. Residuals. Recipient's employees may use Residuals for any purpose." },
+  ];
+  // Whether the rubric finds the rest of the statement in the folder or not (an outside authority is
+  // unverified, which the lenient guard sends to review), a date the record never states blocks.
+  const clients = {
+    unsupported: stub(() => ({ asserts_fact: 0.9, supported: 0.05, invented_detail: 0.3, fidelity: 1 })),
+    supported: stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 })),
+  };
+  for (const [name, client] of Object.entries(clients)) {
+    const run = async (statement: string) => (await citationGuard({ client, rubrics },
+      `# Legal research — residuals\n\n## Unverified authorities\n- ${statement}`,
+      record, { unsupported: check.unsupported, strict: check.strict, skip: check.skip })).decision;
+    for (const [statement, blocks] of [
+      // Name, citation and year alone.
+      ["Smith v. Jones, 512 F.3d 100 (2d Cir. 2019), construed a residuals clause narrowly against the recipient.", false],
+      // A day, or a month and year, that neither the facts nor the folder state.
+      ["Smith v. Jones, decided March 3, 2019, construed a residuals clause narrowly against the recipient.", true],
+      ["Smith v. Jones, decided in March 2019, construed a residuals clause narrowly against the recipient.", true],
+      // A date from the key facts or from a file in the folder, in any written form.
+      ["Courts read the residuals clause in the NDA signed on 15 January 2024 narrowly, per Smith v. Jones (2019).", false],
+      ["Courts read the residuals clause in the NDA dated February 2, 2024 narrowly, per Smith v. Jones (2019).", false],
+    ] as const) {
+      assert.equal(await run(statement) === "block", blocks, `${name}: ${statement}`);
+    }
+  }
+});
+
 test("citations: proposals pass, an unsupported fact blocks, an outage goes to review", async () => {
   const report = "Buyer should hold back 10% of the price for 18 months.\n\nNorthwind represents over 60% of revenue in 2026.";
   const client = stub((state) => (String(state.claim ?? state).includes("hold back") ? { asserts_fact: 0.1, supported: 0 } : { asserts_fact: 0.9, supported: 0.05 }));
