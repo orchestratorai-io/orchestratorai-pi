@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import type { Source } from "./follow-up-sources.ts";
+import { locateVerbatimQuote } from "./guards.ts";
 
 const HANDOFF_BYTES = 160 * 1024;
 const INVENTORY_BYTES = 32 * 1024;
@@ -150,12 +151,14 @@ export function resultProblem(result: AnalystResult, source: Source, budget: num
     ...result.findings.flatMap(({ quote, locator }) => locator === undefined ? [quote] : [quote, locator]),
     ...result.missingMaterials.map(({ quote }) => quote),
   ];
-  if (literals.some(value => !value.trim() || !source.text.includes(value))) {
-    return "Copy source fields and quotation text verbatim from the pinned original.";
+  if (literals.some(value => !locateVerbatimQuote(source.text, value))) {
+    return literals.some(value => value.trim() && source.text.includes(value) && !locateVerbatimQuote(source.text, value))
+      ? "Copy source fields and quotation text verbatim on whole words; a submitted value appears only inside longer words of the pinned original."
+      : "Copy source fields and quotation text verbatim from the pinned original.";
   }
   if (literals.some(value => !witnessed(value))) return "Read the pinned source lines supporting each submitted source field and quotation.";
-  if (result.missingMaterials.some(({ material, quote }) => !material.trim() || !quote.includes(material))) {
-    return "Each missing material must be named verbatim in its supporting quotation.";
+  if (result.missingMaterials.some(({ material, quote }) => !locateVerbatimQuote(quote, material))) {
+    return "Each missing material must be named verbatim, on whole words, in its supporting quotation.";
   }
 }
 
@@ -263,23 +266,36 @@ function quoteSpan(source: string, start: number, end: number, scope: string[]) 
 }
 
 
-/** Copy one value from a verified delivered range. An anchor pair includes all intervening text. */
+/** Whether `value` occurs in `source` on whole words, entirely inside one of `ranges`. */
+export function deliveredWholeWords(source: string, ranges: Range[], value: string): boolean {
+  for (let at = locateVerbatimQuote(source, value); at; at = locateVerbatimQuote(source, value, at.start + 1)) {
+    const { start, end } = at;
+    if (ranges.some(range => range.start <= start && end <= range.end)) return true;
+  }
+  return false;
+}
+
+/**
+ * Copy one value from a verified delivered range, starting and ending on whole words. An anchor
+ * pair includes all intervening text; a pair with more than one whole-word end in reach is ambiguous.
+ */
 export function selectExactText(source: string, pages: Range[], { kind, start, end }: ExactSelection): string | undefined {
   const limit = kind === "party" ? 160 : 450;
   if (!start.trim() || start.length > limit || (end !== undefined && (!end.trim() || end.length > limit))) return;
+  if (end === undefined) return deliveredWholeWords(source, pages, start) ? start : undefined;
   let selected: string | undefined;
   for (const page of pages) {
-    const text = source.slice(page.start, page.end);
-    if (end === undefined) {
-      if (text.includes(start)) return start;
-      continue;
-    }
-    for (let first = text.indexOf(start); first !== -1; first = text.indexOf(start, first + 1)) {
-      const window = text.slice(first, first + limit);
-      const last = window.indexOf(end, start.length);
-      if (last === -1) continue;
-      const candidate = window.slice(0, last + end.length);
-      if ((selected !== undefined && candidate !== selected) || window.indexOf(end, last + 1) !== -1) return;
+    for (let first = source.indexOf(start, page.start); first !== -1; first = source.indexOf(start, first + 1)) {
+      const reach = Math.min(first + limit, page.end);
+      if (first + start.length > reach) break;
+      const ends: number[] = [];
+      for (let last = source.indexOf(end, first + start.length); last !== -1 && last + end.length <= reach; last = source.indexOf(end, last + 1)) {
+        const span = source.slice(first, last + end.length);
+        if (locateVerbatimQuote(source, span, first)?.start === first) ends.push(last);
+      }
+      if (!ends.length) continue;
+      const candidate = source.slice(first, ends[0] + end.length);
+      if (ends.length > 1 || (selected !== undefined && candidate !== selected)) return;
       selected = candidate;
     }
   }

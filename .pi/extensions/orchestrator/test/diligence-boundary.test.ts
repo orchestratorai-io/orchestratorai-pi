@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { registerDiligenceAnalyst } from "../diligence-analyst.ts";
 import {
-  bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, INVENTORY_HEADER, InventoryCoverageError, projectDiligenceReferenceChoices, rememberDelivery, resultProblem, selectExactText, validReadRange,
+  bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, deliveredWholeWords, INVENTORY_HEADER, InventoryCoverageError, projectDiligenceReferenceChoices, rememberDelivery, resultProblem, selectExactText, validReadRange,
   type AnalystResult,
 } from "../diligence-boundary.ts";
 import { createSourceManifest, readPinnedSources, type Source } from "../follow-up-sources.ts";
@@ -125,6 +125,85 @@ test("exact selection copies a bounded literal or the entire unambiguous span be
   assert.equal(selectExactText(ambiguous, [{ start: 0, end: ambiguous.length }], { kind: "quote", start: "START", end: "END" }), undefined);
   const long = "A" + "x".repeat(159) + "B";
   assert.equal(selectExactText(long, [{ start: 0, end: long.length }], { kind: "party", start: "A", end: "B" }), undefined);
+});
+
+test("analyst results verify quotations, parties and locators on whole words only", () => {
+  const text = "Section 4.2(a) grants Northwind Ltd a non-exclusive licence.\n" +
+    "Consent shall not be unreasonably withheld.\nThe audited statements for fiscal 2024 were not provided.\n";
+  const pin = source(doc, text);
+  const withFinding = (finding: Partial<AnalystResult["findings"][number]>, extra: Partial<AnalystResult> = {}): AnalystResult => ({
+    ...reviewed(pin), findings: [{ topic: "Licence", severity: "HIGH", quote: "a non-exclusive licence.", ...finding }], ...extra,
+  });
+  const problem = (result: AnalystResult) => resultProblem(result, pin, 12 * 1024, () => true);
+  assert.equal(problem(withFinding({})), undefined);
+  assert.equal(problem(withFinding({ quote: "Consent shall not be unreasonably withheld.", locator: "Section 4.2(a)" })), undefined);
+  assert.equal(problem(withFinding({}, { parties: [{ name: "Northwind Ltd", role: "Licensor" }] })), undefined);
+  for (const fabricated of [
+    withFinding({ quote: "exclusive licence." }),
+    withFinding({ quote: "reasonably withheld." }),
+    withFinding({ quote: "-exclusive licence." }),
+    withFinding({ quote: "a non-exclusive licence.", locator: "Section 4" }),
+    withFinding({}, { parties: [{ name: "Northwind L", role: "Licensor" }] }),
+    withFinding({}, { title: "rants Northwind" }),
+  ]) assert.match(problem(fabricated)!, /only inside longer words/);
+  assert.match(problem(withFinding({ quote: "an exclusive licence." }))!, /verbatim from the pinned original/);
+  assert.match(problem(withFinding({ quote: " " }))!, /verbatim from the pinned original/);
+  const missing = (material: string): AnalystResult => ({
+    ...withFinding({}), missingMaterials: [{ material, quote: "The audited statements for fiscal 2024 were not provided." }],
+  });
+  assert.equal(problem(missing("audited statements")), undefined);
+  for (const material of ["audit", "statement", "fiscal 202", " "]) assert.match(problem(missing(material))!, /named verbatim, on whole words/);
+});
+
+test("delivery and exact selection witness a value only where it is delivered on whole words", () => {
+  const text = "The licence is non-exclusive licence terms.\nGrant: exclusive licence terms.\n";
+  const firstLine = [{ start: 0, end: text.indexOf("\n") }];
+  const whole = [{ start: 0, end: text.length }];
+  // The only delivered copy sits inside "non-exclusive"; the whole-word copy on line 2 was never read.
+  assert.equal(deliveredWholeWords(text, firstLine, "exclusive licence terms."), false);
+  assert.equal(deliveredWholeWords(text, whole, "exclusive licence terms."), true);
+  assert.equal(deliveredWholeWords(text, firstLine, "non-exclusive licence terms."), true);
+  assert.equal(selectExactText(text, firstLine, { kind: "quote", start: "exclusive licence" }), undefined);
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "exclusive licence" }), "exclusive licence");
+  assert.equal(selectExactText(text, firstLine, { kind: "quote", start: "exclusive", end: "terms." }), undefined);
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "exclusive", end: "terms." }), "exclusive licence terms.");
+  // Anchors are prefixes and suffixes of the span; only the span itself must start and end on whole words.
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "Grant: ex", end: "terms." }), "Grant: exclusive licence terms.");
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "rant:", end: "terms." }), undefined);
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "Grant:", end: "term" }), undefined);
+  assert.equal(selectExactText(text, whole, { kind: "party", start: "licen" }), undefined);
+  // A second end anchor counts toward ambiguity only when it is itself a whole word.
+  const clause = "Buyer may terminate. Buyer may not be terminated.";
+  const all = [{ start: 0, end: clause.length }];
+  assert.equal(selectExactText(clause, all, { kind: "quote", start: "Buyer may", end: "terminate" }), "Buyer may terminate");
+  const twice = "Buyer may terminate. Buyer may terminate.";
+  assert.equal(selectExactText(twice, [{ start: 0, end: twice.length }], { kind: "quote", start: "Buyer", end: "terminate." }), undefined);
+});
+
+test("the analyst hook blocks a partial-word literal and never issues a partial-word selection", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-analyst-whole-words-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "room"));
+  fs.writeFileSync(path.join(root, doc), "Licensor grants a non-exclusive licence.\n");
+  const manifest = createSourceManifest(root, { workflow: "due-diligence", params: { target: "room" } });
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  const select = registerDiligenceAnalyst({ on: (event: string, cb: any) => handlers.set(event, cb) } as any, () => ({
+    projectDir: root,
+    runForSession: () => ({ id: "run", workflow: "due-diligence", source_manifest_json: manifest, flow_json: null }),
+    latestStepOutput: () => JSON.stringify(inventory(doc)),
+  }) as any);
+  const ctx = { cwd: root, sessionManager: { getSessionFile: () => "child", getSessionDir: () => "run" } };
+  handlers.get("before_agent_start")!({ prompt: "Diligence boundary: analyst 0\nReview the source" }, ctx);
+  assert.deepEqual(select({ kind: "quote", start: "exclusive licence." }, ctx), { status: "unsupported", reason: "requires_review" });
+  assert.equal(select({ kind: "quote", start: "a non-exclusive licence." }, ctx).status, "exact");
+  const pin = readPinnedSources(root, manifest)[0];
+  const submit = (quote: string) => {
+    const { sourceSha256, ...result } = reviewed(pin);
+    result.findings = [{ topic: "Licence scope", severity: "HIGH", quote }];
+    return handlers.get("tool_call")!({ toolName: "pi_agents_submit_result", input: { result } }, ctx);
+  };
+  assert.match(submit("exclusive licence.").reason, /only inside longer words/);
+  assert.equal(submit("a non-exclusive licence."), undefined);
 });
 
 test("quote excerpts are stable for a delivered line and scoped to its run and source", () => {

@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { readPinnedSources, type Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
 import {
-  allowsShortQuoteIds, bindInventory, canonicalInventoryPath, completeHandoff, deliveredQuoteSpans, deliveredRead, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
+  allowsShortQuoteIds, bindInventory, canonicalInventoryPath, completeHandoff, deliveredQuoteSpans, deliveredRead, deliveredWholeWords, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
   PIN_ERROR, projectDiligenceReferenceChoices, rememberDelivery, resultProblem, selectExactText, shortQuoteId, validReadRange,
   type AnalystResult, type ExactSelection,
 } from "./diligence-boundary.ts";
@@ -283,8 +283,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
           findings: submitted.findings.map(finding => ({ ...finding, quote: resolve("quote", finding.quote) })),
           missingMaterials: submitted.missingMaterials.map(material => ({ ...material, quote: resolve("quote", material.quote) })),
         };
-        const problem = resultProblem(result, source, budget, value =>
-          pages.some(({ start, end }) => source.text.slice(start, end).includes(value)));
+        const problem = resultProblem(result, source, budget, value => deliveredWholeWords(source.text, pages, value));
         if (problem) throw new Error(problem);
         if (source.sha256) result.sourceSha256 = source.sha256;
         event.input.result = result;
