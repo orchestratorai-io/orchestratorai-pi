@@ -18,6 +18,21 @@ const REFERENCE_WORDS = new Set(["section", "clause", "article", "paragraph", "s
   .flatMap((word) => [word, word + "s"]));
 /** Units that measure the same thing; a restatement may only compare like with like. */
 const dimension = (unit: string) => unit === "percent" ? "rate" : "time";
+/**
+ * Periods that convert exactly: a year is twelve months and a quarter three,
+ * a week is seven days. Nothing else converts: a month is not thirty days, a
+ * year is not 365 days, a day is not 24 hours, and a business day is its own
+ * unit, so those must be quoted as written.
+ */
+const EXACT: Record<string, [base: string, factor: number]> = {
+  year: ["month", 12], quarter: ["month", 3], month: ["month", 1], week: ["day", 7], day: ["day", 1],
+};
+/** A quantity in the unit it converts to exactly ("1 year" is "12 month"), or as written when it converts to none. */
+const exact = (value: number, unit: string) => {
+  const [base, factor] = EXACT[unit] ?? [unit, 1];
+  return { base, amount: Math.round(value * factor * 1e9) / 1e9 };
+};
+const key = (value: number, unit: string) => { const { base, amount } = exact(value, unit); return `${amount} ${base}`; };
 
 /** The value of a spelled cardinal such as "one hundred and eighty"; NaN when the words do not form one number. */
 export function spelledNumber(words: string): number {
@@ -97,7 +112,9 @@ function numberTokens(text: string): NumberToken[] {
  * restate each other ("eighteen (18) months", "18 (eighteen) months",
  * "ten percent (10%)") must agree, as must digits restating digits with the
  * unit named ("15% (10%)", "30 (45) days"); a mismatch counts as a
- * contradiction. "Working days" are business days, and ".5%" is half a percent.
+ * contradiction, and so must a gloss in a unit that converts exactly
+ * ("12 months (1 year)" agrees, "12 months (2 years)" does not). "Working
+ * days" are business days, and ".5%" is half a percent.
  */
 export function readQuantities(text: string): NumberReading {
   const tokens = numberTokens(text);
@@ -241,14 +258,21 @@ export function readQuantities(text: string): NumberReading {
       const close = restatedUnit?.end ?? restated.end;
       const other = restated.unit ?? restatedUnit?.unit;
       // Digits restating digits ("15% (10%)", "30 days (45 days)") must name
-      // the same unit again on the same line; a bare "(3)" after a rate may
-      // be a list number, and "12 months (1 year)" or "30 days (1 month)" is
-      // a conversion gloss, read as a quantity of its own.
-      const restates = restated.spelled !== first.spelled ? !other || dimension(other) === dimension(unit)
-        : other === unit && !between(end - 1, end + 1).includes("\n");
+      // the unit again on the same line; a bare "(3)" after a rate may be a
+      // list number, and "30 days (1 month)" or "48 hours (2 days)" is a
+      // gloss in a unit that does not convert, read as a quantity of its own.
+      // A gloss in a unit that converts exactly ("12 months (1 year)", "one
+      // year (12 months)", "14 days (2 weeks)") is a restatement and must
+      // agree once converted; "12 months (2 years)" is a contradiction.
+      // Words glossed in digits of a unit that does not convert ("eighteen
+      // days (18 months)") still contradict.
+      const converts = Boolean(other && exact(1, other).base === exact(1, unit).base);
+      const mixed = restated.spelled !== first.spelled;
+      const restates = !other ? mixed
+        : converts ? mixed || !between(end - 1, end + 1).includes("\n") : mixed && dimension(other) === dimension(unit);
       if (mark(close) === ")" && restates) {
-        if (restated.malformed || restated.values.length !== 1 || restated.values[0] !== first.values[0] ||
-            (other && other !== unit)) contradictions++;
+        if (restated.malformed || restated.values.length !== 1 || (other && !converts) ||
+            key(restated.values[0], other ?? unit) !== key(first.values[0], unit)) contradictions++;
         end = close + 1;
       }
     }
@@ -281,7 +305,11 @@ export function spelledQuantities(text: string): number[] {
  * with a unit must appear with the same unit, so an analysis that says
  * "eighteen months" cannot pass against "18 days" or "twelve (12) months",
  * and "ten years" cannot pass against "10%". "10%", "10 percent" and "ten
- * per cent" are the same rate. A bare number need only appear somewhere.
+ * per cent" are the same rate. Periods that convert exactly are the same
+ * period: "one year" passes against "twelve (12) months", "two weeks"
+ * against "14 days" and "one quarter" against "three months", but "one
+ * month" does not pass against "30 days", nor "one day" against "24 hours".
+ * A bare number need only appear somewhere.
  * Malformed spelled cardinals and words that contradict their digits, on
  * either side, hold the finding for attorney review.
  */
@@ -325,8 +353,9 @@ function mismatch(claim: string, evidence: string, bare: boolean): TermMismatch 
   const quoted = readQuantities(evidence);
   if (inconsistent(quoted)) return "quote";
   if (inconsistent(stated)) return "claim";
-  const withUnit = new Set(quoted.quantities.filter(({ unit }) => unit).map(({ value, unit }) => `${value} ${unit}`));
+  // Periods compare once converted, so "one year" is supported by "twelve (12) months".
+  const withUnit = new Set(quoted.quantities.filter(({ unit }) => unit).map(({ value, unit }) => key(value, unit!)));
   const anywhere = new Set(quoted.quantities.map(({ value }) => value));
-  return stated.quantities.some(({ value, unit }) => unit ? !withUnit.has(`${value} ${unit}`) : bare && !anywhere.has(value))
+  return stated.quantities.some(({ value, unit }) => unit ? !withUnit.has(key(value, unit)) : bare && !anywhere.has(value))
     ? "missing" : undefined;
 }
