@@ -411,6 +411,27 @@ test("digits restating digits must agree when the unit is named", () => {
   assert.equal(unsupportedNumbers("The rate is 10% under Section 5(3).", "Section 5(3): the rate is 10%."), false);
 });
 
+test("subsection citations and line breaks are not digit restatements", () => {
+  for (const text of ["Clause 4(1) days", "Section 4(1)\nDay-to-day operations", "Clause 4(1) - Day-to-day operations",
+    "Clause 4(1) \u2014 Day-to-day operations", "Clause 4(1) \u2013 Day-to-day operations", "Section 4 (1) days",
+    "Article 4 (1) days", "s. 4 (1) days", "\u00a7 4 (1) days", "Claims survive 30 (45)\ndays",
+    ["The term is set out in Clause 4(1)", "Day-to-day operations continue."].join("\n"),
+    ["Claims survive 30 days", "(45 days) after notice is given."].join("\n"),
+    "Section 5. 5%", "...5%", "Article 2(a)", "5% (2026)", "10 days (plus 5 days)"]) {
+    assert.equal(readQuantities(text).contradictions, 0, text);
+  }
+  assert.equal(unsupportedNumbers("Day-to-day operations continue under Clause 4(1).",
+    ["Clause 4(1)", "Day-to-day operations continue."].join("\n")), false);
+});
+
+test("a conversion gloss between units is not a contradiction", () => {
+  for (const text of ["12 months (1 year)", "24 months (2 years)", "18 months (1.5 years)", "30 days (1 month)",
+    "90 days (3 months)", "14 days (2 weeks)", "48 hours (2 days)", "365 days (1 year)",
+    "5 business days (7 days)"]) assert.equal(readQuantities(text).contradictions, 0, text);
+  for (const text of ["15% (10%)", "30 days (45 days)", "30 (45) days", "12 months (18 months)",
+    "5 business days (6 business days)"]) assert.equal(readQuantities(text).contradictions, 1, text);
+});
+
 test("grouped thousands and words disagreeing with digits keep reading correctly", () => {
   assert.deepEqual(readQuantities("1,000 days").quantities, [{ value: 1000, unit: "day", spelled: false }]);
   assert.deepEqual(readQuantities("1,000%").quantities, [{ value: 1000, unit: "percent", spelled: false }]);

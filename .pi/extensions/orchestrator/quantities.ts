@@ -13,6 +13,9 @@ const UNITS: Record<string, string> = Object.fromEntries(
   ["day", "week", "month", "year", "quarter", "hour"].flatMap((unit) => [[unit, unit], [unit + "s", unit]]),
 );
 const RANGE_WORDS = new Set(["to", "through", "or", "and"]);
+/** Words that make the number after them a reference ("Clause 4(1)"), not a quantity restated. */
+const REFERENCE_WORDS = new Set(["section", "clause", "article", "paragraph", "schedule", "exhibit", "item", "rule"]
+  .flatMap((word) => [word, word + "s"]));
 /** Units that measure the same thing; a restatement may only compare like with like. */
 const dimension = (unit: string) => unit === "percent" ? "rate" : "time";
 
@@ -53,7 +56,8 @@ export function spelledNumber(words: string): number {
   return last && last !== "and" ? total + group : NaN;
 }
 
-type NumberToken = { num: number; percent: boolean } | { word: string } | { mark: string };
+/** `at` and `to` are the token's offsets in the text, so spacing and line breaks between tokens can be checked. */
+type NumberToken = ({ num: number; percent: boolean } | { word: string } | { mark: string }) & { at: number; to: number };
 type Value = {
   values: number[]; spelled: boolean; unit?: string; malformed: boolean; contradiction: boolean; end: number;
   /** The digits restating a unitless spelled number, as in "five (5) million dollars". */
@@ -74,11 +78,13 @@ function numberTokens(text: string): NumberToken[] {
   // A leading-dot decimal (".5%") is half a percent, not five; a dot after a
   // letter or digit ("s.11", "11.5.3") is a reference, not a decimal point.
   const pattern = /(\n[^\S\n]*\n)|((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|(?<![\p{L}\d.])\.\d+)(%)?|(\p{L}+)|[*_]|(\S)/gu;
-  for (const [, paragraph, digits, percent, word, mark] of normalized.matchAll(pattern)) {
-    if (paragraph) tokens.push({ mark: "\n" });
-    else if (digits) tokens.push({ num: Number(digits.replace(/,/g, "")), percent: Boolean(percent) });
-    else if (word) tokens.push({ word: word.toLowerCase() });
-    else if (mark) tokens.push({ mark });
+  for (const match of normalized.matchAll(pattern)) {
+    const [whole, paragraph, digits, percent, word, mark] = match;
+    const at = match.index, to = at + whole.length;
+    if (paragraph) tokens.push({ mark: "\n", at, to });
+    else if (digits) tokens.push({ num: Number(digits.replace(/,/g, "")), percent: Boolean(percent), at, to });
+    else if (word) tokens.push({ word: word.toLowerCase(), at, to });
+    else if (mark) tokens.push({ mark, at, to });
   }
   return tokens;
 }
@@ -98,6 +104,11 @@ export function readQuantities(text: string): NumberReading {
   const word = (i: number) => { const t = tokens[i]; return t && "word" in t ? t.word : undefined; };
   const mark = (i: number) => { const t = tokens[i]; return t && "mark" in t ? t.mark : undefined; };
   const numberWord = (i: number) => { const w = word(i); return w !== undefined && w in NUMBER_WORDS; };
+  // The text between two tokens: whether they touch, and whether a line break separates them.
+  const between = (i: number, j: number) => text.slice(tokens[i]?.to ?? 0, tokens[j]?.at ?? text.length);
+  // "Section 4", "s. 4", "§ 4": the number at `i` is a reference.
+  const reference = (i: number) => REFERENCE_WORDS.has(word(i - 1) ?? "") || mark(i - 1) === "§" ||
+    mark(i - 1) === "." && word(i - 2) === "s";
 
   const unitAt = (i: number): { unit: string; end: number } | undefined => {
     let j = mark(i) === "-" ? i + 1 : i;
@@ -155,10 +166,13 @@ export function readQuantities(text: string): NumberReading {
         }
       }
       // "30 (45) days": digits restating digits before the unit. A unit must
-      // follow, so a reference such as "Section 5(3)" is not a restatement.
+      // follow on the same line, with no dash between, and a space must come
+      // before the parenthesis: "Clause 4(1) days", "Section 4(1)\nDay-to-day"
+      // and "Clause 4(1) - Day-to-day" are references, not restatements.
       const numeral = tokens[i + 2];
       if (!nested && mark(i + 1) === "(" && numeral && "num" in numeral && !numeral.percent && !result.unit &&
-          mark(i + 3) === ")" && unitAt(i + 4)) {
+          mark(i + 3) === ")" && mark(i + 4) !== "-" && unitAt(i + 4) && /^\s+$/.test(between(i, i + 1)) &&
+          !between(i, i + 4).includes("\n") && !reference(i)) {
         result.contradiction = numeral.num !== t.num;
         result.end = i + 4;
       }
@@ -227,9 +241,11 @@ export function readQuantities(text: string): NumberReading {
       const close = restatedUnit?.end ?? restated.end;
       const other = restated.unit ?? restatedUnit?.unit;
       // Digits restating digits ("15% (10%)", "30 days (45 days)") must name
-      // the unit again; a bare "(3)" after a rate may be a list number.
+      // the same unit again on the same line; a bare "(3)" after a rate may
+      // be a list number, and "12 months (1 year)" or "30 days (1 month)" is
+      // a conversion gloss, read as a quantity of its own.
       const restates = restated.spelled !== first.spelled ? !other || dimension(other) === dimension(unit)
-        : Boolean(other && dimension(other) === dimension(unit));
+        : other === unit && !between(end - 1, end + 1).includes("\n");
       if (mark(close) === ")" && restates) {
         if (restated.malformed || restated.values.length !== 1 || restated.values[0] !== first.values[0] ||
             (other && other !== unit)) contradictions++;
