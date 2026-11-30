@@ -390,21 +390,35 @@ struct WorkflowCustomization {
         return names.filter { $0.hasPrefix(stem) }.compactMap { Int($0.dropFirst(stem.count)) }.max() ?? 0
     }
 
+    /// Keep filenames so verified copies and their pinned dependencies can exclude their own files.
+    struct WorkflowNameIndex {
+        fileprivate var filesByName: [String: Set<String>] = [:]
+        fileprivate var unreadableFiles: Set<String> = []
+
+        fileprivate func permits(_ expectedNames: Set<String>) -> Bool {
+            let expectedFiles = Set(expectedNames.map { "\($0).yaml" })
+            return unreadableFiles.isSubset(of: expectedFiles) && expectedNames.allSatisfy {
+                filesByName[$0, default: []].isSubset(of: expectedFiles)
+            }
+        }
+    }
+
     func savedLaunch(id: String) -> (spec: WorkflowLaunchSpec, status: WorkflowInstallStatus)? {
+        savedLaunch(id: id) { workflowNameIndex() }
+    }
+
+    func savedLaunch(id: String, names: () -> WorkflowNameIndex?) -> (spec: WorkflowLaunchSpec, status: WorkflowInstallStatus)? {
         guard let (version, recipe, yaml) = verified(id: id),
               let spec = WorkflowLaunchSpec.parse(yaml: yaml) else { return nil }
         if Self.needsNewVersion(recipe: recipe, yaml: yaml) {
             return (spec, .needsNewVersion)
         }
 
-        let namesAvailable = (try? withWorkflowDirectory { fd in
-            var expectedNames: Set<String> = [id]
-            if version.recipe == "contract-review" {
-                expectedNames.formUnion(Self.contractDependencies.keys)
-            }
-            let filenames = Set(expectedNames.map { "\($0).yaml" })
-            return try expectedNames.isDisjoint(with: workflowNames(in: fd, excluding: filenames))
-        }) == true
+        var expectedNames: Set<String> = [id]
+        if version.recipe == "contract-review" {
+            expectedNames.formUnion(Self.contractDependencies.keys)
+        }
+        let namesAvailable = names()?.permits(expectedNames) == true
         return (spec, namesAvailable ? .ready : .launchBlocked)
     }
 
@@ -440,19 +454,39 @@ struct WorkflowCustomization {
 
     private var directory: URL { projectDirectory.appendingPathComponent(".pi/workflows", isDirectory: true) }
 
-    private func workflowNames(in fd: Int32, excluding: Set<String> = []) throws -> [String] {
-        let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        var names: [String] = []
-        for url in urls where ["yaml", "yml", "json"].contains(url.pathExtension) && !excluding.contains(url.lastPathComponent) {
-            names.append(url.deletingPathExtension().lastPathComponent.lowercased())
-            // Pi accepts symlinked workflow files, so include their declared names in collision checks.
-            if let data = try Self.read(url.lastPathComponent, from: fd, allowSymlink: true),
-               let yaml = String(data: data, encoding: .utf8),
-               let name = (try? Yams.compose(yaml: yaml))?["name"]?.string {
-                names.append(name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    func workflowFiles() throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { ["yaml", "yml", "json"].contains($0.pathExtension) }
+    }
+
+    func workflowNameIndex(files: [URL]? = nil) -> WorkflowNameIndex? {
+        try? withWorkflowDirectory { fd in
+            let files = try files ?? workflowFiles()
+            var index = WorkflowNameIndex()
+            for file in files {
+                do {
+                    for name in try Self.workflowNames(for: file, in: fd) {
+                        index.filesByName[name, default: []].insert(file.lastPathComponent)
+                    }
+                } catch {
+                    index.unreadableFiles.insert(file.lastPathComponent)
+                }
             }
+            return index
         }
-        return names
+    }
+
+    private func workflowNames(in fd: Int32) throws -> [String] {
+        try workflowFiles().flatMap { try Self.workflowNames(for: $0, in: fd) }
+    }
+
+    private static func workflowNames(for file: URL, in fd: Int32) throws -> [String] {
+        let stem = file.deletingPathExtension().lastPathComponent.lowercased()
+        // Pi accepts symlinked workflow files, so include their declared names in collision checks.
+        guard let data = try read(file.lastPathComponent, from: fd, allowSymlink: true),
+              let yaml = String(data: data, encoding: .utf8),
+              let name = (try? Yams.compose(yaml: yaml))?["name"]?.string else { return [stem] }
+        return [stem, name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
     }
 
     /// Pin each directory by descriptor, rejecting symlinks for both workspace
