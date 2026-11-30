@@ -6,6 +6,8 @@ enum WorkflowInstallStatus: String, Hashable {
     case comingSoon
     case needsNewVersion
     case launchBlocked
+    /// A saved customized copy whose file no longer verifies. It never launches.
+    case unverified
 
     var label: String {
         switch self {
@@ -13,6 +15,7 @@ enum WorkflowInstallStatus: String, Hashable {
         case .comingSoon: return "Coming soon"
         case .needsNewVersion: return "Needs revision"
         case .launchBlocked: return "Launch blocked"
+        case .unverified: return "Can't verify"
         }
     }
 }
@@ -143,8 +146,16 @@ enum LegalWorkflowCatalog {
             let launch: WorkflowLaunchSpec?
             let status: WorkflowInstallStatus
             if WorkflowCustomization.owns(filename) {
-                guard url.pathExtension == "yaml",
-                      let saved = customizer.savedLaunch(id: filename, names: { names }) else { continue }
+                guard url.pathExtension == "yaml" else { continue }
+                guard let saved = customizer.savedLaunch(id: filename, names: { names }) else {
+                    // List a copy that no longer verifies instead of dropping it,
+                    // so counsel learns why it is missing and how to recover.
+                    if let copy = customizer.unverifiedCopy(id: filename), !known.contains(copy.id) {
+                        known.insert(copy.id)
+                        definitions.append(unverifiedDefinition(copy))
+                    }
+                    continue
+                }
                 launch = saved.spec
                 status = saved.status
             } else {
@@ -164,6 +175,16 @@ enum LegalWorkflowCatalog {
             ))
         }
         return definitions
+    }
+
+    static func unverifiedDefinition(_ copy: WorkflowCustomization.UnverifiedCopy) -> WorkflowDefinition {
+        typealias Copy = WorkflowCustomization.UnverifiedCopy
+        return WorkflowDefinition(
+            id: copy.id, title: copy.title, icon: "exclamationmark.triangle",
+            description: Copy.explanation, groupId: WorkflowCustomization.group,
+            status: .unverified, launch: nil,
+            customization: copy.canRestore ? .available : .restricted(Copy.removeAdvice)
+        )
     }
 
     /// The sidebar's sections: the five Legal groups in their order, then any group a
