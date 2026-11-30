@@ -55,6 +55,26 @@ test('new projection preserves substantive review notes beside synthetic approva
   }
 });
 
+test('v3 drops the approval-only partner change log and preserves mixed notes', () => {
+  const approved = 'The Partner Decision was "Approved" with no substantive attorney direction.';
+  const boilerplate = 'No changes were made to the memo body; this version marks the document as final and appends the required review, reference, change log, and limitations sections.';
+  const heading = '## Change log\r\n\r\n';
+  const findings = '## Findings\r\nThe consent condition remains open.\r\n\r\n';
+  const ending = '## Limitations\r\nThe consent exhibit was missing.';
+  const approvalOnly = findings + heading + approved + ' ' + boilerplate + '\r\n\r\n' + ending;
+  const correction = '- Corrected the consent deadline.\r\n';
+  const mixedLine = '- ' + approved + ' Counsel still requires the consent exhibit.\r\n';
+  const mixed = findings + heading + '- ' + approved + '\r\n' + correction + mixedLine + '\r\n' + ending;
+  assert.equal(deliverableForJudge(approvalOnly, currentReportProjection), findings + ending);
+  assert.equal(deliverableForJudge(mixed, currentReportProjection), findings + heading + correction + mixedLine + '\r\n' + ending);
+  assert.equal(deliverableForJudge(heading.replace('Change log', 'Reviewer decisions') + approved, currentReportProjection),
+    '## Reviewer decisions\r\n\r\n' + approved);
+  for (const historical of [undefined, 'exclude-source-excerpts-v1', 'exclude-source-excerpts-v2']) {
+    assert.equal(deliverableForJudge(approvalOnly, historical), findings + ending);
+    assert.equal(deliverableForJudge(mixed, historical), findings + ending);
+  }
+});
+
 test('new judge packets exclude attached context while legacy projection is byte-for-byte unchanged', () => {
   const claim = "# Memo\n\n## Findings\nThe contract says “Consent is required.”\n\n";
   const legacy = "## Verified source passages\n\n> This archival line was included.\n\n";

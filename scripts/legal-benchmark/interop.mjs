@@ -90,8 +90,11 @@ export const currentReportProjection = 'exclude-source-excerpts-v3';
 
 const contextHeading = /^## (?:Source excerpts \(mechanically attached\)|Verified source passages)[ \t]*(?:\r?\n|$)/iu;
 const referencesHeading = /^## References[ \t]*(?:\r?\n|$)/iu;
-const reviewHeading = /^## (?:Reviewer decisions|Change log)[ \t]*(?:\r?\n|$)/iu;
+const reviewHeading = /^## (Reviewer decisions|Change log)[ \t]*(?:\r?\n|$)/iu;
 const checkpointComment = 'Approved by the synthetic benchmark runner. No substantive attorney direction.';
+const partnerApproval = 'the partner decision was "approved" with no substantive attorney direction.';
+const memoFinalization = 'no changes were made to the memo body; this version marks the document as final and ' +
+  'appends the required review, reference, change log, and limitations sections.';
 
 function sourceMetadata(text) {
   const match = /^(?:\*\*Source:\*\*|\*\*Source\*\*:|Source:)\s+(.+?) \(SHA-256 ([a-f0-9]{64})\)$/iu.exec(text);
@@ -147,10 +150,16 @@ function removeReferenceCopies(section, sources) {
 }
 
 function removeSyntheticCheckpoints(section) {
-  if (!reviewHeading.test(section)) return section;
+  const review = reviewHeading.exec(section);
+  if (!review) return section;
+  const isChangeLog = review[1].toLowerCase() === 'change log';
   const [heading, ...lines] = section.match(/[^\n]*\n|[^\n]+$/gu);
   const kept = lines.filter(raw => {
     const line = raw.trim().replace(/^(?:[-+*]|\d+[.)])[ \t]+/u, '');
+    const normalized = line.toLowerCase();
+    if (isChangeLog && (normalized === partnerApproval || normalized === `${partnerApproval} ${memoFinalization}`)) {
+      return false;
+    }
     const comment = line
       .replace(/^\*\*(Gate \d+ Decision:)\*\*/iu, '$1')
       .replace(/^Gate \d+ Decision:[ \t]+(?:Decision:[ \t]+)?approved\.[ \t]+comment:[ \t]+/iu, '');
