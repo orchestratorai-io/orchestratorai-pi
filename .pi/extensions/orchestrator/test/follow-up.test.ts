@@ -170,50 +170,88 @@ test("follow-up requires the quote to identify one occurrence in the cited passa
 });
 
 test("gate follow-up source headings keep hidden comments out of citation locations", async (t) => {
+  const hidden = "<!-- hidden citation note -->";
+  const escapedAndCode = "\\*Assignment\\* `API_SCOPE`";
+  const escapedMarker = "Assignment \\<!-- authored marker -->";
   const cases = [
+    { name: "inline comment", heading: "Assignment " + hidden, label: "Assignment" },
     {
-      name: "inline comment", heading: "## Assignment <!-- hidden citation note -->",
-      location: "Assignment · line 3",
+      name: "escaped emphasis and a code span beside a hidden comment",
+      heading: escapedAndCode + " " + hidden, label: escapedAndCode,
     },
     {
-      name: "comment inside emphasis and matching literal in code",
-      heading: "## `<!-- visible example -->` **Assignment <!-- visible example -->**",
-      location: "<!-- visible example --> Assignment · line 3",
+      name: "escaped marker beside an identical hidden comment",
+      heading: escapedMarker + " <!-- authored marker -->", label: escapedMarker,
     },
     {
-      name: "comment-only heading", heading: "## <!-- hidden citation note -->",
-      location: "line 3",
+      name: "literal marker in code beside the same hidden comment inside emphasis",
+      heading: "`<!-- authored marker -->` **Assignment<!-- authored marker -->**",
+      label: "`<!-- authored marker -->` **Assignment**",
     },
     {
-      name: "escaped comment marker is visible text",
-      heading: "## Assignment \\<!-- visible example -->",
-      location: "Assignment \\<!-- visible example --> · line 3",
+      name: "comments inside nested emphasis with surrounding authored spaces",
+      heading: "***Assignment " + hidden + "*** " + hidden + " scope",
+      label: "***Assignment ***  scope",
     },
+    {
+      name: "comment in a link label beside an identical marker in its title",
+      heading: '[\\[Assignment\\]' + hidden + '](agreement.md "title ' + hidden + '")',
+      label: '[\\[Assignment\\]](agreement.md "title ' + hidden + '")',
+    },
+    {
+      name: "closing heading hashes retained",
+      heading: "Assignment " + hidden + " ###  ", label: "Assignment ###  ",
+    },
+    { name: "comment-only heading", heading: hidden, label: "" },
+    { name: "escaped marker is visible text", heading: escapedMarker, label: escapedMarker },
   ];
-  for (const { name, heading, location } of cases) {
+  for (const { name, heading, label } of cases) {
     await t.test(name, async (child) => {
-      const source = ["# Agreement", heading, QUOTE].join("\r\n");
-      const { db, request, revisions } = fixture(child, {
-        gate: true,
-        seed: (root) => fs.writeFileSync(path.join(root, "matter", "agreement.md"), source),
-      });
+      const setup = (title: string) => {
+        const source = ["# Contrat – 合意 😀", title, QUOTE].join("\r\n");
+        const state = fixture(child, {
+          gate: true,
+          seed: (root) => fs.writeFileSync(path.join(root, "matter", "agreement.md"), source),
+        });
+        return { ...state, source };
+      };
+      const { db, request, revisions, source } = setup("## " + heading);
       const run = db.getRun("run");
       const checkpoint = db.getCheckpoint("gate");
-      await runFollowUp(db, request, fake(child));
+      const ctx = fake(child);
+      await runFollowUp(db, request, ctx);
+      const prior = revisions();
+      assert.equal(prior[0].markdown, GATE_BASE);
+      await runFollowUp(db, { ...request, requestId: randomUUID() }, ctx);
 
-      const [before, after] = revisions();
-      assert.equal(before.markdown, GATE_BASE);
+      const after = revisions();
+      assert.equal(after.length, prior.length + 1);
+      assert.deepEqual(after.slice(0, -1), prior);
       assert.deepEqual(db.getRun("run"), run);
       assert.deepEqual(db.getCheckpoint("gate"), checkpoint);
       assert.equal(checkpoint?.status, "pending");
-      const finding = JSON.parse(after.pass_json!).findings[0];
+      const last = after.at(-1)!;
+      const finding = JSON.parse(last.pass_json!).findings[0];
       const start = source.indexOf(QUOTE);
+      const location = label ? label + " · line 3" : "line 3";
       assert.equal(finding.status, "found");
       assert.deepEqual(finding.verbatim_quotes, [{
         document: "matter/agreement.md", location,
         start, end: start + QUOTE.length, text: QUOTE,
       }]);
-      assert.doesNotMatch(after.markdown, /hidden citation note/);
+      assert.equal(source.slice(finding.verbatim_quotes[0].start, finding.verbatim_quotes[0].end), QUOTE);
+
+      const citations = (markdown: string) => markdown.split("\n").filter((line) => line.startsWith("**matter/"));
+      if (label) {
+        const control = setup("## " + label);
+        await runFollowUp(control.db, control.request, ctx);
+        const [expected] = citations(control.revisions().at(-1)!.markdown);
+        assert.ok(expected);
+        assert.deepEqual(citations(last.markdown), [expected, expected]);
+      } else {
+        const expected = "**matter/agreement\\.md · line 3**";
+        assert.deepEqual(citations(last.markdown), [expected, expected]);
+      }
     });
   }
 });

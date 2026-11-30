@@ -112,6 +112,57 @@ export function prepareSearch(topics: string[], sources: Source[]) {
   };
 }
 
+interface CommentSpan {
+  start: number;
+  end: number;
+}
+
+function linkLabelOffsets(raw: string, text: string, start: number): number[] | undefined {
+  // Marked removes escapes before brackets when tokenizing link and image labels.
+  // Map child token offsets back to the author’s spelling before cutting spans.
+  const offsets = [start];
+  let cursor = start;
+  for (let i = 0; i < text.length; i++) {
+    if (raw[cursor] === "\\" && (raw[cursor + 1] === "[" || raw[cursor + 1] === "]")) cursor++;
+    if (raw[cursor] !== text[i]) return;
+    offsets.push(++cursor);
+  }
+  if (raw[cursor] === "]") return offsets;
+}
+
+function commentSpans(source: string, tokens: MarkdownToken[]): CommentSpan[] {
+  const spans: CommentSpan[] = [];
+  let offset = 0;
+  for (const { type, raw, text, tokens: children } of tokens) {
+    if (!source.startsWith(raw, offset)) return [];
+    const end = offset + raw.length;
+    if (type === "html" && raw.startsWith("<!--")) {
+      spans.push({ start: offset, end });
+    } else if (children && text?.includes("<!--")) {
+      const nested = commentSpans(text, children);
+      if (type === "link" || type === "image") {
+        const opener = type === "image" ? "![" : "[";
+        const offsets = raw.startsWith(opener) && linkLabelOffsets(raw, text, opener.length);
+        if (offsets) {
+          for (const span of nested) spans.push({
+            start: offset + offsets[span.start], end: offset + offsets[span.end],
+          });
+        }
+      } else {
+        // Inline emphasis and strikethrough have matched delimiters around the child text.
+        const start = (raw.length - text.length) / 2;
+        if (Number.isInteger(start) && raw.slice(start, start + text.length) === text) {
+          for (const span of nested) spans.push({
+            start: offset + start + span.start, end: offset + start + span.end,
+          });
+        }
+      }
+    }
+    offset = end;
+  }
+  return offset === source.length ? spans : [];
+}
+
 function precedingHeading(lines: string[]): string | undefined {
   // Only a top-level ATX heading can label the quoted lines. Lexing complete
   // preceding lines keeps container boundaries and fence rules in the parser.
@@ -121,19 +172,18 @@ function precedingHeading(lines: string[]): string | undefined {
   const heading = sourceMarkdown.lexer(prefix).findLast((token) =>
     token.type === "heading" && /^#{1,6}[ \t]+/.test(token.raw));
   const label = heading?.raw.match(/^#{1,6}[ \t]+([^\n]*)/)?.[1].trimStart();
-  if (!heading?.tokens || !label?.includes("<!--")) return label;
+  if (!heading?.tokens || !heading.text?.includes("<!--") || !label?.startsWith(heading.text)) return label;
 
-  // HTML comments are hidden in Markdown, while escaped text and code spans are visible.
-  let hasComment = false;
-  const visibleText = (tokens: MarkdownToken[]): string => tokens.map((token) => {
-    if (token.type === "html" && token.raw.startsWith("<!--")) {
-      hasComment = true;
-      return "";
-    }
-    return token.tokens ? visibleText(token.tokens) : token.text ?? token.raw;
-  }).join("");
-  const visible = visibleText(heading.tokens);
-  return hasComment ? visible.trim() || undefined : label;
+  const spans = commentSpans(heading.text, heading.tokens);
+  if (!spans.length) return label;
+  let visible = "";
+  let offset = 0;
+  for (const { start, end } of spans) {
+    visible += heading.text.slice(offset, start);
+    offset = end;
+  }
+  visible = (visible + heading.text.slice(offset)).trim();
+  return visible ? visible + label.slice(heading.text.length) : undefined;
 }
 
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
