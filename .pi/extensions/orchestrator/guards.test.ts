@@ -159,6 +159,8 @@ test("a verbatim checklist quotation must state the periods and rates its item d
     ["The general representations survive **twelve** months; confirm the survival period.", reps, "pass"],
     ["The indemnity cap is 10% of the $40 million Purchase Price.", cap, "pass"],
     ["Claims notice is due within thirty (30) business days.", notice, "pass"],
+    ["Claims notice is due within thirty working days.", notice, "pass"],
+    ["Claims notice is due within 18 working days.", notice, "review"],
     ["Confirm the indemnity cap with the Seller.", cap, "pass"],
   ] as const) {
     const result = await run(item, quote);

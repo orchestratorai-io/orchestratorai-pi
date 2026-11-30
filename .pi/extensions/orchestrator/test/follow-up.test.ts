@@ -371,6 +371,76 @@ test("a label followed by a parenthetical quantity is not a restatement", () => 
     "The holdback is ten percent (15%)."]) assert.ok(readQuantities(text).contradictions > 0, text);
 });
 
+test("a leading-dot decimal is a fraction, not the digits after the dot", () => {
+  for (const text of [".5%", "a rate of .5% per annum", "(.5%)", "$.50"]) {
+    assert.deepEqual(readQuantities(text).quantities.map(({ value }) => value), [0.5], text);
+  }
+  assert.equal(unsupportedNumbers("Interest accrues at .5% per month.", "Interest accrues at 5% per month."), true);
+  assert.equal(unsupportedNumbers("Interest accrues at 5% per month.", "Interest accrues at .5% per month."), true);
+  assert.equal(unsupportedNumbers("Interest accrues at 0.5% per month.", "Interest accrues at .5% per month."), false);
+  // A dot after a letter or digit is a reference, not a decimal point.
+  assert.deepEqual(readQuantities("MSA s.11").quantities.map(({ value }) => value), [11]);
+  assert.deepEqual(readQuantities("clause 11.5.3").quantities.map(({ value }) => value), [11.5, 3]);
+});
+
+test("a working day is a business day", () => {
+  for (const text of ["5 working days", "five working days", "5 working-days", "a five-working-day cure period"]) {
+    assert.deepEqual(readQuantities(text).quantities.map(({ value, unit }) => ({ value, unit })),
+      [{ value: 5, unit: "business day" }], text);
+  }
+  assert.equal(unsupportedNumbers("Cure within 5 business days.", "Cure within five working days."), false);
+  assert.equal(unsupportedNumbers("Cure within 18 working days.", "Cure within 5 working days."), true);
+  assert.equal(unsupportedNumbers("Cure within 5 days.", "Cure within five working days."), true);
+  assert.equal(unsupportedNumbers("Cure within 5 working days.", "Cure within five calendar days."), true);
+});
+
+test("digits restating digits must agree when the unit is named", () => {
+  for (const text of ["The holdback is 15% (10%).", "Claims survive 30 days (45 days).", "Claims survive 30 (45) days.",
+    "The holdback is 15 percent (10 percent)."]) {
+    assert.equal(readQuantities(text).contradictions, 1, text);
+    assert.equal(unsupportedNumbers("The figure is 10%; claims survive 45 days.", text), true, text);
+  }
+  for (const text of ["The holdback is 10% (10%).", "Claims survive 30 days (30 days).", "Claims survive 30 (30) days."]) {
+    const reading = readQuantities(text);
+    assert.equal(reading.contradictions, 0, text);
+    assert.equal(reading.quantities.length, 1, text);
+  }
+  // Subsection references and list numbers are not restatements.
+  for (const text of ["Section 5(3) of the MSA", "Section 5 (3) applies", "a rate of 10% (3) the term", "Tier 1 (10%)",
+    "Phase 1 (6 months)"]) assert.equal(readQuantities(text).contradictions, 0, text);
+  assert.equal(unsupportedNumbers("The rate is 10% under Section 5(3).", "Section 5(3): the rate is 10%."), false);
+});
+
+test("subsection citations and line breaks are not digit restatements", () => {
+  for (const text of ["Clause 4(1) days", "Section 4(1)\nDay-to-day operations", "Clause 4(1) - Day-to-day operations",
+    "Clause 4(1) \u2014 Day-to-day operations", "Clause 4(1) \u2013 Day-to-day operations", "Section 4 (1) days",
+    "Article 4 (1) days", "s. 4 (1) days", "\u00a7 4 (1) days", "Claims survive 30 (45)\ndays",
+    ["The term is set out in Clause 4(1)", "Day-to-day operations continue."].join("\n"),
+    ["Claims survive 30 days", "(45 days) after notice is given."].join("\n"),
+    "Section 5. 5%", "...5%", "Article 2(a)", "5% (2026)", "10 days (plus 5 days)"]) {
+    assert.equal(readQuantities(text).contradictions, 0, text);
+  }
+  assert.equal(unsupportedNumbers("Day-to-day operations continue under Clause 4(1).",
+    ["Clause 4(1)", "Day-to-day operations continue."].join("\n")), false);
+});
+
+test("a conversion gloss between units is not a contradiction", () => {
+  for (const text of ["12 months (1 year)", "24 months (2 years)", "18 months (1.5 years)", "30 days (1 month)",
+    "90 days (3 months)", "14 days (2 weeks)", "48 hours (2 days)", "365 days (1 year)",
+    "5 business days (7 days)"]) assert.equal(readQuantities(text).contradictions, 0, text);
+  for (const text of ["15% (10%)", "30 days (45 days)", "30 (45) days", "12 months (18 months)",
+    "5 business days (6 business days)"]) assert.equal(readQuantities(text).contradictions, 1, text);
+});
+
+test("grouped thousands and words disagreeing with digits keep reading correctly", () => {
+  assert.deepEqual(readQuantities("1,000 days").quantities, [{ value: 1000, unit: "day", spelled: false }]);
+  assert.deepEqual(readQuantities("1,000%").quantities, [{ value: 1000, unit: "percent", spelled: false }]);
+  assert.equal(unsupportedNumbers("Claims survive 1000 days.", "Claims survive 1,000 days."), false);
+  for (const text of ["15 (ten) percent", "ten percent (15 percent)", "ten (15) percent"]) {
+    assert.ok(readQuantities(text).contradictions > 0, text);
+  }
+});
+
 test("spelled dash and en-dash ranges yield both bounds", () => {
   for (const [text, low, high, unit] of [
     ["twelve\u2013eighteen months", 12, 18, "month"], ["twelve-eighteen months", 12, 18, "month"],
