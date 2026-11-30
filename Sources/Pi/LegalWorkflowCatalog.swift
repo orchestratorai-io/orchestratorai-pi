@@ -1,14 +1,16 @@
 import Foundation
 
-/// Honest install status for Legal catalog entries.
+/// Readiness for new runs from a Legal catalog entry.
 enum WorkflowInstallStatus: String, Hashable {
     case ready
     case comingSoon
+    case needsNewVersion
 
     var label: String {
         switch self {
         case .ready: return "Ready"
         case .comingSoon: return "Coming soon"
+        case .needsNewVersion: return "Needs revision"
         }
     }
 }
@@ -26,7 +28,7 @@ struct WorkflowDefinition: Identifiable, Hashable {
     let description: String
     let groupId: String
     let status: WorkflowInstallStatus
-    /// Present only when `.pi/workflows/{id}.yaml` exists; carries the launch UI.
+    /// Launch metadata from the installed workflow, including copies that need revision.
     let launch: WorkflowLaunchSpec?
 
     var isReady: Bool { status == .ready && launch != nil }
@@ -102,6 +104,7 @@ enum LegalWorkflowCatalog {
 
     static func workflows(projectDirectory: URL) -> [WorkflowDefinition] {
         let workflowsDir = projectDirectory.appendingPathComponent(".pi/workflows")
+        let customizer = WorkflowCustomization(projectDirectory: projectDirectory)
         var definitions = seed.map { entry -> WorkflowDefinition in
             let yamlURL = workflowsDir.appendingPathComponent("\(entry.id).yaml")
             let launch = WorkflowLaunchSpec.load(from: yamlURL).flatMap {
@@ -129,13 +132,17 @@ enum LegalWorkflowCatalog {
         for url in extra {
             let filename = url.deletingPathExtension().lastPathComponent
             let launch: WorkflowLaunchSpec?
+            let status: WorkflowInstallStatus
             if WorkflowCustomization.owns(filename) {
-                guard url.pathExtension == "yaml" else { continue }
-                launch = WorkflowCustomization(projectDirectory: projectDirectory).launchSpec(id: filename)
+                guard url.pathExtension == "yaml",
+                      let saved = customizer.savedLaunch(id: filename) else { continue }
+                launch = saved.spec
+                status = saved.needsNewVersion ? .needsNewVersion : .ready
             } else {
                 launch = WorkflowLaunchSpec.load(from: url).flatMap {
                     WorkflowCustomization.owns($0.workflowName) ? nil : $0
                 }
+                status = .ready
             }
             guard let launch, !launch.groupId.isEmpty else { continue }
             let id = launch.workflowName
@@ -143,7 +150,7 @@ enum LegalWorkflowCatalog {
             known.insert(id)
             definitions.append(WorkflowDefinition(
                 id: id, title: launch.title, icon: launch.icon, description: launch.description,
-                groupId: launch.groupId, status: .ready, launch: launch
+                groupId: launch.groupId, status: status, launch: launch
             ))
         }
         return definitions

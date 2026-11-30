@@ -71,7 +71,7 @@ final class WorkflowCustomizationTests: XCTestCase {
                 XCTFail("The runtime guard reader needs a literal fence in the saved YAML for \(id).")
                 continue
             }
-            let launch = try XCTUnwrap(customizer.launchSpec(id: saved.id))
+            let launch = try XCTUnwrap(customizer.savedLaunch(id: saved.id)?.spec)
             XCTAssertTrue(customizer.canLaunch(launch), id)
             XCTAssertEqual(launch.fields, draft.recipe.launch.fields, id)
             XCTAssertEqual(launch.review, draft.recipe.launch.review, id)
@@ -105,6 +105,36 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertEqual(launch.title, "Synthetic intake · v1")
         XCTAssertFalse(launch.canStart(hasInput: false, values: launch.initialValues()))
         XCTAssertTrue(customizer.canLaunch(launch))
+    }
+
+    func testLegacyGuardlessCopyOffersRevisionBeforeLaunch() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let first = try customizer.save(customizer.edit(id: "contract-review"))
+        let file = yaml(first.id, in: project)
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        let root = try XCTUnwrap(Yams.compose(yaml: saved))
+        let header = try XCTUnwrap(saved.split(separator: "\n", maxSplits: 1).first)
+        // Reproduce the older serializer, which hid the guard fence in a quoted doc.
+        let legacy = Data("\(header)\n\(try Yams.serialize(node: root, allowUnicode: false))".utf8)
+        try legacy.write(to: file)
+
+        let oldEntry = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: first.id, projectDirectory: project))
+        XCTAssertEqual(oldEntry.status, .needsNewVersion)
+        XCTAssertFalse(oldEntry.isReady)
+        XCTAssertFalse(customizer.canLaunch(try XCTUnwrap(oldEntry.launch)))
+
+        let revision = try customizer.edit(id: first.id)
+        XCTAssertEqual(revision.values, first.values)
+        XCTAssertTrue(revision.recipe.steps.contains(where: \.isAttorneyGate))
+        let second = try customizer.save(revision)
+        XCTAssertEqual(second.number, 2)
+        XCTAssertEqual(try Data(contentsOf: file), legacy)
+
+        let newEntry = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: second.id, projectDirectory: project))
+        XCTAssertTrue(newEntry.isReady)
+        XCTAssertTrue(customizer.canLaunch(try XCTUnwrap(newEntry.launch)))
+        XCTAssertEqual(LegalWorkflowCatalog.workflow(id: first.id, projectDirectory: project)?.status, .needsNewVersion)
     }
 
     func testDraftRejectsInvalidChoiceAndPathAndExtraInputs() throws {
@@ -146,7 +176,7 @@ final class WorkflowCustomizationTests: XCTestCase {
         let project = try workspace(copyRecipes: true)
         let customizer = WorkflowCustomization(projectDirectory: project)
         let first = try customizer.save(customizer.edit(id: "contract-review"))
-        let launch = try XCTUnwrap(customizer.launchSpec(id: first.id))
+        let launch = try XCTUnwrap(customizer.savedLaunch(id: first.id)?.spec)
         let revision = try customizer.edit(id: first.id)
 
         let alias = project.appendingPathComponent(".pi/workflows/alternate.json")
@@ -159,7 +189,7 @@ final class WorkflowCustomizationTests: XCTestCase {
         let content = try String(contentsOf: url, encoding: .utf8)
         try content.replacingOccurrences(of: "profile: attorney-gate", with: "profile: unreviewed")
             .write(to: url, atomically: true, encoding: .utf8)
-        XCTAssertNil(customizer.launchSpec(id: first.id))
+        XCTAssertNil(customizer.savedLaunch(id: first.id))
         XCTAssertFalse(customizer.canLaunch(launch))
         XCTAssertThrowsError(try customizer.save(revision))
 

@@ -408,7 +408,8 @@ struct ContentView: View {
                             .foregroundStyle(.blue.opacity(0.75))
                     }
 
-                    if workflow.isReady, WorkflowCustomization.reviewedRecipes[workflow.id] != nil || WorkflowCustomization.owns(workflow.id) {
+                    if workflow.launch != nil,
+                       WorkflowCustomization.reviewedRecipes[workflow.id] != nil || WorkflowCustomization.owns(workflow.id) {
                         Button {
                             openCustomizer(for: workflow)
                         } label: {
@@ -455,6 +456,37 @@ struct ContentView: View {
 
     @ViewBuilder
     private func launchControls(workflow: WorkflowDefinition, launch: WorkflowLaunchSpec) -> some View {
+        if workflow.status == .needsNewVersion {
+            Label("Choose Customize… and Save New Version to restore the report guards before starting a new run.",
+                  systemImage: "exclamationmark.circle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("customizer.needs_revision")
+        } else {
+            launchInputs(launch)
+        }
+
+        HStack {
+            Button {
+                startRun(workflow: workflow, launch: launch)
+            } label: {
+                Label(runner.isRunning ? "Working…" : "Start local workflow", systemImage: "play.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!workflow.isReady || !canStart(launch) || runner.isRunning || !projectTrusted)
+            .accessibilityIdentifier("launch.start")
+
+            if runner.isRunning {
+                Button("Stop", role: .destructive) {
+                    runner.stop()
+                }
+                .accessibilityIdentifier("launch.stop")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func launchInputs(_ launch: WorkflowLaunchSpec) -> some View {
         if launch.inputKind != .none {
             Button {
                 showingImporter = true
@@ -513,24 +545,6 @@ struct ContentView: View {
                     .disabled(!exists)
                     .accessibilityIdentifier("launch.sample.\(sample.id)")
                 }
-            }
-        }
-
-        HStack {
-            Button {
-                startRun(workflow: workflow, launch: launch)
-            } label: {
-                Label(runner.isRunning ? "Working…" : "Start local workflow", systemImage: "play.fill")
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(!canStart(launch) || runner.isRunning || !projectTrusted)
-            .accessibilityIdentifier("launch.start")
-
-            if runner.isRunning {
-                Button("Stop", role: .destructive) {
-                    runner.stop()
-                }
-                .accessibilityIdentifier("launch.stop")
             }
         }
     }
@@ -630,7 +644,7 @@ struct ContentView: View {
     }
 
     private func startRun(workflow: WorkflowDefinition, launch: WorkflowLaunchSpec) {
-        guard canStart(launch), projectTrusted, !runner.isRunning else { return }
+        guard workflow.isReady, canStart(launch), projectTrusted, !runner.isRunning else { return }
         if WorkflowCustomization.owns(workflow.id), !customizer.canLaunch(launch) {
             runner.errorMessage = "Pi could not verify this customized workflow for launch. Reopen the workspace or save a new version from the reviewed recipe."
             return
