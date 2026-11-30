@@ -169,6 +169,55 @@ test("follow-up requires the quote to identify one occurrence in the cited passa
   }]);
 });
 
+test("gate follow-up source headings keep hidden comments out of citation locations", async (t) => {
+  const cases = [
+    {
+      name: "inline comment", heading: "## Assignment <!-- hidden citation note -->",
+      location: "Assignment · line 3",
+    },
+    {
+      name: "comment inside emphasis and matching literal in code",
+      heading: "## `<!-- visible example -->` **Assignment <!-- visible example -->**",
+      location: "<!-- visible example --> Assignment · line 3",
+    },
+    {
+      name: "comment-only heading", heading: "## <!-- hidden citation note -->",
+      location: "line 3",
+    },
+    {
+      name: "escaped comment marker is visible text",
+      heading: "## Assignment \\<!-- visible example -->",
+      location: "Assignment \\<!-- visible example --> · line 3",
+    },
+  ];
+  for (const { name, heading, location } of cases) {
+    await t.test(name, async (child) => {
+      const source = ["# Agreement", heading, QUOTE].join("\r\n");
+      const { db, request, revisions } = fixture(child, {
+        gate: true,
+        seed: (root) => fs.writeFileSync(path.join(root, "matter", "agreement.md"), source),
+      });
+      const run = db.getRun("run");
+      const checkpoint = db.getCheckpoint("gate");
+      await runFollowUp(db, request, fake(child));
+
+      const [before, after] = revisions();
+      assert.equal(before.markdown, GATE_BASE);
+      assert.deepEqual(db.getRun("run"), run);
+      assert.deepEqual(db.getCheckpoint("gate"), checkpoint);
+      assert.equal(checkpoint?.status, "pending");
+      const finding = JSON.parse(after.pass_json!).findings[0];
+      const start = source.indexOf(QUOTE);
+      assert.equal(finding.status, "found");
+      assert.deepEqual(finding.verbatim_quotes, [{
+        document: "matter/agreement.md", location,
+        start, end: start + QUOTE.length, text: QUOTE,
+      }]);
+      assert.doesNotMatch(after.markdown, /hidden citation note/);
+    });
+  }
+});
+
 test("gate follow-up anchors quotes after list fences and nonbreaking-space false closers", async (t) => {
   const cases = [
     {

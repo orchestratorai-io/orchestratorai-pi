@@ -5,7 +5,13 @@ import type { Source, SourceAudit } from "./follow-up-sources.ts";
 // Use the Markdown parser installed with the pinned workspace runtime.
 const requireRuntime = createRequire(new URL("../../runtime/package.json", import.meta.url));
 const { Marked } = requireRuntime("marked");
-const sourceMarkdown: { lexer(text: string): { type: string; raw: string }[] } = new Marked();
+interface MarkdownToken {
+  type: string;
+  raw: string;
+  text?: string;
+  tokens?: MarkdownToken[];
+}
+const sourceMarkdown: { lexer(text: string): MarkdownToken[] } = new Marked();
 
 const PASSAGE_SIZE = 1_400;
 const OVERLAP = 500;
@@ -112,9 +118,22 @@ function precedingHeading(lines: string[]): string | undefined {
   // The pinned lexer accepts a bare delimiter where a trailing tab would
   // keep the fence open. Strip only ASCII spacing after delimiter-only lines.
   const prefix = (lines.join("\n") + "\n").replace(/(^[ \t]*(?:`{3,}|~{3,}))[ \t]+$/gm, "$1");
-  return sourceMarkdown.lexer(prefix).findLast((token) =>
-    token.type === "heading" && /^#{1,6}[ \t]+/.test(token.raw))?.raw
-    .match(/^#{1,6}[ \t]+([^\n]*)/)?.[1].trimStart();
+  const heading = sourceMarkdown.lexer(prefix).findLast((token) =>
+    token.type === "heading" && /^#{1,6}[ \t]+/.test(token.raw));
+  const label = heading?.raw.match(/^#{1,6}[ \t]+([^\n]*)/)?.[1].trimStart();
+  if (!heading?.tokens || !label?.includes("<!--")) return label;
+
+  // HTML comments are hidden in Markdown, while escaped text and code spans are visible.
+  let hasComment = false;
+  const visibleText = (tokens: MarkdownToken[]): string => tokens.map((token) => {
+    if (token.type === "html" && token.raw.startsWith("<!--")) {
+      hasComment = true;
+      return "";
+    }
+    return token.tokens ? visibleText(token.tokens) : token.text ?? token.raw;
+  }).join("");
+  const visible = visibleText(heading.tokens);
+  return hasComment ? visible.trim() || undefined : label;
 }
 
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
