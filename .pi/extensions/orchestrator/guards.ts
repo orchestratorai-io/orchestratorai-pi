@@ -66,17 +66,39 @@ const DIGIT = /\p{N}/u;
 const HYPHEN = /[-‐‑]/u;
 const APOSTROPHE = /['’]/u;
 const NUMBER_SEPARATOR = /[.,/]/u;
+const SIGN = /[-+‐‑‒–−﹣－＋]/u;
+const CURRENCY = /\p{Sc}/u;
 const test = (pattern: RegExp, ch: string | undefined) => ch !== undefined && pattern.test(ch);
+
+/** Whether a number starts at `at`: a digit, after any currency symbols and one leading decimal point. */
+function numberStarts(text: string, at: number): boolean {
+  while (test(CURRENCY, text[at])) at++;
+  if (text[at] === ".") at++;
+  return test(DIGIT, text[at]);
+}
+
+/**
+ * Whether a number cut at `at` loses its unary sign or leading decimal point: the character
+ * before it, past any currency symbols, is a sign ("-5%", "−$10M", "+5%"), or the character
+ * just before it is a decimal point (".5%"). A spaced sign ("- 5%") is a bullet or operator.
+ */
+function dropsNumberPrefix(text: string, at: number): boolean {
+  if (!numberStarts(text, at)) return false;
+  if (text[at - 1] === ".") return true;
+  let before = at - 1;
+  while (test(CURRENCY, text[before])) before--;
+  return test(SIGN, text[before]);
+}
 
 /**
  * Whether `joiner` holds `left` and `right` together as one word: a hyphen between letters or
  * digits ("non-exclusive", "2026-01-15"), an apostrophe between letters ("can't", "Company’s"),
- * or a separator between digits ("18.5", "1,000,000", "01/15").
+ * or a separator or sign between digits ("18.5", "1,000,000", "01/15", "3–5", "3−5").
  */
 function joins(left: string | undefined, joiner: string | undefined, right: string | undefined): boolean {
   if (test(HYPHEN, joiner)) return test(WORD, left) && test(WORD, right);
   if (test(APOSTROPHE, joiner)) return test(LETTER, left) && test(LETTER, right);
-  if (test(NUMBER_SEPARATOR, joiner)) return test(DIGIT, left) && test(DIGIT, right);
+  if (test(NUMBER_SEPARATOR, joiner) || test(SIGN, joiner)) return test(DIGIT, left) && test(DIGIT, right);
   return false;
 }
 
@@ -89,6 +111,9 @@ function joins(left: string | undefined, joiner: string | undefined, right: stri
 function continuesWord(text: string, edge: number, outside: number): boolean {
   const step = outside - edge;
   const inner = text[edge], outer = text[outside];
+  // A number's sign and leading decimal point belong to it: "5%" is not whole inside "-5%" or
+  // ".5%", nor "$10M" inside "-$10M"; a quotation ending "rate of -" or "at $" cuts the number off.
+  if (step < 0 ? dropsNumberPrefix(text, edge) : (test(SIGN, inner) || inner === "." || test(CURRENCY, inner)) && numberStarts(text, outside)) return true;
   if (test(WORD, inner) && test(WORD, outer)) return true;
   if (test(WORD, inner) && joins(inner, outer, text[outside + step])) return true;
   return joins(outer, inner, text[edge - step]);
@@ -99,7 +124,8 @@ function continuesWord(text: string, edge: number, outside: number): boolean {
  * that starts and ends on whole words. No whitespace or Unicode folding. Hyphenated compounds,
  * formatted numbers and contractions are whole words, so "exclusive licence" is not found in
  * "non-exclusive licence", "reasonably withheld" in "unreasonably withheld", "5% per annum" in
- * "18.5% per annum", nor "that Buyer can" in "that Buyer can't".
+ * "18.5% per annum", ".5% per annum" or "-5% per annum", "$10M" in "-$10M", nor "that Buyer
+ * can" in "that Buyer can't".
  */
 export function locateVerbatimQuote(source: string, quote: string, fromIndex = 0): { start: number; end: number } | undefined {
   if (!quote.trim()) return;

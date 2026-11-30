@@ -251,11 +251,50 @@ test("numbers, contractions, possessives and hyphenated words are whole words of
   assert.equal(locateVerbatimQuote("an exclusive licence to use; a non-exclusive licence to use", "exclusive licence to use", 4), undefined);
 });
 
+test("a number's unary sign and leading decimal point are part of its whole word", () => {
+  for (const [clause, quote, found] of [
+    // A dropped leading decimal point or sign turns a fraction or a negative into its opposite.
+    [".5% per annum", "5% per annum", false],
+    ["Interest accrues at .5% per annum.", "5% per annum", false],
+    ["Interest accrues at -5% per annum.", "5% per annum", false],
+    ["Interest accrues at \u22125% per annum.", "5% per annum", false],
+    ["Interest accrues at +5% per annum.", "5% per annum", false],
+    ["Interest accrues at \u20135% per annum.", "5% per annum", false],
+    ["The adjustment is -$10M at closing.", "$10M at closing", false],
+    ["The adjustment is \u2212$10M at closing.", "$10M at closing", false],
+    ["The adjustment is -$10M at closing.", "10M at closing", false],
+    ["The adjustment is -$.5M at closing.", "5M at closing", false],
+    ["The adjustment is -$10M at closing.", "The adjustment is -", false],
+    ["The adjustment is -$10M at closing.", "The adjustment is -$", false],
+    ["The adjustment is $10M at closing.", "The adjustment is $", false],
+    ["Rates of 3\u22125% per annum apply.", "\u22125% per annum", false],
+    ["Rates of 3\u20135% per annum apply.", "Rates of 3", false],
+    // Whole signed and decimal values, and signs that are bullets or operators, still match.
+    ["Interest accrues at .5% per annum.", ".5% per annum", true],
+    ["Interest accrues at -5% per annum.", "-5% per annum", true],
+    ["Interest accrues at \u22125% per annum.", "\u22125% per annum", true],
+    ["The adjustment is -$10M at closing.", "-$10M at closing", true],
+    ["The adjustment is \u2212$10M at closing.", "\u2212$10M at closing", true],
+    ["The adjustment is ($10M) at closing.", "$10M", true],
+    ["The adjustment is ($10M) at closing.", "($10M) at closing", true],
+    ["Section 5. 5% per annum", "5% per annum", true],
+    ["Section 5. 5% per annum", "Section 5.", true],
+    ["Let a - b be the margin.", "a - b", true],
+    ["- 5% per annum\n- 6% thereafter", "- 5% per annum", true],
+    ["- 5% per annum\n- 6% thereafter", "5% per annum", true],
+    ["Interest is 5. Fees are due.", "Interest is 5.", true],
+  ] as const) assert.equal(!!locateVerbatimQuote(clause, quote), found, `${quote} in ${clause}`);
+  // A whole signed copy after a partial one is still found, at its own offset.
+  assert.deepEqual(locateVerbatimQuote("-5% per annum; 5% per annum", "5% per annum"), { start: 15, end: 27 });
+  assert.deepEqual(unsupportedQuotes('Interest is "5% per annum".', [{ name: "a", text: "Interest accrues at -5% per annum." }]), ["5% per annum"]);
+});
+
 test("quoteWords counts compounds, formatted numbers and possessives as single words", () => {
   for (const [quote, count] of [
     ["$1,000,000", 1], ["2026-01-15", 1], ["change-of-control", 1], ["Company's consent", 2],
     ["Company\u2019s consent", 2], ["can't assign", 2], ["18.5% per annum", 3], ["01/15/2026", 1],
     ["the parties' consent", 3], ["Fees, if any, are due.", 5], ["non\u2011exclusive licence", 2],
+    ["-5%", 1], ["\u22125%", 1], [".5%", 1], ["-$10M", 1], ["\u2212$10M", 1], ["+5%", 1], ["- 5% per annum", 3],
   ] as const) assert.equal(quoteWords(quote).length, count, quote);
 });
 

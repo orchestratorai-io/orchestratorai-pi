@@ -59,9 +59,10 @@ on the report guard event. An indented `Evidence:` line under each checklist ite
 pinned original and its quoted wording. Missing evidence routes to review. A quotation absent
 from an available named original blocks, however short. The quotation must start and end on whole
 words there, with a hyphenated compound, a formatted number ("18.5%", "$1,000,000",
-"2026-01-15") and a contraction or possessive ("can't", "Company's") each counted as one word:
-wording found only inside longer words ("exclusive licence" in "non-exclusive licence", "5% per
-annum" in "18.5% per annum") blocks, and the reason says so. A verbatim quotation of fewer than
+"2026-01-15", with any sign or leading decimal point: "-5%", "−$10M", ".5%") and a contraction
+or possessive ("can't", "Company's") each counted as one word: wording found only inside longer
+words ("exclusive licence" in "non-exclusive licence", "5% per annum" in "18.5% per annum" or
+"-5% per annum", "$10M" in "-$10M") blocks, and the reason says so. A verbatim quotation of fewer than
 three such words routes to review. A verbatim quotation routes to review when its item
 states a period or rate (days, months, years, percent) the quotation does not, or when either
 side's words and digits disagree. The review reason names the side to fix: the item, or the
