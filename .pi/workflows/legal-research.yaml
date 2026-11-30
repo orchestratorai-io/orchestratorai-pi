@@ -99,6 +99,10 @@ flow:
         {params.knowledge_dir}, starting and ending on whole words, with no ellipsis or added words;
         otherwise the whole report is blocked. Paraphrase a passage you cannot quote that way, without
         quotation marks, and put an authority that is not in that folder under Unverified authorities.
+        Write a calendar date (a day, or a month and year, such as March 3, 2019 or March 2019) only
+        when that date appears in a file in {params.knowledge_dir} or in the question or key facts;
+        any other calendar date blocks the whole report, even under Unverified authorities. Cite an
+        authority from outside that folder by its name, citation and year alone.
 
         FINDINGS PER SUB-QUESTION:
         {findings}
@@ -163,6 +167,10 @@ flow:
                   {params.knowledge_dir}, starting and ending on whole words, with no ellipsis or added words;
                   otherwise the whole report is blocked. Paraphrase a passage you cannot quote that way, without
                   quotation marks, and put an authority that is not in that folder under Unverified authorities.
+                  Write a calendar date (a day, or a month and year, such as March 3, 2019 or March 2019) only
+                  when that date appears in a file in {params.knowledge_dir} or in the question or key facts;
+                  any other calendar date blocks the whole report, even under Unverified authorities. Cite an
+                  authority from outside that folder by its name, citation and year alone.
 
                   ORIGINAL MEMO:
                   {memo}
@@ -198,6 +206,10 @@ flow:
         {params.knowledge_dir}, starting and ending on whole words, with no ellipsis or added words;
         otherwise the whole report is blocked. Paraphrase a passage you cannot quote that way, without
         quotation marks, and put an authority that is not in that folder under Unverified authorities.
+        Write a calendar date (a day, or a month and year, such as March 3, 2019 or March 2019) only
+        when that date appears in a file in {params.knowledge_dir} or in the question or key facts;
+        any other calendar date blocks the whole report, even under Unverified authorities. Cite an
+        authority from outside that folder by its name, citation and year alone.
 
         Under ## Attorney review focus list unchecked tasks:
         - [ ] SEVERITY — issue; action
