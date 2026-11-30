@@ -265,6 +265,64 @@ test("spelled ranges check both bounds", () => {
   assert.equal(unsupportedNumbers("Claims survive 12-18 months.", quote), false);
 });
 
+test("digits restating unitless spelled words still count as numbers", () => {
+  assert.equal(unsupportedNumbers("The cap is five (5) million dollars.", "The cap is $1 million."), true);
+  assert.equal(unsupportedNumbers("The cap is $5 million.", "The cap is five (5) million dollars."), false);
+  assert.equal(unsupportedNumbers("The cap is $1 million.", "The cap is five (5) million dollars."), true);
+  assert.equal(unsupportedNumbers("The basket is $10,000.", "a basket of ten thousand (10,000) dollars"), false);
+  assert.equal(unsupportedNumbers("A panel of 3 arbitrators.", "one (1) arbitrator"), true);
+  assert.equal(unsupportedNumbers("A single (1) arbitrator.", "one (1) arbitrator"), false);
+  assert.deepEqual(readQuantities("five (5) million dollars").quantities.map(({ value }) => value), [5]);
+  assert.equal(readQuantities("five (5) million dollars").contradictions, 0);
+  assert.ok(readQuantities("five (10) million dollars").contradictions > 0);
+});
+
+test("an em dash or horizontal bar is a clause break, not a hyphen or range", () => {
+  for (const dash of ["\u2014", "\u2015"]) {
+    const phase = readQuantities(`Phase one ${dash} six months`);
+    assert.equal(phase.contradictions, 0);
+    assert.deepEqual(phase.quantities, [{ value: 6, unit: "month", spelled: true }], dash);
+    assert.deepEqual(readQuantities(`Section 1 ${dash} ten days`).quantities.map(({ value, unit }) => ({ value, unit })),
+      [{ value: 1, unit: undefined }, { value: 10, unit: "day" }], dash);
+    assert.deepEqual(readQuantities(`Year one ${dash} 10%`).quantities.map(({ value, unit }) => ({ value, unit })),
+      [{ value: 10, unit: "percent" }], dash);
+    assert.equal(unsupportedNumbers("Phase one lasts 6 months.", `Phase one ${dash} six months`), false, dash);
+    assert.equal(unsupportedNumbers("Cure within 1 day.", `Section 1 ${dash} ten days`), true, dash);
+    assert.equal(unsupportedNumbers("Cure within 10 days under Section 1.", `Section 1 ${dash} ten days`), false, dash);
+    assert.equal(unsupportedNumbers("The rate is 10%.", `Year one ${dash} 10%`), false, dash);
+  }
+  assert.deepEqual(readQuantities("survive twenty\u2014four months").quantities.map(({ value, unit }) => ({ value, unit })),
+    [{ value: 4, unit: "month" }], "an em dash does not join a compound");
+});
+
+test("a label followed by a parenthetical quantity is not a restatement", () => {
+  for (const [text, value, unit] of [
+    ["Phase 1 (six months)", 6, "month"], ["Tier 1 (ten percent)", 10, "percent"],
+    ["Phase one (6 months)", 6, "month"], ["Tier one (10%)", 10, "percent"],
+  ] as const) {
+    const reading = readQuantities(text);
+    assert.equal(reading.contradictions, 0, text);
+    assert.ok(reading.quantities.some((q) => q.value === value && q.unit === unit), text);
+    assert.equal(unsupportedNumbers(`The period is ${value}${unit === "percent" ? "%" : " months"}.`, text), false, text);
+  }
+  for (const text of ["Claims survive twenty-four (18) months.", "Claims survive 18 (twenty-four) months.",
+    "The holdback is ten percent (15%)."]) assert.ok(readQuantities(text).contradictions > 0, text);
+});
+
+test("spelled dash and en-dash ranges yield both bounds", () => {
+  for (const [text, low, high, unit] of [
+    ["twelve\u2013eighteen months", 12, 18, "month"], ["twelve-eighteen months", 12, 18, "month"],
+    ["two-three years", 2, 3, "year"], ["two\u2013three years", 2, 3, "year"],
+  ] as const) {
+    assert.deepEqual(readQuantities(text).quantities, [
+      { value: low, unit, spelled: true }, { value: high, unit, spelled: true },
+    ], text);
+  }
+  assert.equal(unsupportedNumbers("Claims survive 12 to 18 months.", "twelve\u2013eighteen months"), false);
+  assert.equal(unsupportedNumbers("Claims survive 6 to 18 months.", "twelve\u2013eighteen months"), true);
+  assert.deepEqual(spelledQuantities("survive twenty-four months"), [24], "a compound is not a range");
+});
+
 test("follow-up numbers compare spelled survival periods and rates by value", () => {
   const evidence = "General representations survive for twelve (12) months after Closing. The holdback is 10% of the price.";
   assert.equal(unsupportedNumbers("Representations survive eighteen months.", evidence), true);
