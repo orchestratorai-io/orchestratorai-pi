@@ -165,6 +165,44 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertTrue(customizer.canLaunch(try XCTUnwrap(customizer.savedLaunch(id: saved.id)?.spec)))
     }
 
+    func testEditClearsFailedSaveFeedbackExceptForAnUnchangedDuplicateID() throws {
+        let project = try workspace()
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        var draft = try customizer.newDraft()
+        let initialTitle = draft.values.title
+        let directory = project.appendingPathComponent(".pi/workflows")
+        try Data().write(to: directory)
+        var failure: WorkflowCustomization.SaveFailure?
+        XCTAssertThrowsError(try customizer.save(draft)) { error in
+            failure = WorkflowCustomization.SaveFailure(error: error)
+        }
+        XCTAssertNotNil(failure)
+        try FileManager.default.removeItem(at: directory)
+
+        draft.values.title = ""
+        XCTAssertFalse(customizer.issues(in: draft).isEmpty)
+        failure = failure?.afterEdit(idChanged: false)
+        draft.values.title = initialTitle
+        failure = failure?.afterEdit(idChanged: false)
+        XCTAssertTrue(customizer.issues(in: draft).isEmpty)
+        XCTAssertNil(failure)
+
+        let version = try customizer.save(draft)
+        let file = yaml(version.id, in: project)
+        let initialBytes = try Data(contentsOf: file)
+        XCTAssertThrowsError(try customizer.save(draft)) { error in
+            failure = WorkflowCustomization.SaveFailure(error: error)
+        }
+        draft.values.title = ""
+        failure = failure?.afterEdit(idChanged: false)
+        XCTAssertFalse(customizer.issues(in: draft).isEmpty)
+        draft.values.title = initialTitle
+        failure = failure?.afterEdit(idChanged: false)
+        XCTAssertEqual(failure?.message, "That workflow ID already exists. Choose another ID.")
+        XCTAssertNil(failure?.afterEdit(idChanged: true))
+        XCTAssertEqual(try Data(contentsOf: file), initialBytes)
+    }
+
     func testDraftRejectsInvalidChoiceAndPathAndExtraInputs() throws {
         let project = try workspace(copyRecipes: true)
         let customizer = WorkflowCustomization(projectDirectory: project)
