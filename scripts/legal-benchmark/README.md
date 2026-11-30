@@ -56,8 +56,11 @@ retain their original projection and scorecard fields.
 
 The normal Deal Memo and Due Diligence report guards record checklist contract version 1
 on the report guard event. An indented `Evidence:` line under each checklist item identifies a
-pinned original and its quoted wording. Missing evidence routes to review. A quotation absent
-from an available named original blocks. A verbatim quotation routes to review when its item
+pinned original and its quoted wording. Missing evidence routes to review, and so does a
+quotation of fewer than three words. A quotation absent from an available named original blocks.
+The quotation must start and end on whole words there, with a hyphenated compound counted as
+one word: wording found only inside longer words ("exclusive licence" in "non-exclusive
+licence") blocks, and the reason says so. A verbatim quotation routes to review when its item
 states a period or rate (days, months, years, percent) the quotation does not, or when either
 side's words and digits disagree. The review reason names the side to fix: the item, or the
 source's own wording. The check verifies wording and those terms and leaves other

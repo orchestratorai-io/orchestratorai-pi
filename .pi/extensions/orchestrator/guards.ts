@@ -60,12 +60,33 @@ export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[
   return out;
 }
 
-/** The exact occurrence of a proposed quotation in one source. No whitespace or Unicode folding. */
+const WORD = /[\p{L}\p{N}]/u;
+const HYPHEN = /[-\u2010\u2011]/u;
+/** Whether `text[at]` continues the word that ends at `text[from]` (letters, digits, or a hyphen between them). */
+function continuesWord(text: string, from: number, at: number): boolean {
+  const ch = text[at];
+  if (ch === undefined || !WORD.test(text[from] ?? "")) return false;
+  if (WORD.test(ch)) return true;
+  const next = text[at + (at > from ? 1 : -1)];
+  return HYPHEN.test(ch) && next !== undefined && WORD.test(next);
+}
+
+/**
+ * The first exact occurrence of a proposed quotation in one source that starts and ends on
+ * whole words. No whitespace or Unicode folding. A hyphenated compound is one word, so
+ * "exclusive licence" is not found in "non-exclusive licence", nor "reasonably withheld"
+ * in "unreasonably withheld".
+ */
 export function locateVerbatimQuote(source: string, quote: string): { start: number; end: number } | undefined {
   if (!quote.trim()) return;
-  const start = source.indexOf(quote);
-  if (start >= 0) return { start, end: start + quote.length };
+  for (let start = source.indexOf(quote); start >= 0; start = source.indexOf(quote, start + 1)) {
+    const end = start + quote.length;
+    if (!continuesWord(source, start, start - 1) && !continuesWord(source, end - 1, end)) return { start, end };
+  }
 }
+
+/** Letter-or-digit runs: the words a quotation carries. */
+export const quoteWords = (quote: string) => quote.match(/[\p{L}\p{N}]+/gu) ?? [];
 
 /** The direct quotations in a claim that cannot be verified in its cited evidence. */
 export function unsupportedQuotes(claim: string, record: Doc[]): string[] {
@@ -546,6 +567,9 @@ const TERM_MISMATCH_REASONS: Record<TermMismatch, string> = {
   missing: "quotation is verbatim, but the item states a period or rate the quotation does not",
 };
 
+/** The fewest words a checklist quotation needs, the same floor as partner follow-up quotations. */
+const MIN_QUOTE_WORDS = 3;
+
 function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Doc[]): GuardResult {
   const items: ItemResult[] = [];
   const rubric = "checklist-evidence-v1";
@@ -563,10 +587,19 @@ function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Do
       continue;
     }
     const quote = match[2] ?? match[3];
+    // A word or two is found almost anywhere and shows nothing about the item.
+    if (quoteWords(quote).length < MIN_QUOTE_WORDS) {
+      items.push({ item, decision: "review", reason: `quotation is too short to show support; quote at least ${MIN_QUOTE_WORDS} words of the clause` });
+      continue;
+    }
     // Context-only appendices are never eligible, even in a selected source file.
-    const exact = markdownLines(named[0].text).some(({ raw, inContext }) => !inContext && locateVerbatimQuote(raw, quote));
-    if (!exact) {
-      items.push({ item, decision: "block", reason: "quotation is absent verbatim from the named source outside context-only excerpts" });
+    const eligible = markdownLines(named[0].text).filter(({ inContext }) => !inContext);
+    if (!eligible.some(({ raw }) => locateVerbatimQuote(raw, quote))) {
+      // Inside longer words ("exclusive" in "non-exclusive") the wording can say the opposite.
+      const partial = eligible.some(({ raw }) => raw.includes(quote));
+      items.push({ item, decision: "block", reason: partial
+        ? "quotation appears in the named source only inside longer words, which can reverse its meaning"
+        : "quotation is absent verbatim from the named source outside context-only excerpts" });
       continue;
     }
     // A verbatim quotation of the wrong term is still the wrong term: the item's
@@ -577,7 +610,7 @@ function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Do
       : { item, decision: "pass", reason: "quotation is verbatim in the named source" });
   }
   const flagged = items.filter(({ decision }) => decision !== "pass");
-  const reason = `${items.length - flagged.length}/${items.length} checklist quotations verified in their named sources. Quote verification checks wording and the periods and rates each item states.` +
+  const reason = `${items.length - flagged.length}/${items.length} checklist quotations verified in their named sources. Quote verification checks whole-word wording and the periods and rates each item states.` +
     flagged.slice(0, 5).map(i => ` "${clip(i.item, 90)}": ${i.reason}.`).join("") +
     (flagged.length > 5 ? ` ${flagged.length - 5} more item(s) require review.` : "");
   return { guard: "checklist-evidence", rubric, decision: worst(items.map((i) => i.decision)), reason, items };

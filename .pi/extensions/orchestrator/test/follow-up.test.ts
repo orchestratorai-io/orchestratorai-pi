@@ -170,6 +170,26 @@ test("follow-up requires the quote to identify one occurrence in the cited passa
   }]);
 });
 
+test("follow-up quotes must start and end on whole words of the passage", () => {
+  const clause = "Neither party may terminate upon a change of control without consent, which shall not be unreasonably withheld.";
+  const source = { document: "agreement.md", state: "searched" as const, text: `## Section 8 · Assignment\n${clause}\n` };
+  const { questions } = prepareSearch(TOPICS.slice(0, 1), [source]);
+  const answer = (text: string) => groundFindings(questions, { answers: [{
+    number: 1, status: "found", quotes: [{ passage_id: 1, text }],
+    analysis: "A control transaction may trigger a termination right.",
+    suggested_action: "Consider requiring notice before exercise.", severity: "HIGH",
+  }] }, [source])[0];
+  // "either party may terminate" is inside "Neither party may terminate": the opposite term.
+  for (const fragment of ["ither party may terminate upon a change of control", "be reasonably withheld"]) {
+    const finding = answer(fragment);
+    assert.equal(finding.status, "partial", fragment);
+    assert.deepEqual(finding.verbatim_quotes, [], fragment);
+  }
+  const whole = answer("Neither party may terminate upon a change of control");
+  assert.equal(whole.status, "found");
+  assert.equal(whole.verbatim_quotes[0].start, source.text.indexOf("Neither"));
+});
+
 test("spelled cardinals parse only as one well-formed number", () => {
   for (const [words, value] of [
     ["eighteen", 18], ["twenty-four", 24], ["Ninety Nine", 99], ["one hundred and eighty", 180],
