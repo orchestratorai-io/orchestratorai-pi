@@ -71,7 +71,9 @@ function numberTokens(text: string): NumberToken[] {
   // clause break ("Phase one — six months"), so it stays a separate mark.
   const normalized = text.replace(/[\u2010-\u2013\u2212]/g, "-");
   const tokens: NumberToken[] = [];
-  const pattern = /(\n[^\S\n]*\n)|((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(%)?|(\p{L}+)|[*_]|(\S)/gu;
+  // A leading-dot decimal (".5%") is half a percent, not five; a dot after a
+  // letter or digit ("s.11", "11.5.3") is a reference, not a decimal point.
+  const pattern = /(\n[^\S\n]*\n)|((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|(?<![\p{L}\d.])\.\d+)(%)?|(\p{L}+)|[*_]|(\S)/gu;
   for (const [, paragraph, digits, percent, word, mark] of normalized.matchAll(pattern)) {
     if (paragraph) tokens.push({ mark: "\n" });
     else if (digits) tokens.push({ num: Number(digits.replace(/,/g, "")), percent: Boolean(percent) });
@@ -87,7 +89,9 @@ function numberTokens(text: string): NumberToken[] {
  * percent"), so "one of the parties" is not a number. A spelled range
  * ("twelve to eighteen months") yields both bounds. Words and digits that
  * restate each other ("eighteen (18) months", "18 (eighteen) months",
- * "ten percent (10%)") must agree; a mismatch counts as a contradiction.
+ * "ten percent (10%)") must agree, as must digits restating digits with the
+ * unit named ("15% (10%)", "30 (45) days"); a mismatch counts as a
+ * contradiction. "Working days" are business days, and ".5%" is half a percent.
  */
 export function readQuantities(text: string): NumberReading {
   const tokens = numberTokens(text);
@@ -98,8 +102,9 @@ export function readQuantities(text: string): NumberReading {
   const unitAt = (i: number): { unit: string; end: number } | undefined => {
     let j = mark(i) === "-" ? i + 1 : i;
     let qualifier = "";
-    if (word(j) === "business" || word(j) === "calendar") {
-      qualifier = word(j) === "business" ? "business " : "";
+    // A working day is a business day; a calendar day is a day.
+    if (word(j) === "business" || word(j) === "working" || word(j) === "calendar") {
+      qualifier = word(j) === "calendar" ? "" : "business ";
       j += mark(j + 1) === "-" ? 2 : 1;
     }
     const w = word(j);
@@ -148,6 +153,14 @@ export function readQuantities(text: string): NumberReading {
           result.unit ??= innerUnit?.unit;
           result.end = close + 1;
         }
+      }
+      // "30 (45) days": digits restating digits before the unit. A unit must
+      // follow, so a reference such as "Section 5(3)" is not a restatement.
+      const numeral = tokens[i + 2];
+      if (!nested && mark(i + 1) === "(" && numeral && "num" in numeral && !numeral.percent && !result.unit &&
+          mark(i + 3) === ")" && unitAt(i + 4)) {
+        result.contradiction = numeral.num !== t.num;
+        result.end = i + 4;
       }
       return result;
     }
@@ -209,11 +222,15 @@ export function readQuantities(text: string): NumberReading {
     // is a separate quantity and is read on its own.
     const restated = unit && mark(end) === "(" && parts.length === 1 && first.values.length === 1
       ? value(end + 1, true) : undefined;
-    if (restated && restated.spelled !== first.spelled) {
+    if (restated) {
       const restatedUnit = restated.unit ? undefined : unitAt(restated.end);
       const close = restatedUnit?.end ?? restated.end;
       const other = restated.unit ?? restatedUnit?.unit;
-      if (mark(close) === ")" && (!other || dimension(other) === dimension(unit))) {
+      // Digits restating digits ("15% (10%)", "30 days (45 days)") must name
+      // the unit again; a bare "(3)" after a rate may be a list number.
+      const restates = restated.spelled !== first.spelled ? !other || dimension(other) === dimension(unit)
+        : Boolean(other && dimension(other) === dimension(unit));
+      if (mark(close) === ")" && restates) {
         if (restated.malformed || restated.values.length !== 1 || restated.values[0] !== first.values[0] ||
             (other && other !== unit)) contradictions++;
         end = close + 1;
