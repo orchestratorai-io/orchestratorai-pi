@@ -458,13 +458,20 @@ struct ContentView: View {
 
     @ViewBuilder
     private func launchControls(workflow: WorkflowDefinition, launch: WorkflowLaunchSpec) -> some View {
-        if workflow.status == .needsNewVersion {
+        switch workflow.status {
+        case .needsNewVersion:
             Label("Choose Customize… and Save New Version to restore the report guards before starting a new run.",
                   systemImage: "exclamationmark.circle")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("customizer.needs_revision")
-        } else {
+        case .launchBlocked:
+            Label("Check for duplicate workflow names or unreadable files in .pi/workflows, then reopen Pi.",
+                  systemImage: "exclamationmark.circle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("customizer.launch_blocked")
+        case .ready, .comingSoon:
             launchInputs(launch)
         }
 

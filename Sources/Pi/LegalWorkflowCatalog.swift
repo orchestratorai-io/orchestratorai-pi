@@ -5,12 +5,14 @@ enum WorkflowInstallStatus: String, Hashable {
     case ready
     case comingSoon
     case needsNewVersion
+    case launchBlocked
 
     var label: String {
         switch self {
         case .ready: return "Ready"
         case .comingSoon: return "Coming soon"
         case .needsNewVersion: return "Needs revision"
+        case .launchBlocked: return "Launch blocked"
         }
     }
 }
@@ -139,7 +141,7 @@ enum LegalWorkflowCatalog {
                 guard url.pathExtension == "yaml",
                       let saved = customizer.savedLaunch(id: filename) else { continue }
                 launch = saved.spec
-                status = saved.needsNewVersion ? .needsNewVersion : .ready
+                status = saved.status
             } else {
                 launch = WorkflowLaunchSpec.load(from: url).flatMap {
                     WorkflowCustomization.owns($0.workflowName) ? nil : $0

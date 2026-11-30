@@ -390,18 +390,14 @@ struct WorkflowCustomization {
         return names.filter { $0.hasPrefix(stem) }.compactMap { Int($0.dropFirst(stem.count)) }.max() ?? 0
     }
 
-    func savedLaunch(id: String) -> (spec: WorkflowLaunchSpec, needsNewVersion: Bool)? {
-        guard let (_, recipe, yaml) = verified(id: id), let spec = WorkflowLaunchSpec.parse(yaml: yaml) else { return nil }
-        return (spec, Self.needsNewVersion(recipe: recipe, yaml: yaml))
-    }
-
-    func canLaunch(_ launch: WorkflowLaunchSpec) -> Bool {
-        let id = launch.workflowName
-        guard let (version, recipe, yaml) = verified(id: id), WorkflowLaunchSpec.parse(yaml: yaml) == launch,
-              !Self.needsNewVersion(recipe: recipe, yaml: yaml) else {
-            return false
+    func savedLaunch(id: String) -> (spec: WorkflowLaunchSpec, status: WorkflowInstallStatus)? {
+        guard let (version, recipe, yaml) = verified(id: id),
+              let spec = WorkflowLaunchSpec.parse(yaml: yaml) else { return nil }
+        if Self.needsNewVersion(recipe: recipe, yaml: yaml) {
+            return (spec, .needsNewVersion)
         }
-        return (try? withWorkflowDirectory { fd in
+
+        let namesAvailable = (try? withWorkflowDirectory { fd in
             var expectedNames: Set<String> = [id]
             if version.recipe == "contract-review" {
                 expectedNames.formUnion(Self.contractDependencies.keys)
@@ -409,6 +405,12 @@ struct WorkflowCustomization {
             let filenames = Set(expectedNames.map { "\($0).yaml" })
             return try expectedNames.isDisjoint(with: workflowNames(in: fd, excluding: filenames))
         }) == true
+        return (spec, namesAvailable ? .ready : .launchBlocked)
+    }
+
+    func canLaunch(_ launch: WorkflowLaunchSpec) -> Bool {
+        guard let saved = savedLaunch(id: launch.workflowName) else { return false }
+        return saved.spec == launch && saved.status == .ready
     }
 
     // Older saves can match the reviewed recipe after parsing but hide its guard

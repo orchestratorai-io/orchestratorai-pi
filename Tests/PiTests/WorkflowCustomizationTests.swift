@@ -268,6 +268,42 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination), sentinel)
     }
 
+    func testSavedCatalogLaunchReadinessTracksWorkflowAliases() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let version = try customizer.save(customizer.edit(id: "contract-review"))
+        let saved = yaml(version.id, in: project)
+        let original = try Data(contentsOf: saved)
+        let launch = try XCTUnwrap(customizer.savedLaunch(id: version.id)?.spec)
+        let manager = FileManager.default
+
+        let alias = saved.deletingLastPathComponent().appendingPathComponent("alternate.json")
+        let dependencyAlias = yaml("alternate-dependency", in: project)
+        let json = """
+            {"name":"\(version.id)","flow":{"kind":"agent","profile":"document-classifier","task":"Synthetic classification"}}
+            """
+        for aliasURL in [alias, dependencyAlias] {
+            if aliasURL == alias {
+                try json.write(to: alias, atomically: true, encoding: .utf8)
+            } else {
+                try manager.createSymbolicLink(at: dependencyAlias, withDestinationURL: yaml("red-blue-review", in: project))
+            }
+
+            let blocked = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: version.id, projectDirectory: project))
+            XCTAssertFalse(customizer.canLaunch(launch))
+            XCTAssertFalse(blocked.isReady)
+            XCTAssertEqual(blocked.status.label, "Launch blocked")
+            XCTAssertEqual(blocked.customization, .available)
+            XCTAssertEqual(blocked.launch, launch)
+            XCTAssertTrue(try customizer.edit(id: version.id).recipe.steps.contains(where: \.isAttorneyGate))
+            XCTAssertEqual(try Data(contentsOf: saved), original)
+
+            try manager.removeItem(at: aliasURL)
+            XCTAssertTrue(customizer.canLaunch(launch))
+            XCTAssertTrue(try XCTUnwrap(LegalWorkflowCatalog.workflow(id: version.id, projectDirectory: project)).isReady)
+        }
+    }
+
     func testTamperedVersionAndAliasesCannotLaunchOrBeRepublished() throws {
         let project = try workspace(copyRecipes: true)
         let customizer = WorkflowCustomization(projectDirectory: project)
