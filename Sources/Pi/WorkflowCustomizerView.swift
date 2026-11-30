@@ -143,6 +143,42 @@ struct WorkflowCustomizerView: View {
         }
     }
 
+    private var reportChecks: some View {
+        let checks = draft.recipe.reportChecks
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Report Checks")
+                .font(.subheadline.weight(.semibold))
+            if checks.isEmpty {
+                Text(draft.recipe.hasUnreadableReportGuards
+                     ? WorkflowCustomization.ReportCheck.unreadable
+                     : WorkflowCustomization.ReportCheck.none)
+                    .font(.caption)
+                    .foregroundStyle(draft.recipe.hasUnreadableReportGuards ? Color.orange : Color.secondary)
+                    .accessibilityIdentifier("customizer.checks.empty")
+            } else {
+                Text("Run on the \(checks[0].step) step's report. \(WorkflowCustomization.ReportCheck.howChecked)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(checks) { check in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "checkmark.shield")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(check.title)
+                            Text(check.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("customizer.check.\(check.guardName)")
+                }
+            }
+        }
+    }
+
     private var preview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -178,6 +214,8 @@ struct WorkflowCustomizerView: View {
                     }
                     .padding(.leading, CGFloat(step.depth) * 14)
                 }
+                Divider()
+                reportChecks
                 Divider()
                 Label("Final attorney review", systemImage: "checkmark.seal")
                 Text(launch.review.blurb)
