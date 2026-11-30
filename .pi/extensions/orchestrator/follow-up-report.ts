@@ -120,7 +120,7 @@ function precedingHeading(lines: string[]): string | undefined {
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
   if (text.length > 900 || terms(text).length < 3) return;
   const match = locateVerbatimQuote(passage.text, text);
-  if (!match) return;
+  if (!match || passage.text.indexOf(text, match.start + 1) !== -1) return;
   const start = passage.start + match.start;
   const end = passage.start + match.end;
   const before = passage.source.text.slice(0, start).split(/\r\n|\r|\n/);

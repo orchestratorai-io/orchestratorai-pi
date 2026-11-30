@@ -127,6 +127,48 @@ test("follow-up quotes use the source heading outside fenced exhibits", () => {
   }]);
 });
 
+test("follow-up requires the quote to identify one occurrence in the cited passage", () => {
+  const draftQuote = QUOTE + " Draft only.";
+  const source = {
+    document: "agreement.md", state: "searched" as const,
+    text: [
+      "## Negotiation notes", QUOTE, "## Draft clause", draftQuote, "",
+      "Filler paragraph. ".repeat(100), "", "## Executed assignment clause", QUOTE,
+    ].join("\n"),
+  };
+  const { questions, input } = prepareSearch(TOPICS.slice(0, 1), [source]);
+  const executed = input.passages.find(({ text }) => text.includes("## Executed assignment clause"));
+  assert.ok(executed);
+  const answer = {
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: QUOTE }],
+    analysis: "A control transaction may trigger a termination right.",
+    suggested_action: "Consider requiring notice before exercise.", severity: "HIGH",
+  };
+  const [ambiguous] = groundFindings(questions, { answers: [answer] }, [source]);
+  assert.equal(ambiguous.status, "partial");
+  assert.deepEqual(ambiguous.verbatim_quotes, []);
+
+  const [withContext] = groundFindings(questions, { answers: [{
+    ...answer, quotes: [{ passage_id: 1, text: draftQuote }],
+  }] }, [source]);
+  const draftStart = source.text.indexOf(draftQuote);
+  assert.equal(withContext.status, "found");
+  assert.deepEqual(withContext.verbatim_quotes, [{
+    document: source.document, location: "Draft clause · line 4",
+    start: draftStart, end: draftStart + draftQuote.length, text: draftQuote,
+  }]);
+
+  const [resolved] = groundFindings(questions, { answers: [{
+    ...answer, quotes: [{ passage_id: executed.id, text: QUOTE }],
+  }] }, [source]);
+  const start = source.text.lastIndexOf(QUOTE);
+  assert.equal(resolved.status, "found");
+  assert.deepEqual(resolved.verbatim_quotes, [{
+    document: source.document, location: "Executed assignment clause · line 9",
+    start, end: start + QUOTE.length, text: QUOTE,
+  }]);
+});
+
 test("gate follow-up anchors quotes after list fences and nonbreaking-space false closers", async (t) => {
   const cases = [
     {
