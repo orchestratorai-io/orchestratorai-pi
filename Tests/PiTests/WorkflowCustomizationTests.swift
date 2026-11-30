@@ -191,6 +191,116 @@ final class WorkflowCustomizationTests: XCTestCase {
         }
     }
 
+    func testPreviewListsEachReviewedRecipesReportChecksInPlainWords() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let citations = { (record: String, skipped: String) in
+            "Dates, numbers, and quotations in the report are checked against \(record). Not checked: the \(skipped)."
+        }
+        let severity = "Each checklist finding's severity is graded again independently, and findings graded two levels away are flagged."
+        let expected: [String: (step: String, details: [String])] = [
+            "adversarial-brief": ("report", [citations("the chosen brief", "Limitations section"), severity]),
+            "compliance-audit": ("report", [citations("the chosen policy document and knowledge/frameworks", "Limitations section"), severity]),
+            "contract-review": ("summary-generation", [citations("the chosen contract", "Limitations section"), severity]),
+            "discovery-review": ("report", [
+                "Each document in the chosen discovery corpus folder is coded for privilege independently, and the report is blocked if its production set includes a document that should be withheld.",
+                severity,
+            ]),
+            "document-onboarding": ("onboarding-summary", [citations("the chosen document", "Limitations section"), severity]),
+            "monte-carlo-trial-simulator": ("report", [
+                citations("the chosen case record, the statistics step's output, and the simulate step's output", "Disclaimer and Limitations sections"),
+                severity,
+            ]),
+        ]
+        XCTAssertEqual(Set(expected.keys), Set(WorkflowCustomization.reviewedRecipes.keys))
+        for (id, want) in expected {
+            let recipe = try customizer.edit(id: id).recipe
+            XCTAssertEqual(recipe.reportChecks.map(\.detail), want.details, id)
+            XCTAssertEqual(Set(recipe.reportChecks.map(\.step)), [want.step], id)
+            XCTAssertEqual(recipe.reportChecks.map(\.id), Array(recipe.reportChecks.indices), id)
+            // A saved copy previews the same checks as the recipe it came from.
+            let copy = try customizer.save(customizer.edit(id: id))
+            XCTAssertEqual(try customizer.edit(id: copy.id).recipe.reportChecks, recipe.reportChecks, id)
+        }
+        XCTAssertEqual(try customizer.edit(id: "discovery-review").recipe.reportChecks.map(\.title),
+                       ["Privilege in the production set", "Checklist severity"])
+        XCTAssertEqual(try customizer.newDraft().recipe.reportChecks, [])
+    }
+
+    func testRestorePreviewShowsReviewedChecksNotTheHandEditedFile() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let reviewed = try customizer.edit(id: "contract-review").recipe.reportChecks
+        var draft = try customizer.edit(id: "contract-review")
+        draft.values.slug = "acme-msa"
+        let saved = try customizer.save(draft)
+        let url = yaml(saved.id, in: project)
+        let tampered = try String(contentsOf: url, encoding: .utf8)
+            .replacingOccurrences(of: "    - { guard: severity }\n", with: "")
+        XCTAssertNotEqual(tampered, try String(contentsOf: url, encoding: .utf8))
+        try tampered.write(to: url, atomically: true, encoding: .utf8)
+        let restore = try customizer.edit(id: saved.id)
+        XCTAssertEqual(restore.restores, saved.id)
+        XCTAssertEqual(restore.recipe.reportChecks, reviewed)
+        XCTAssertEqual(restore.recipe.reportChecks.map(\.guardName), ["citations", "severity"])
+    }
+
+    func testReportChecksReadTheFenceLikeTheRuntime() throws {
+        func checks(_ fence: String, launch: String = "file: { label: contract, param: target }") throws -> [WorkflowCustomization.ReportCheck] {
+            let yaml = """
+            name: x
+            params:
+              - { name: target, required: true }
+              - { name: matter }
+            doc: |-
+              ```orchestrator-launch
+              title: X
+              \(launch)
+              fields:
+                - { param: matter, label: Matter, kind: line }
+              ```
+            \(fence.split(separator: "\n", omittingEmptySubsequences: false).map { "  " + $0 }.joined(separator: "\n"))
+            flow: { kind: agent, profile: p }
+            """
+            let doc = try XCTUnwrap(try Yams.compose(yaml: yaml)?["doc"]?.string)
+            let spec = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: yaml))
+            return WorkflowCustomization.reportChecks(doc: doc, launch: spec)
+        }
+        // The step defaults to "report"; params map to launch labels; the checks'
+        // own Quality guards section is not mentioned; included sections narrow the check.
+        let one = try checks("""
+        ```orchestrator-guards
+        checks:
+          - { guard: citations, record: ["{params.target}", "{params.matter}", "{params.other}"], record_text: facts, include: [Findings], skip: [Quality guards] }
+        ```
+        """)
+        XCTAssertEqual(one.map(\.step), ["report"])
+        XCTAssertEqual(one.first?.detail,
+                       "Dates, numbers, and quotations in the report are checked against the chosen contract, the Matter input, the other input, and the supplied facts. Only the Findings section is checked.")
+        // Checklist versions add the local quotation check after the declared ones.
+        let versioned = try checks("""
+        ```orchestrator-guards
+        step: memo
+        checklist_version: 1
+        checks:
+          - { guard: severity }
+          - { guard: novel }
+        ```
+        """)
+        XCTAssertEqual(versioned.map(\.guardName), ["severity", "novel", "checklist-evidence"])
+        XCTAssertEqual(versioned.map(\.step), ["memo", "memo", "memo"])
+        XCTAssertEqual(versioned[1].detail, "A report check this preview does not describe.")
+        // Fences the runtime would reject list nothing rather than a partial outline.
+        for fence in ["```orchestrator-guards\nchecks: []\n```", "```orchestrator-guards\nchecks:\n  - { record: [a] }\n```",
+                      "```orchestrator-guards\nchecks: [\n```", "no fence"] {
+            XCTAssertEqual(try checks(fence), [], fence)
+        }
+        // With no file input, a target param is named as an input, not a chosen file.
+        let typed = try checks("```orchestrator-guards\nchecks:\n  - { guard: citations, record: [\"{params.target}\"] }\n```",
+                               launch: "file: none")
+        XCTAssertEqual(typed.first?.detail, "Dates, numbers, and quotations in the report are checked against the target input.")
+    }
+
     func testBlankValuesReadAsEmptyInChangeSummary() {
         XCTAssertEqual(WorkflowCustomization.Change.display(""), "(empty)")
         XCTAssertEqual(WorkflowCustomization.Change.display("  \n\t "), "(empty)")

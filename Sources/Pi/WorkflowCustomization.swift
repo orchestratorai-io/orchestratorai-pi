@@ -77,10 +77,29 @@ struct WorkflowCustomization {
         var isTemplate: Bool { id == templateID }
         /// Whether the recipe declares the report guard fence the runtime enforces.
         var hasReportGuards: Bool { WorkflowCustomization.declaresGuards(doc) }
+        /// The declared report guards in plain words, in fence order; empty when
+        /// the recipe has none or its fence cannot be read.
+        var reportChecks: [ReportCheck] { WorkflowCustomization.reportChecks(doc: doc, launch: launch) }
 
         fileprivate let yaml: Node
         fileprivate let launchYAML: Node
         fileprivate let doc: String
+    }
+
+    /// One report guard the runtime runs over the guarded step's output,
+    /// described for an attorney rather than as fence YAML.
+    struct ReportCheck: Identifiable, Equatable {
+        let id: Int
+        let guardName: String
+        let title: String
+        let detail: String
+        /// The step whose output is checked, as its label in the recipe.
+        let step: String
+
+        /// Shown when a recipe declares guards that this preview cannot list.
+        static let unlisted = "This workflow declares report checks that cannot be listed here. They still run, but read its orchestrator-guards block before relying on this preview."
+        static let none = "This workflow has no automated report checks. Only attorney review checks the report."
+        static let howChecked = "Checked on this Mac after the report is written, independently of the model that wrote it. Results appear in the report's Quality guards section."
     }
 
     struct Problem: LocalizedError {
@@ -551,6 +570,101 @@ struct WorkflowCustomization {
     // fence from the runtime, which looks for the fence in the raw YAML.
     private static func needsNewVersion(recipe: Recipe, yaml: String) -> Bool {
         recipe.hasReportGuards && !declaresGuards(yaml)
+    }
+
+    /// Reads the guard fence the same way the runtime does: `step` defaults
+    /// to "report", and checks must be a non-empty list of named guards.
+    static func reportChecks(doc: String, launch: WorkflowLaunchSpec) -> [ReportCheck] {
+        guard case .body(let block) = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: doc),
+              let root = try? Yams.compose(yaml: block),
+              let checks = root["checks"]?.array(), !checks.isEmpty else { return [] }
+        let stepName = root["step"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "report"
+        var result: [ReportCheck] = []
+        for check in checks {
+            guard let name = check["guard"]?.string else { return [] }
+            let sources = recordSources(check, launch: launch)
+            let (title, detail): (String, String)
+            switch name {
+            case "citations":
+                title = "Statements in the record"
+                detail = "Dates, numbers, and quotations in the report are checked against \(sources ?? "the record")."
+                    + sectionScope(check)
+            case "severity":
+                title = "Checklist severity"
+                detail = "Each checklist finding's severity is graded again independently, and findings graded two levels away are flagged."
+            case "privilege":
+                title = "Privilege in the production set"
+                detail = "Each document in \(sources ?? "the record") is coded for privilege independently, and the report is blocked if its production set includes a document that should be withheld."
+            case "signals":
+                title = "Missed alerts"
+                detail = "Signal files in \(sources ?? "the record") are classified independently and compared with the report."
+            case "coaching":
+                title = "Witness coaching"
+                detail = "The report is checked independently for language that could coach a witness."
+            default:
+                title = name
+                detail = "A report check this preview does not describe."
+            }
+            result.append(ReportCheck(id: result.count, guardName: name, title: title, detail: detail, step: stepName))
+        }
+        if root["checklist_version"] != nil {
+            result.append(ReportCheck(
+                id: result.count, guardName: "checklist-evidence", title: "Checklist source quotations",
+                detail: "Each checklist item must quote the source it names word for word, and the periods and rates it states must match that quotation.",
+                step: stepName))
+        }
+        return result
+    }
+
+    /// The record a check reads, naming launch inputs by their labels.
+    private static func recordSources(_ check: Node, launch: WorkflowLaunchSpec) -> String? {
+        var names: [String] = []
+        for path in check["record"]?.array().compactMap(\.string) ?? [] {
+            let trimmed = path.trimmingCharacters(in: .whitespaces)
+            if let match = trimmed.wholeMatch(of: /\{params\.([\w-]+)\}/) {
+                let param = String(match.1)
+                if param == launch.fileParam, launch.inputKind != .none {
+                    names.append("the chosen \(launch.fileLabel)")
+                } else if let field = launch.fields.first(where: { $0.param == param }) {
+                    names.append("the \(field.label) input")
+                } else {
+                    names.append("the \(param) input")
+                }
+            } else if !trimmed.isEmpty {
+                names.append(trimmed)
+            }
+        }
+        for step in check["record_steps"]?.array().compactMap(\.string) ?? [] {
+            names.append("the \(step) step's output")
+        }
+        if check["record_text"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+            names.append("the supplied facts")
+        }
+        return names.isEmpty ? nil : prose(names)
+    }
+
+    private static func prose(_ names: [String]) -> String {
+        switch names.count {
+        case 1: return names[0]
+        case 2: return "\(names[0]) and \(names[1])"
+        default: return names.dropLast().joined(separator: ", ") + ", and " + names[names.count - 1]
+        }
+    }
+
+    /// Which report sections a citation check reads. The Quality guards
+    /// section is the checks' own output, so it is not mentioned.
+    private static func sectionScope(_ check: Node) -> String {
+        func list(_ key: String) -> [String] {
+            (check[key]?.array().compactMap(\.string) ?? []).filter { $0 != "Quality guards" }
+        }
+        func sections(_ names: [String]) -> String {
+            "the \(prose(names)) section\(names.count == 1 ? "" : "s")"
+        }
+        var scope = ""
+        let included = list("include"), skipped = list("skip")
+        if !included.isEmpty { scope += " Only \(sections(included)) \(included.count == 1 ? "is" : "are") checked." }
+        if !skipped.isEmpty { scope += " Not checked: \(sections(skipped))." }
+        return scope
     }
 
     fileprivate static func declaresGuards(_ text: String) -> Bool {
