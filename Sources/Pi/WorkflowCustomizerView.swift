@@ -32,7 +32,7 @@ struct WorkflowCustomizerView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                if let issue = saveError ?? issues.first {
+                if let issue = issues.first ?? saveError {
                     Label(issue, systemImage: "exclamationmark.circle")
                         .foregroundStyle(.red)
                         .accessibilityIdentifier("customizer.issue")
