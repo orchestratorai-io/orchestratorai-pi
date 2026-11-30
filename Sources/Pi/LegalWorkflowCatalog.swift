@@ -5,12 +5,14 @@ enum WorkflowInstallStatus: String, Hashable {
     case ready
     case comingSoon
     case needsNewVersion
+    case launchBlocked
 
     var label: String {
         switch self {
         case .ready: return "Ready"
         case .comingSoon: return "Coming soon"
         case .needsNewVersion: return "Needs revision"
+        case .launchBlocked: return "Launch blocked"
         }
     }
 }
@@ -128,18 +130,23 @@ enum LegalWorkflowCatalog {
         // They are keyed by the YAML's `name:`, not the file name: that name is what Pi runs
         // and what the store records as the run's workflow, so runs find their catalog entry.
         var known = Set(definitions.map(\.id))
-        let extra = ((try? FileManager.default.contentsOfDirectory(at: workflowsDir, includingPropertiesForKeys: nil)) ?? [])
+        let files = (try? customizer.workflowFiles()) ?? []
+        let extra = files
             .filter { $0.pathExtension == "yaml" || $0.pathExtension == "yml" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let hasSavedCopies = extra.contains {
+            $0.pathExtension == "yaml" && WorkflowCustomization.owns($0.deletingPathExtension().lastPathComponent)
+        }
+        let names = hasSavedCopies ? customizer.workflowNameIndex(files: files) : nil
         for url in extra {
             let filename = url.deletingPathExtension().lastPathComponent
             let launch: WorkflowLaunchSpec?
             let status: WorkflowInstallStatus
             if WorkflowCustomization.owns(filename) {
                 guard url.pathExtension == "yaml",
-                      let saved = customizer.savedLaunch(id: filename) else { continue }
+                      let saved = customizer.savedLaunch(id: filename, names: { names }) else { continue }
                 launch = saved.spec
-                status = saved.needsNewVersion ? .needsNewVersion : .ready
+                status = saved.status
             } else {
                 launch = WorkflowLaunchSpec.load(from: url).flatMap {
                     WorkflowCustomization.owns($0.workflowName) ? nil : $0
