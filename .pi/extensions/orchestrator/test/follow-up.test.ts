@@ -10,6 +10,7 @@ import { approvedEndpoint } from "../follow-up-endpoint.ts";
 import { DatabaseSync } from "node:sqlite";
 import { RunStore } from "../store.ts";
 import { parseTopics, runFollowUp } from "../follow-up.ts";
+import { groundFindings, prepareSearch } from "../follow-up-report.ts";
 
 const QUOTE = "Either party may terminate upon a change of control.";
 const SOURCE = `# Synthetic MSA\r\n\r\n## Section 8 · Assignment\r\n${QUOTE}\r\n`;
@@ -101,6 +102,76 @@ test("parses one to five free-text or bulleted topics and preserves internal spa
   assert.deepEqual(parseTopics("one\ntwo\nthree\nfour\nfive"), ["one", "two", "three", "four", "five"]);
   for (const invalid of [" ", "a\nb\nc\nd\ne\nf", ["x".repeat(601)], ["a\nb"], "a\0b", [1]]) {
     assert.throws(() => parseTopics(invalid), /one to five topics/);
+  }
+});
+
+test("follow-up quotes use the source heading outside fenced exhibits", () => {
+  const source = {
+    document: "agreement.md", state: "searched" as const,
+    text: [
+      "# Synthetic agreement", "", "## Section 8 · Assignment", "",
+      "~~~~text", "### Embedded exhibit label", "~~~", "## Another exhibit line", "~~~~", "", QUOTE,
+    ].join("\r\n"),
+  };
+  const { questions } = prepareSearch(TOPICS.slice(0, 1), [source]);
+  const [finding] = groundFindings(questions, { answers: [{
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: QUOTE }],
+    analysis: "A control transaction may trigger a termination right.",
+    suggested_action: "Consider requiring notice before exercise.", severity: "HIGH",
+  }] }, [source]);
+  const start = source.text.indexOf(QUOTE);
+  assert.equal(finding.status, "found");
+  assert.deepEqual(finding.verbatim_quotes, [{
+    document: source.document, location: "Section 8 · Assignment · line 11",
+    start, end: start + QUOTE.length, text: QUOTE,
+  }]);
+});
+
+test("gate follow-up anchors quotes after list fences and nonbreaking-space false closers", async (t) => {
+  const cases = [
+    {
+      name: "list-item fence ends before the next section",
+      lines: ["# Agreement", "", "- Exhibit", "  ~~~text", "  Exhibit content.", "", "## Assignment", QUOTE],
+    },
+    {
+      name: "a trailing ASCII tab still permits a fence to close",
+      lines: ["# Agreement", "", "~~~text", "### Exhibit label", "~~~~\t", "", "## Assignment", QUOTE],
+    },
+    {
+      name: "nonbreaking space prevents a fence from closing",
+      lines: ["## Assignment", "", "~~~~text", "~~~~\u00a0", "### Exhibit label", "~~~~", "", QUOTE],
+    },
+  ];
+  for (const { name, lines } of cases) {
+    await t.test(name, async (child) => {
+      const source = lines.join("\r\n");
+      const { db, request, revisions } = fixture(child, {
+        gate: true,
+        seed: (root) => fs.writeFileSync(path.join(root, "matter", "agreement.md"), source),
+      });
+      const run = db.getRun("run");
+      const checkpoint = db.getCheckpoint("gate");
+      const ctx = fake(child);
+      await runFollowUp(db, request, ctx);
+      const before = revisions();
+      assert.equal(before[0]?.markdown, GATE_BASE);
+      await runFollowUp(db, { ...request, requestId: randomUUID() }, ctx);
+      assert.deepEqual(db.getRun("run"), run);
+      assert.deepEqual(db.getCheckpoint("gate"), checkpoint);
+      assert.equal(checkpoint?.status, "pending");
+      const after = revisions();
+      assert.equal(after.length, before.length + 1);
+      assert.deepEqual(after.slice(0, before.length), before);
+      const pass = JSON.parse(after.at(-1)!.pass_json!);
+      const [quote] = pass.findings[0].verbatim_quotes;
+      const start = source.indexOf(QUOTE);
+      assert.deepEqual(quote, {
+        document: "matter/agreement.md", location: "Assignment · line 8",
+        start, end: start + QUOTE.length, text: QUOTE,
+      });
+      assert.equal(source.slice(quote.start, quote.end), QUOTE);
+      assert.match(after.at(-1)!.markdown, /matter\/agreement\\\.md · Assignment · line 8/);
+    });
   }
 });
 

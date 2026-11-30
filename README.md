@@ -123,6 +123,7 @@ swift test                                      # the app's run logic (no UI, no
 (cd .pi/extensions/orchestrator && npm test)    # the extension: gate, journal, resume
 ```
 
+Install the pinned runtime with \`.pi/runtime/install\` before running the extension tests.
 Both use throwaway stores in a temp folder; neither touches `data/orchestrator.sqlite`.
 
 ## Smoke test (this Mac)

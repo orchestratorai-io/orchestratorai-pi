@@ -1,5 +1,11 @@
+import { createRequire } from "node:module";
 import { locateVerbatimQuote, missingDates, unsupportedQuotes } from "./guards.ts";
 import type { Source, SourceAudit } from "./follow-up-sources.ts";
+
+// Use the Markdown parser installed with the pinned workspace runtime.
+const requireRuntime = createRequire(new URL("../../runtime/package.json", import.meta.url));
+const { Marked } = requireRuntime("marked");
+const sourceMarkdown: { lexer(text: string): { type: string; raw: string }[] } = new Marked();
 
 const PASSAGE_SIZE = 1_400;
 const OVERLAP = 500;
@@ -100,16 +106,28 @@ export function prepareSearch(topics: string[], sources: Source[]) {
   };
 }
 
+function precedingHeading(lines: string[]): string | undefined {
+  // Only a top-level ATX heading can label the quoted lines. Lexing complete
+  // preceding lines keeps container boundaries and fence rules in the parser.
+  // The pinned lexer accepts a bare delimiter where a trailing tab would
+  // keep the fence open. Strip only ASCII spacing after delimiter-only lines.
+  const prefix = (lines.join("\n") + "\n").replace(/(^[ \t]*(?:`{3,}|~{3,}))[ \t]+$/gm, "$1");
+  return sourceMarkdown.lexer(prefix).findLast((token) =>
+    token.type === "heading" && /^#{1,6}[ \t]+/.test(token.raw))?.raw
+    .match(/^#{1,6}[ \t]+([^\n]*)/)?.[1].trimStart();
+}
+
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
   if (text.length > 900 || terms(text).length < 3) return;
   const match = locateVerbatimQuote(passage.text, text);
   if (!match) return;
   const start = passage.start + match.start;
   const end = passage.start + match.end;
-  const prefix = passage.source.text.slice(0, start);
-  const startLine = prefix.split(/\r\n|\r|\n/).length;
+  const before = passage.source.text.slice(0, start).split(/\r\n|\r|\n/);
+  const startLine = before.length;
   const endLine = startLine + text.trimEnd().split(/\r\n|\r|\n/).length - 1;
-  const heading = prefix.match(/^#{1,6}[ \t]+[^\r\n]+(?=\r?\n)/gm)?.at(-1)?.replace(/^#+\s+/, "");
+  before.pop(); // The current line may end in the middle of a heading.
+  const heading = precedingHeading(before);
   const lines = startLine === endLine ? `line ${startLine}` : `lines ${startLine}–${endLine}`;
   return { document: passage.source.document, location: heading ? `${heading} · ${lines}` : lines, start, end, text };
 }
