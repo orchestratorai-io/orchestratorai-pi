@@ -5,7 +5,10 @@ import { pathToFileURL } from 'node:url';
 
 const harness = 'scripts/legal-benchmark';
 export const fullRevision = /^[a-f0-9]{40}$/u;
-export const git = (root, args) => execFileSync('git', args, { cwd: root });
+// Node buffers at most 1 MiB of child output by default. Pinned files and
+// installer logs can exceed that, so allow a generous bound instead.
+export const maxBuffer = 256 * 1024 * 1024;
+export const git = (root, args) => execFileSync('git', args, { cwd: root, maxBuffer });
 export const text = (root, args) => git(root, args).toString().trim();
 export const json = async (file) => JSON.parse(await readFile(file, 'utf8'));
 export const save = (file, value) => writeFile(file, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
