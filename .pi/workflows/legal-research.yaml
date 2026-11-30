@@ -94,6 +94,11 @@ flow:
         Question (restated): {plan.restatedQuestion}
         Jurisdictions: {plan.jurisdictions}
         Research plan: {plan.researchPlan}
+        Under any Verified authorities heading, every quotation in double quotes must be copied
+        character for character, punctuation and apostrophes included, from one line of a file in
+        {params.knowledge_dir}, starting and ending on whole words, with no ellipsis or added words;
+        otherwise the whole report is blocked. Paraphrase a passage you cannot quote that way, without
+        quotation marks, and put an authority that is not in that folder under Unverified authorities.
 
         FINDINGS PER SUB-QUESTION:
         {findings}
@@ -153,6 +158,11 @@ flow:
                 task: |-
                   Revise the memorandum to incorporate the additional research, keeping the original structure.
                   Attorney instruction: "{gate.comment}"
+                  Under any Verified authorities heading, every quotation in double quotes must be copied
+                  character for character, punctuation and apostrophes included, from one line of a file in
+                  {params.knowledge_dir}, starting and ending on whole words, with no ellipsis or added words;
+                  otherwise the whole report is blocked. Paraphrase a passage you cannot quote that way, without
+                  quotation marks, and put an authority that is not in that folder under Unverified authorities.
 
                   ORIGINAL MEMO:
                   {memo}
@@ -183,6 +193,11 @@ flow:
         Then, in this order: ## Short answer, ## Attorney review focus, ## Verified authorities,
         ## Unverified authorities, ## Corpus gaps, ## Attorney gate decision, ## Limitations.
         Stop after ## Limitations.
+        Under any Verified authorities heading, every quotation in double quotes must be copied
+        character for character, punctuation and apostrophes included, from one line of a file in
+        {params.knowledge_dir}, starting and ending on whole words, with no ellipsis or added words;
+        otherwise the whole report is blocked. Paraphrase a passage you cannot quote that way, without
+        quotation marks, and put an authority that is not in that folder under Unverified authorities.
 
         Under ## Attorney review focus list unchecked tasks:
         - [ ] SEVERITY — issue; action

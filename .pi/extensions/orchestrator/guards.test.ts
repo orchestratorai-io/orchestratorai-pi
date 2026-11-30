@@ -553,6 +553,52 @@ test("citations: strict sections require verbatim quotations before the rubric c
   assert.equal(accepted.decision, "pass");
 });
 
+test("the Legal Research writing prompts ask for the Verified authorities quotation the strict check verifies", async () => {
+  const yaml = fs.readFileSync(path.join(projectDir, ".pi", "workflows", "legal-research.yaml"), "utf8");
+  const spec = validateSpec(YAML.parse(guardBlock(yaml)!));
+  const strict = spec.checks.find((c) => c.guard === "citations")!.strict!;
+  assert.deepEqual(strict, ["Verified authorities"]);
+  // Every step that writes text which can sit under a Verified authorities heading.
+  const tasks = new Map<string, string>();
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    const { label, task } = node as { label?: unknown; task?: unknown };
+    if (typeof label === "string" && typeof task === "string") tasks.set(label, task.replace(/\s+/g, " "));
+    Object.values(node).forEach(walk);
+  };
+  walk(YAML.parse(yaml).flow);
+  for (const label of ["memo", "memo-revision", "report"]) {
+    const task = tasks.get(label);
+    assert.ok(task, label);
+    assert.match(task, /Under any Verified authorities heading, every quotation in double quotes must be copied character for character, punctuation and apostrophes included, from one line of a file in \{params\.knowledge_dir\}/, label);
+    assert.match(task, /starting and ending on whole words, with no ellipsis or added words; otherwise the whole report is blocked/, label);
+    assert.match(task, /Paraphrase a passage you cannot quote that way, without quotation marks, and put an authority that is not in that folder under Unverified authorities/, label);
+  }
+  const client = stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 }));
+  const record = [{ name: "nda.md", text: [
+    "# Mutual NDA",
+    "Section 7. Residuals. Recipient's employees may use Residuals for any purpose,",
+    "provided that this section grants no licence under the Discloser's patents.",
+    "Section 9. The Discloser grants a non-exclusive licence to evaluate the Materials.",
+  ].join("\n") }];
+  const run = async (heading: string, quote: string) => (await citationGuard({ client, rubrics },
+    `# Legal research — residuals\n\n## ${heading}\n- Section 7 of the NDA (nda.md) provides that "${quote}" in all cases.`,
+    record, { unsupported: "review", strict })).decision;
+  for (const [quote, decision] of [
+    // Each requirement the prompt states, met and then broken.
+    ["Recipient's employees may use Residuals for any purpose", "pass"],
+    ["Recipient’s employees may use Residuals for any purpose", "block"],
+    ["Recipient's employees may use Residuals … under the Discloser's patents", "block"],
+    ["for any purpose, provided that this section grants no licence", "block"],
+    ["exclusive licence to evaluate the Materials", "block"],
+    ["employees may use Residuals for every purpose", "block"],
+  ] as const) {
+    assert.equal(await run("Verified authorities", quote), decision, quote);
+  }
+  // The same quotation is not held to the strict rule under Unverified authorities.
+  assert.notEqual(await run("Unverified authorities", "employees may use Residuals for every purpose"), "block");
+});
+
 test("citations: proposals pass, an unsupported fact blocks, an outage goes to review", async () => {
   const report = "Buyer should hold back 10% of the price for 18 months.\n\nNorthwind represents over 60% of revenue in 2026.";
   const client = stub((state) => (String(state.claim ?? state).includes("hold back") ? { asserts_fact: 0.1, supported: 0 } : { asserts_fact: 0.9, supported: 0.05 }));
