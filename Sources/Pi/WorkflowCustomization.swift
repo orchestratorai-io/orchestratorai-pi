@@ -39,7 +39,21 @@ struct WorkflowCustomization {
         var values: Values
         /// The saved copy this draft rebuilds from the reviewed recipe because
         /// its file no longer verifies. It keeps that copy's workflow ID.
-        var restores: String? = nil
+        let restores: String?
+
+        init(recipe: Recipe, previous: Version?, values: Values, restores: String? = nil) {
+            self.recipe = recipe
+            self.previous = previous
+            self.values = values
+            self.restores = restores
+        }
+
+        /// What a restore rebuilds, naming report guards only when the recipe has them.
+        var restoreNote: String? {
+            guard restores != nil else { return nil }
+            let rebuilt = recipe.hasReportGuards ? "steps, agents, and report guards" : "steps and agents"
+            return "Rebuilds the \(rebuilt) from the reviewed recipe. Edits made to the file outside Pi are not kept, and the changed file stays on disk until you remove it."
+        }
     }
 
     /// A saved copy whose file no longer matches what Pi wrote from its
@@ -51,9 +65,9 @@ struct WorkflowCustomization {
         /// Whether its saved values can seed a new version from the reviewed recipe.
         let canRestore: Bool
 
-        static let explanation = "This saved workflow was changed outside Pi, so Pi cannot confirm that its steps, agents, and report guards are the reviewed ones. It will not start from this app."
+        static let explanation = "This saved workflow was changed outside Pi, so Pi cannot confirm that it still matches its reviewed recipe. It will not start from this app."
         static let restoreAdvice = "Choose Restore from Reviewed Recipe… to save a new version with its title and launch defaults. Edits made to the file outside Pi are not kept."
-        static let removeAdvice = "Pi cannot read which reviewed recipe it came from. Remove the file from .pi/workflows, or start a new copy from the original workflow."
+        static let removeAdvice = "Pi cannot rebuild this copy from a reviewed recipe. Remove the file from .pi/workflows, or start a new copy from the original workflow."
     }
 
     struct Recipe {
@@ -178,10 +192,25 @@ struct WorkflowCustomization {
     /// the saved title, description, and defaults carry over, and they are
     /// checked like any other draft; the file's steps and guards are ignored.
     func restoreDraft(id: String) throws -> Draft {
-        guard let (version, _) = savedHeader(id: id), let recipe = try? loadRecipe(version.recipe) else {
+        guard Self.restorableID(id), let (version, _) = savedHeader(id: id),
+              let recipe = try? loadRecipe(version.recipe) else {
             throw Problem(message: "This saved workflow could not be verified against its reviewed recipe.")
         }
-        return Draft(recipe: recipe, previous: nil, values: version.values, restores: id)
+        var values = version.values
+        values.defaults = normalizedDefaults(values.defaults, for: recipe)
+        return Draft(recipe: recipe, previous: nil, values: values, restores: id)
+    }
+
+    /// Keeps each launch field's saved value when it is valid, otherwise the
+    /// reviewed default, and drops keys the recipe does not declare.
+    private func normalizedDefaults(_ saved: [String: String], for recipe: Recipe) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: recipe.launch.fields.map { field in
+            if let value = saved[field.param],
+               Self.fieldIssues([field], values: [field.param: value], project: projectDirectory).isEmpty {
+                return (field.param, value)
+            }
+            return (field.param, field.defaultValue)
+        })
     }
 
     /// Describes a saved copy that fails verification; nil when it verifies or is not a saved copy.
@@ -196,7 +225,7 @@ struct WorkflowCustomization {
         return UnverifiedCopy(
             id: id,
             title: readable ? "\(title) · v\(version.number)" : id,
-            canRestore: (try? loadRecipe(version.recipe)) != nil
+            canRestore: Self.restorableID(id) && (try? loadRecipe(version.recipe)) != nil
         )
     }
 
@@ -220,8 +249,12 @@ struct WorkflowCustomization {
     func issues(in draft: Draft) -> [String] {
         let values = draft.values
         var issues: [String] = []
-        let fixedSlug = draft.previous?.values.slug ?? draft.restores.flatMap(Self.slug(ofSavedID:))
-        if !Self.validSlug(values.slug) || (fixedSlug.map { $0 != values.slug } ?? false) {
+        var slugAccepted = Self.validSlug(values.slug)
+        if let previous = draft.previous, previous.values.slug != values.slug { slugAccepted = false }
+        if let restores = draft.restores, !Self.restorableID(restores) || Self.slug(ofSavedID: restores) != values.slug {
+            slugAccepted = false
+        }
+        if !slugAccepted {
             issues.append("Use 1–48 lowercase letters, digits, or single hyphens between words for the workflow ID.")
         }
         if !Self.validText(values.title, limit: 100, multiline: false) || values.title.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -452,6 +485,12 @@ struct WorkflowCustomization {
                 throw Problem(message: "The previous version changed on disk. Reopen it before saving.")
             }
         }
+        if let restores = draft.restores {
+            guard let (header, _) = savedHeader(id: restores), header.recipe == recipe.id,
+                  header.values.slug == draft.values.slug else {
+                throw Problem(message: "The saved workflow changed on disk. Reopen it before restoring.")
+            }
+        }
         return try withWorkflowDirectory(createIfMissing: true) { fd in
             let names = try workflowNames(in: fd)
             let latest = Self.latestVersion(slug: draft.values.slug, names: names)
@@ -522,6 +561,11 @@ struct WorkflowCustomization {
     private static func validSavedID(_ id: String) -> Bool {
         id.range(of: "^pi-custom-[a-z0-9-]{1,48}-v[1-9][0-9]*$", options: .regularExpression)
             .map({ $0 == id.startIndex..<id.endIndex }) == true
+    }
+
+    /// A saved ID whose workflow ID could be saved again, so a restore can keep it.
+    private static func restorableID(_ id: String) -> Bool {
+        slug(ofSavedID: id).map(validSlug) == true
     }
 
     private static func slug(ofSavedID id: String) -> String? {

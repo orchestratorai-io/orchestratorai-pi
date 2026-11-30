@@ -464,6 +464,16 @@ struct ContentView: View {
 
     @ViewBuilder
     private func launchControls(workflow: WorkflowDefinition, launch: WorkflowLaunchSpec) -> some View {
+        if workflow.status == .unverified {
+            // Unverified copies show restore advice instead of launch controls.
+            EmptyView()
+        } else {
+            readyLaunchControls(workflow: workflow, launch: launch)
+        }
+    }
+
+    @ViewBuilder
+    private func readyLaunchControls(workflow: WorkflowDefinition, launch: WorkflowLaunchSpec) -> some View {
         switch workflow.status {
         case .needsNewVersion:
             Label("Choose Customize… and Save New Version to restore the report guards before starting a new run.",
@@ -477,7 +487,10 @@ struct ContentView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("customizer.launch_blocked")
-        case .ready, .comingSoon, .unverified:
+        case .unverified:
+            // Unreachable: launchControls returns no controls for unverified copies.
+            EmptyView()
+        case .ready, .comingSoon:
             launchInputs(launch)
         }
 

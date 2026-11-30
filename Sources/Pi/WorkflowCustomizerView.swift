@@ -20,8 +20,8 @@ struct WorkflowCustomizerView: View {
                     .font(.title2.weight(.semibold))
                 Text("Based on \(draft.recipe.launch.title). Saved versions appear under Custom Workflows.")
                     .foregroundStyle(.secondary)
-                if draft.restores != nil {
-                    Text("Rebuilds the steps, agents, and report guards from the reviewed recipe. Edits made to the file outside Pi are not kept, and the changed file stays on disk until you remove it.")
+                if let note = draft.restoreNote {
+                    Text(note)
                         .font(.callout)
                         .foregroundStyle(.orange)
                         .accessibilityIdentifier("customizer.restore_note")
