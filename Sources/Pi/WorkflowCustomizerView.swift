@@ -6,7 +6,7 @@ struct WorkflowCustomizerView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State var draft: WorkflowCustomization.Draft
-    @State private var saveError: String?
+    @State private var saveFailure: WorkflowCustomization.SaveFailure?
 
     private var issues: [String] { customizer.issues(in: draft) }
 
@@ -32,7 +32,7 @@ struct WorkflowCustomizerView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                if let issue = issues.first ?? saveError {
+                if let issue = issues.first ?? saveFailure?.message {
                     Label(issue, systemImage: "exclamationmark.circle")
                         .foregroundStyle(.red)
                         .accessibilityIdentifier("customizer.issue")
@@ -50,7 +50,7 @@ struct WorkflowCustomizerView: View {
                             onSave(version)
                             dismiss()
                         } catch {
-                            saveError = error.localizedDescription
+                            saveFailure = WorkflowCustomization.SaveFailure(error: error)
                         }
                     }
                     .buttonStyle(.borderedProminent)
@@ -61,7 +61,9 @@ struct WorkflowCustomizerView: View {
             .padding(16)
         }
         .frame(minWidth: 740, idealWidth: 880, minHeight: 540, idealHeight: 620)
-        .onChange(of: draft.values.slug) { _, _ in saveError = nil }
+        .onChange(of: draft.values) { previous, current in
+            saveFailure = saveFailure?.afterEdit(idChanged: previous.slug != current.slug)
+        }
     }
 
     private var editor: some View {

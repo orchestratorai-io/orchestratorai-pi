@@ -55,6 +55,20 @@ struct WorkflowCustomization {
         var errorDescription: String? { message }
     }
 
+    struct DuplicateWorkflowID: LocalizedError {
+        var errorDescription: String? { "That workflow ID already exists. Choose another ID." }
+    }
+
+    struct SaveFailure {
+        let error: Error
+
+        var message: String { error.localizedDescription }
+
+        func afterEdit(idChanged: Bool) -> Self? {
+            error is DuplicateWorkflowID && !idChanged ? self : nil
+        }
+    }
+
     private static let header = "# Pi customized workflow 1: "
     private static let guardFence = "orchestrator-guards"
     private static let maximumBytes = 256 * 1024
@@ -354,7 +368,7 @@ struct WorkflowCustomization {
             let latest = names.filter { $0.hasPrefix(stem) }.compactMap { Int($0.dropFirst(stem.count)) }.max() ?? 0
             let base = max(latest, draft.previous?.number ?? 0)
             guard draft.previous != nil || base == 0 else {
-                throw Problem(message: "That workflow ID already exists. Choose another ID.")
+                throw DuplicateWorkflowID()
             }
             guard base < Int.max else { throw Problem(message: "No version number is available.") }
             let version = Version(recipe: recipe.id, number: base + 1, values: draft.values)
