@@ -66,17 +66,57 @@ const DIGIT = /\p{N}/u;
 const HYPHEN = /[-‐‑]/u;
 const APOSTROPHE = /['’]/u;
 const NUMBER_SEPARATOR = /[.,/]/u;
+const SIGN = /[-+‐‑‒–−﹣－＋]/u;
+const CURRENCY = /\p{Sc}/u;
 const test = (pattern: RegExp, ch: string | undefined) => ch !== undefined && pattern.test(ch);
+
+/** Whether a number starts at `at`: a digit, after any currency symbols and one leading decimal point. */
+function numberStarts(text: string, at: number): boolean {
+  while (test(CURRENCY, text[at])) at++;
+  if (text[at] === ".") at++;
+  return test(DIGIT, text[at]);
+}
+
+/** Whether a leading decimal point sits at `at`: a "." directly before a digit (".5%", not "sentence.$10M"). */
+const decimalPointAt = (text: string, at: number) => text[at] === "." && test(DIGIT, text[at + 1]);
+
+/** Whether an amount ends just before `at`: a digit, then any unit letters, percent or currency signs ("10", "$10M", "10%", "10€"). */
+function amountEndsBefore(text: string, at: number): boolean {
+  let i = at - 1;
+  while (i >= 0 && (test(LETTER, text[i]) || test(CURRENCY, text[i]) || text[i] === "%")) i--;
+  return test(DIGIT, text[i]);
+}
+
+/**
+ * Whether the sign at `at` is the dash of an unspaced range between two amounts ("$10M-$20M",
+ * "$10-$20", "10%-20%", "3–5%"): the range is one word, so neither half nor a "-$20M" slice of
+ * it is whole, and a positive range cannot verify a negative amount.
+ */
+const rangeDashAt = (text: string, at: number) => test(SIGN, text[at]) && amountEndsBefore(text, at) && numberStarts(text, at + 1);
+
+/**
+ * Whether a number cut at `at` loses its unary sign or leading decimal point: the character
+ * before it, past any currency symbols, is a sign ("-5%", "−$10M", "+5%"), or the number is
+ * cut just after its leading decimal point (".5%"). A spaced sign ("- 5%") is a bullet or
+ * operator, and a full stop before a currency symbol ("sentence.$10M") ends a sentence.
+ */
+function dropsNumberPrefix(text: string, at: number): boolean {
+  if (!numberStarts(text, at)) return false;
+  if (decimalPointAt(text, at - 1)) return true;
+  let before = at - 1;
+  while (test(CURRENCY, text[before])) before--;
+  return test(SIGN, text[before]);
+}
 
 /**
  * Whether `joiner` holds `left` and `right` together as one word: a hyphen between letters or
  * digits ("non-exclusive", "2026-01-15"), an apostrophe between letters ("can't", "Company’s"),
- * or a separator between digits ("18.5", "1,000,000", "01/15").
+ * or a separator or sign between digits ("18.5", "1,000,000", "01/15", "3–5", "3−5").
  */
 function joins(left: string | undefined, joiner: string | undefined, right: string | undefined): boolean {
   if (test(HYPHEN, joiner)) return test(WORD, left) && test(WORD, right);
   if (test(APOSTROPHE, joiner)) return test(LETTER, left) && test(LETTER, right);
-  if (test(NUMBER_SEPARATOR, joiner)) return test(DIGIT, left) && test(DIGIT, right);
+  if (test(NUMBER_SEPARATOR, joiner) || test(SIGN, joiner)) return test(DIGIT, left) && test(DIGIT, right);
   return false;
 }
 
@@ -89,6 +129,11 @@ function joins(left: string | undefined, joiner: string | undefined, right: stri
 function continuesWord(text: string, edge: number, outside: number): boolean {
   const step = outside - edge;
   const inner = text[edge], outer = text[outside];
+  // A number's sign and leading decimal point belong to it: "5%" is not whole inside "-5%" or
+  // ".5%", nor "$10M" inside "-$10M"; a quotation ending "rate of -" or "at $" cuts the number off.
+  if (step < 0 ? dropsNumberPrefix(text, edge) : (test(SIGN, inner) || test(CURRENCY, inner)) && numberStarts(text, outside) || decimalPointAt(text, edge)) return true;
+  // An unspaced range is one word: "$10M" and "$20M" are not whole inside "$10M-$20M", nor "-$20M".
+  if (rangeDashAt(text, edge) || rangeDashAt(text, outside)) return true;
   if (test(WORD, inner) && test(WORD, outer)) return true;
   if (test(WORD, inner) && joins(inner, outer, text[outside + step])) return true;
   return joins(outer, inner, text[edge - step]);
@@ -99,7 +144,8 @@ function continuesWord(text: string, edge: number, outside: number): boolean {
  * that starts and ends on whole words. No whitespace or Unicode folding. Hyphenated compounds,
  * formatted numbers and contractions are whole words, so "exclusive licence" is not found in
  * "non-exclusive licence", "reasonably withheld" in "unreasonably withheld", "5% per annum" in
- * "18.5% per annum", nor "that Buyer can" in "that Buyer can't".
+ * "18.5% per annum", ".5% per annum" or "-5% per annum", "$10M" in "-$10M", nor "that Buyer
+ * can" in "that Buyer can't".
  */
 export function locateVerbatimQuote(source: string, quote: string, fromIndex = 0): { start: number; end: number } | undefined {
   if (!quote.trim()) return;
@@ -114,7 +160,7 @@ export function locateVerbatimQuote(source: string, quote: string, fromIndex = 0
  * "$1,000,000", "2026-01-15" and "change-of-control" are one word each, "Company's consent" two.
  */
 export const quoteWords = (quote: string) =>
-  quote.match(/[\p{L}\p{N}]+(?:(?:[-‐‑]|(?<=\p{L})['’](?=\p{L})|(?<=\p{N})[.,/](?=\p{N}))[\p{L}\p{N}]+)*/gu) ?? [];
+  quote.match(/[\p{L}\p{N}]+(?:(?:[-‐‑]|(?<=\p{L})['’](?=\p{L})|(?<=\p{N})[.,/+‒–−﹣－＋](?=\p{N}))[\p{L}\p{N}]+)*/gu) ?? [];
 
 /** The direct quotations in a claim that cannot be verified in its cited evidence. */
 export function unsupportedQuotes(claim: string, record: Doc[]): string[] {

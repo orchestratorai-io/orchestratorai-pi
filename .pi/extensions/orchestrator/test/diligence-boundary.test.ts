@@ -155,6 +155,27 @@ test("analyst results verify quotations, parties and locators on whole words onl
   for (const material of ["audit", "statement", "fiscal 202", " "]) assert.match(problem(missing(material))!, /named verbatim, on whole words/);
 });
 
+test("analyst results and selections keep a number's sign and leading decimal point", () => {
+  const text = "The purchase price adjustment is -$10M at closing.\nInterest accrues at .5% per annum.\n";
+  const pin = source(doc, text);
+  const withQuote = (quote: string): AnalystResult => ({
+    ...reviewed(pin), findings: [{ topic: "Price", severity: "HIGH", quote }],
+  });
+  const problem = (result: AnalystResult) => resultProblem(result, pin, 12 * 1024, () => true);
+  assert.equal(problem(withQuote("-$10M at closing.")), undefined);
+  assert.equal(problem(withQuote(".5% per annum.")), undefined);
+  for (const quote of ["$10M at closing.", "10M at closing.", "5% per annum.", "adjustment is -"]) {
+    assert.match(problem(withQuote(quote))!, /only inside longer words/, quote);
+  }
+  const whole = [{ start: 0, end: text.length }];
+  assert.equal(deliveredWholeWords(text, whole, "$10M at closing."), false);
+  assert.equal(deliveredWholeWords(text, whole, "-$10M at closing."), true);
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "5%", end: "annum." }), undefined);
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: ".5%", end: "annum." }), ".5% per annum.");
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "$10M", end: "closing." }), undefined);
+  assert.equal(selectExactText(text, whole, { kind: "quote", start: "-$10M", end: "closing." }), "-$10M at closing.");
+});
+
 test("delivery and exact selection witness a value only where it is delivered on whole words", () => {
   const text = "The licence is non-exclusive licence terms.\nGrant: exclusive licence terms.\n";
   const firstLine = [{ start: 0, end: text.indexOf("\n") }];

@@ -192,6 +192,28 @@ test("follow-up quotes must start and end on whole words of the passage", () => 
   assert.equal(whole.verbatim_quotes[0].start, source.text.indexOf("Neither"));
 });
 
+test("follow-up quotes keep a number's sign and leading decimal point", () => {
+  const clause = "On a change of control the price is reduced by -$10M and interest accrues at \u22125% per annum.";
+  const source = { document: "agreement.md", state: "searched" as const, text: `## Section 8 · Assignment\n${clause}\n` };
+  const { questions } = prepareSearch(TOPICS.slice(0, 1), [source]);
+  const answer = (text: string) => groundFindings(questions, { answers: [{
+    number: 1, status: "found", quotes: [{ passage_id: 1, text }],
+    analysis: "A control transaction changes the price.",
+    suggested_action: "Confirm the adjustment.", severity: "HIGH",
+  }] }, [source])[0];
+  for (const fragment of ["$10M and interest accrues", "5% per annum."]) {
+    assert.ok(clause.includes(fragment), fragment);
+    const finding = answer(fragment);
+    assert.equal(finding.status, "partial", fragment);
+    assert.deepEqual(finding.verbatim_quotes, [], fragment);
+  }
+  for (const whole of ["-$10M and interest accrues", "\u22125% per annum."]) {
+    const finding = answer(whole);
+    assert.equal(finding.status, "found", whole);
+    assert.equal(finding.verbatim_quotes[0].start, source.text.indexOf(whole), whole);
+  }
+});
+
 test("a partial-word repeat does not make a whole-word follow-up quote ambiguous", () => {
   const text = "## Section 4 · Licence\nThe Licensee receives an exclusive licence to use the Platform. " +
     "The Licensor keeps a non-exclusive licence to use the Platform.\n";
