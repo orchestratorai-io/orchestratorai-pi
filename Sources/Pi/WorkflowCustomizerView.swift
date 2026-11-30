@@ -104,6 +104,35 @@ struct WorkflowCustomizerView: View {
         .formStyle(.grouped)
     }
 
+    private var changeSummary: some View {
+        let summary = customizer.changes(in: draft)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(summary.changes.isEmpty
+                 ? "No changes from \(summary.baseline)"
+                 : "Changes from \(summary.baseline)")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityIdentifier("customizer.changes.heading")
+            ForEach(summary.changes) { change in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(change.label)
+                        .font(.caption.weight(.semibold))
+                    Text(change.from.isEmpty ? "(empty)" : change.from)
+                        .strikethrough()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Text(change.to.isEmpty ? "(empty)" : change.to)
+                        .lineLimit(2)
+                }
+                .font(.caption)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("customizer.change.\(change.id)")
+            }
+            Text("Steps, agents, and report guards stay as reviewed.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var preview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -119,6 +148,8 @@ struct WorkflowCustomizerView: View {
                      : "Attorney review during the workflow and after the report")
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("customizer.review")
+                Divider()
+                changeSummary
                 Divider()
                 ForEach(draft.recipe.steps) { step in
                     HStack(alignment: .top, spacing: 8) {

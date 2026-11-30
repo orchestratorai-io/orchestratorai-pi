@@ -192,6 +192,36 @@ struct WorkflowCustomization {
         return issues
     }
 
+    /// One reviewed value the draft would change, in launch-card order.
+    struct Change: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let from: String
+        let to: String
+    }
+
+    /// What saving would change: against the previous version when revising,
+    /// otherwise against the reviewed recipe. Steps and guards never change.
+    func changes(in draft: Draft) -> (baseline: String, changes: [Change]) {
+        let launch = draft.recipe.launch
+        let base = draft.previous?.values ?? Values(
+            slug: "", title: launch.title, description: launch.description,
+            defaults: Dictionary(uniqueKeysWithValues: launch.fields.map { ($0.param, $0.defaultValue) })
+        )
+        let baseline = draft.previous.map { "v\($0.number)" } ?? launch.title
+        var changes: [Change] = []
+        func compare(_ id: String, _ label: String, _ from: String, _ to: String) {
+            if from != to { changes.append(Change(id: id, label: label, from: from, to: to)) }
+        }
+        compare("title", "Title", base.title, draft.values.title)
+        compare("description", "Description", base.description, draft.values.description)
+        for field in launch.fields {
+            compare("default.\(field.param)", field.label,
+                    base.defaults[field.param] ?? "", draft.values.defaults[field.param] ?? "")
+        }
+        return (baseline, changes)
+    }
+
     private static func validText(_ value: String, limit: Int, multiline: Bool) -> Bool {
         value.count <= limit && value.utf8.count <= limit * 4 && value.unicodeScalars.allSatisfy {
             if $0 == "\n" || $0 == "\t" { return multiline }

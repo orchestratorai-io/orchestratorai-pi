@@ -139,6 +139,40 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertEqual(try customizer.edit(id: copy.id).values, builtIn.values)
     }
 
+    func testChangeSummaryComparesAgainstRecipeThenPreviousVersion() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        var draft = try customizer.edit(id: "contract-review")
+        let recipe = draft.recipe.launch
+        let side = try XCTUnwrap(recipe.fields.first { $0.param == "reviewer_side" })
+        let reviewed = try XCTUnwrap(side.options.first { $0 != side.defaultValue })
+
+        var summary = customizer.changes(in: draft)
+        XCTAssertEqual(summary.baseline, "Contract Review")
+        XCTAssertEqual(summary.changes, [WorkflowCustomization.Change(
+            id: "title", label: "Title", from: "Contract Review", to: "Contract Review Copy")])
+
+        draft.values.title = recipe.title
+        draft.values.slug = "synthetic-contract-review"
+        draft.values.defaults["reviewer_side"] = reviewed
+        summary = customizer.changes(in: draft)
+        XCTAssertEqual(summary.changes, [WorkflowCustomization.Change(
+            id: "default.reviewer_side", label: side.label, from: side.defaultValue, to: reviewed)])
+
+        let saved = try customizer.save(draft)
+        var revision = try customizer.edit(id: saved.id)
+        summary = customizer.changes(in: revision)
+        XCTAssertEqual(summary.baseline, "v1")
+        XCTAssertTrue(summary.changes.isEmpty)
+
+        revision.values.description = "Synthetic buyer-side review."
+        revision.values.defaults["reviewer_side"] = side.defaultValue
+        summary = customizer.changes(in: revision)
+        XCTAssertEqual(summary.changes.map(\.id), ["description", "default.reviewer_side"])
+        XCTAssertEqual(summary.changes.last?.from, reviewed)
+        XCTAssertEqual(summary.changes.first?.from, recipe.description)
+    }
+
     func testLegacyGuardlessCopyOffersRevisionBeforeLaunch() throws {
         let project = try workspace(copyRecipes: true)
         let customizer = WorkflowCustomization(projectDirectory: project)
