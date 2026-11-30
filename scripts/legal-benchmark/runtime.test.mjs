@@ -83,3 +83,44 @@ test('a committed .pi tree larger than the default child-process buffer installs
   await assert.rejects(extractTree(repo, '0'.repeat(40), work, project));
   assert.deepEqual(await readdir(work), ['project']);
 });
+
+async function smallTree(t) {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'pi-archive-paths-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo');
+  await mkdir(path.join(repo, '.pi'), { recursive: true });
+  await mkdir(path.join(root, 'work/project'), { recursive: true });
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'user.name', 'Synthetic fixture');
+  git('config', 'commit.gpgsign', 'false');
+  await writeFile(path.join(repo, '.pi/settings.json'), '{}\n');
+  git('add', '.');
+  git('commit', '-qm', 'Synthetic .pi tree');
+  return { root, repo, revision: git('rev-parse', 'HEAD') };
+}
+
+test('a relative work directory is resolved where the runner stands, not where git runs', async (t) => {
+  const { root, repo, revision } = await smallTree(t);
+  const cwd = process.cwd();
+  process.chdir(root);
+  t.after(() => process.chdir(cwd));
+  const { extractTree } = await import('./runtime.mjs');
+  await extractTree(repo, revision, 'work', path.join('work', 'project'));
+  assert.equal(await readFile(path.join(root, 'work/project/.pi/settings.json'), 'utf8'), '{}\n');
+  assert.deepEqual(await readdir(path.join(root, 'work')), ['project']);
+  assert.deepEqual((await readdir(repo)).sort(), ['.git', '.pi']);
+});
+
+test('a revision that looks like a git option is rejected and writes nothing', async (t) => {
+  const { root, repo } = await smallTree(t);
+  const work = path.join(root, 'work');
+  const escaped = path.join(root, 'escaped.tar');
+  const { extractTree } = await import('./runtime.mjs');
+  await assert.rejects(extractTree(repo, `--output=${escaped}`, work, path.join(work, 'project')),
+    /not a valid object name/);
+  assert.deepEqual((await readdir(root)).sort(), ['repo', 'work']);
+  assert.deepEqual(await readdir(work), ['project']);
+  assert.deepEqual(await readdir(path.join(work, 'project')), []);
+});

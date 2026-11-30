@@ -41,12 +41,21 @@ Two macOS facts drive the design:
 
 ## Setup
 
+Run these from the root of the checkout whose `dist/Pi.app` you will drive:
+
 ```sh
+export PI_REPO="$PWD"
 mkdir -p /tmp/pidrv && cp scripts/clickthrough/* /tmp/pidrv/
-cd /tmp/pidrv && swiftc -O axdrv.swift -o axdrv
+(cd /tmp/pidrv && swiftc -O axdrv.swift -o axdrv)
 osascript -e 'tell application "Terminal" to do script "/tmp/pidrv/worker.sh"'
 ./scripts/build-app.sh && open dist/Pi.app
 ```
+
+`runwf.sh`, `reviewrun.sh`, `screens.sh`, `screens2.sh` and `mkrows.sh` read the
+app's store at `$PI_REPO/data/orchestrator.sqlite`. Without `PI_REPO` they look
+two directories above the script, which is the checkout only while they run from
+`scripts/clickthrough/`. Copied to `/tmp/pidrv/` that is `/`, so every store
+query fails. Keep `PI_REPO` exported in the shell you run them from.
 
 ## Using it
 

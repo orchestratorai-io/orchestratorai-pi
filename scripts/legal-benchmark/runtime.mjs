@@ -23,10 +23,14 @@ const allowedGates = {
 
 // Write the archive to a private file rather than a child-process buffer, so
 // the size of the committed .pi tree never matters. The file is always removed.
+// git runs in `root`, so a relative `work` is resolved here: git writes the
+// archive and this function removes it at the same absolute path. `--` ends
+// git's options, so a revision that begins with "-" is read as a revision and
+// rejected, never as an option.
 export async function extractTree(root, revision, work, project) {
-  const archive = path.join(work, `pi-${randomUUID()}.tar`);
+  const archive = path.resolve(work, `pi-${randomUUID()}.tar`);
   try {
-    git(root, ['archive', `--output=${archive}`, revision, '.pi']);
+    git(root, ['archive', `--output=${archive}`, '--', revision, '.pi']);
     execFileSync('tar', ['-xf', archive], { cwd: project, maxBuffer });
   } finally {
     await rm(archive, { force: true });
