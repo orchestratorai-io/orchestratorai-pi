@@ -283,6 +283,29 @@ test("a number's unary sign and leading decimal point are part of its whole word
     ["- 5% per annum\n- 6% thereafter", "- 5% per annum", true],
     ["- 5% per annum\n- 6% thereafter", "5% per annum", true],
     ["Interest is 5. Fees are due.", "Interest is 5.", true],
+    // A full stop before a currency symbol ends a sentence; it is not a decimal point.
+    ["...$10M at closing", "$10M at closing", true],
+    ["End of sentence.$10M due.", "$10M due.", true],
+    ["End of sentence.$10M due.", "End of sentence.", true],
+    ["End of sentence.$10M due.", "End of sentence", true],
+    // An unspaced range is one word: no half of it, and no negative slice of it, is whole.
+    ["The price is $10M-$20M at closing.", "-$20M", false],
+    ["The price is $10M-$20M at closing.", "$20M", false],
+    ["The price is $10M-$20M at closing.", "$10M", false],
+    ["The price is $10M-$20M at closing.", "$10M-", false],
+    ["The price is $10M-$20M at closing.", "$10M-$20M", true],
+    ["The price is $10M-$20M at closing.", "$10M-$20M at closing.", true],
+    ["The fee is $10-$20 per unit.", "-$20", false],
+    ["The fee is $10-$20 per unit.", "$20", false],
+    ["The fee is $10-$20 per unit.", "$10", false],
+    ["The fee is $10-$20 per unit.", "$10-$20", true],
+    ["Rates of 10%-20% apply.", "-20%", false],
+    ["Rates of 10%-20% apply.", "20%", false],
+    ["Rates of 10%-20% apply.", "10%", false],
+    ["Rates of 10%-20% apply.", "10%-20%", true],
+    ["Rates of 10%\u201320% apply.", "\u201320%", false],
+    ["Rates of 10%\u201320% apply.", "10%\u201320%", true],
+    ["The price is $10M - $20M at closing.", "$20M", true],
   ] as const) assert.equal(!!locateVerbatimQuote(clause, quote), found, `${quote} in ${clause}`);
   // A whole signed copy after a partial one is still found, at its own offset.
   assert.deepEqual(locateVerbatimQuote("-5% per annum; 5% per annum", "5% per annum"), { start: 15, end: 27 });
@@ -295,6 +318,7 @@ test("quoteWords counts compounds, formatted numbers and possessives as single w
     ["Company\u2019s consent", 2], ["can't assign", 2], ["18.5% per annum", 3], ["01/15/2026", 1],
     ["the parties' consent", 3], ["Fees, if any, are due.", 5], ["non\u2011exclusive licence", 2],
     ["-5%", 1], ["\u22125%", 1], [".5%", 1], ["-$10M", 1], ["\u2212$10M", 1], ["+5%", 1], ["- 5% per annum", 3],
+    ["3-5%", 1], ["3\u20135%", 1], ["3\u22125%", 1],
   ] as const) assert.equal(quoteWords(quote).length, count, quote);
 });
 

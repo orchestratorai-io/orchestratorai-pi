@@ -77,14 +77,32 @@ function numberStarts(text: string, at: number): boolean {
   return test(DIGIT, text[at]);
 }
 
+/** Whether a leading decimal point sits at `at`: a "." directly before a digit (".5%", not "sentence.$10M"). */
+const decimalPointAt = (text: string, at: number) => text[at] === "." && test(DIGIT, text[at + 1]);
+
+/** Whether an amount ends just before `at`: a digit, then any unit letters, percent or currency signs ("10", "$10M", "10%", "10€"). */
+function amountEndsBefore(text: string, at: number): boolean {
+  let i = at - 1;
+  while (i >= 0 && (test(LETTER, text[i]) || test(CURRENCY, text[i]) || text[i] === "%")) i--;
+  return test(DIGIT, text[i]);
+}
+
+/**
+ * Whether the sign at `at` is the dash of an unspaced range between two amounts ("$10M-$20M",
+ * "$10-$20", "10%-20%", "3–5%"): the range is one word, so neither half nor a "-$20M" slice of
+ * it is whole, and a positive range cannot verify a negative amount.
+ */
+const rangeDashAt = (text: string, at: number) => test(SIGN, text[at]) && amountEndsBefore(text, at) && numberStarts(text, at + 1);
+
 /**
  * Whether a number cut at `at` loses its unary sign or leading decimal point: the character
- * before it, past any currency symbols, is a sign ("-5%", "−$10M", "+5%"), or the character
- * just before it is a decimal point (".5%"). A spaced sign ("- 5%") is a bullet or operator.
+ * before it, past any currency symbols, is a sign ("-5%", "−$10M", "+5%"), or the number is
+ * cut just after its leading decimal point (".5%"). A spaced sign ("- 5%") is a bullet or
+ * operator, and a full stop before a currency symbol ("sentence.$10M") ends a sentence.
  */
 function dropsNumberPrefix(text: string, at: number): boolean {
   if (!numberStarts(text, at)) return false;
-  if (text[at - 1] === ".") return true;
+  if (decimalPointAt(text, at - 1)) return true;
   let before = at - 1;
   while (test(CURRENCY, text[before])) before--;
   return test(SIGN, text[before]);
@@ -113,7 +131,9 @@ function continuesWord(text: string, edge: number, outside: number): boolean {
   const inner = text[edge], outer = text[outside];
   // A number's sign and leading decimal point belong to it: "5%" is not whole inside "-5%" or
   // ".5%", nor "$10M" inside "-$10M"; a quotation ending "rate of -" or "at $" cuts the number off.
-  if (step < 0 ? dropsNumberPrefix(text, edge) : (test(SIGN, inner) || inner === "." || test(CURRENCY, inner)) && numberStarts(text, outside)) return true;
+  if (step < 0 ? dropsNumberPrefix(text, edge) : (test(SIGN, inner) || test(CURRENCY, inner)) && numberStarts(text, outside) || decimalPointAt(text, edge)) return true;
+  // An unspaced range is one word: "$10M" and "$20M" are not whole inside "$10M-$20M", nor "-$20M".
+  if (rangeDashAt(text, edge) || rangeDashAt(text, outside)) return true;
   if (test(WORD, inner) && test(WORD, outer)) return true;
   if (test(WORD, inner) && joins(inner, outer, text[outside + step])) return true;
   return joins(outer, inner, text[edge - step]);
@@ -140,7 +160,7 @@ export function locateVerbatimQuote(source: string, quote: string, fromIndex = 0
  * "$1,000,000", "2026-01-15" and "change-of-control" are one word each, "Company's consent" two.
  */
 export const quoteWords = (quote: string) =>
-  quote.match(/[\p{L}\p{N}]+(?:(?:[-‐‑]|(?<=\p{L})['’](?=\p{L})|(?<=\p{N})[.,/](?=\p{N}))[\p{L}\p{N}]+)*/gu) ?? [];
+  quote.match(/[\p{L}\p{N}]+(?:(?:[-‐‑]|(?<=\p{L})['’](?=\p{L})|(?<=\p{N})[.,/+‒–−﹣－＋](?=\p{N}))[\p{L}\p{N}]+)*/gu) ?? [];
 
 /** The direct quotations in a claim that cannot be verified in its cited evidence. */
 export function unsupportedQuotes(claim: string, record: Doc[]): string[] {
