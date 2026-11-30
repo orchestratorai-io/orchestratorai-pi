@@ -10,7 +10,7 @@ import { approvedEndpoint } from "../follow-up-endpoint.ts";
 import { DatabaseSync } from "node:sqlite";
 import { RunStore } from "../store.ts";
 import { parseTopics, runFollowUp } from "../follow-up.ts";
-import { groundFindings, prepareSearch } from "../follow-up-report.ts";
+import { groundFindings, prepareSearch, spelledNumber, spelledQuantities, unsupportedNumbers } from "../follow-up-report.ts";
 
 const QUOTE = "Either party may terminate upon a change of control.";
 const SOURCE = `# Synthetic MSA\r\n\r\n## Section 8 · Assignment\r\n${QUOTE}\r\n`;
@@ -167,6 +167,62 @@ test("follow-up requires the quote to identify one occurrence in the cited passa
     document: source.document, location: "Executed assignment clause · line 9",
     start, end: start + QUOTE.length, text: QUOTE,
   }]);
+});
+
+test("spelled cardinals parse only as one well-formed number", () => {
+  for (const [words, value] of [
+    ["eighteen", 18], ["twenty-four", 24], ["Ninety Nine", 99], ["one hundred and eighty", 180],
+    ["one hundred eighty", 180], ["hundred", 100], ["two thousand five hundred", 2500], ["zero", 0],
+  ] as const) assert.equal(spelledNumber(words), value, words);
+  for (const words of [
+    "twenty twenty", "eighteen twelve", "twenty nineteen", "two and three", "one hundred and",
+    "five hundred two hundred", "thousand thousand", "zero five", "twelve hundred",
+  ]) assert.ok(Number.isNaN(spelledNumber(words)), words);
+});
+
+test("spelled quantities count only when attached to a period or rate", () => {
+  assert.deepEqual(spelledQuantities([
+    "Representations survive for eighteen (18) months after Closing.",
+    "Either party may terminate on thirty days’ written notice; one of the parties must cure.",
+    "A Ten percent holdback and a twenty-four-month tail, paid within one hundred and eighty calendar days.",
+    "Between two and three years; five% interest; seventy daysx; ten business days.",
+  ].join(" ")), [18, 30, 10, 24, 180, 3, 5, 10]);
+});
+
+test("follow-up numbers compare spelled survival periods and rates by value", () => {
+  const evidence = "General representations survive for twelve (12) months after Closing. The holdback is 10% of the price.";
+  assert.equal(unsupportedNumbers("Representations survive eighteen months.", evidence), true);
+  assert.equal(unsupportedNumbers("Representations survive for two years.", evidence), true);
+  assert.equal(unsupportedNumbers("The holdback is fifteen percent.", evidence), true);
+  assert.equal(unsupportedNumbers("Representations survive twelve months.", evidence), false);
+  assert.equal(unsupportedNumbers("Representations survive 12 months; the holdback is ten percent.", evidence), false);
+  assert.equal(unsupportedNumbers("One party may seek indemnity after Closing.", evidence), false);
+  assert.equal(unsupportedNumbers("Claims survive 18 months.", "Claims survive eighteen months."), false);
+  assert.equal(unsupportedNumbers("Claims survive 1,000 days.", "Claims survive one thousand days."), false);
+  assert.equal(unsupportedNumbers("Claims survive 24 months.", "Claims survive eighteen months."), true);
+});
+
+test("an analysis that misstates a spelled survival period is held to the verified quote", () => {
+  const quote = "The general representations survive for twelve (12) months after the Closing Date.";
+  const source = { document: "spa.md", state: "searched" as const, text: `# Purchase agreement\n\n## Section 9.1 · Survival\n${quote}\n` };
+  const { questions } = prepareSearch(["Survival period for general representations"], [source]);
+  const answer = {
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: quote }],
+    analysis: "General representations survive for eighteen months after Closing.",
+    suggested_action: "Negotiate a longer survival period.", severity: "HIGH",
+  };
+  const [held] = groundFindings(questions, { answers: [answer] }, [source]);
+  assert.equal(held.status, "partial");
+  assert.equal(held.severity, "INFO");
+  assert.doesNotMatch(held.analysis, /eighteen/);
+  assert.equal(held.verbatim_quotes.length, 1, "the verified quote stays for attorney review");
+
+  const [kept] = groundFindings(questions, { answers: [{
+    ...answer, analysis: "General representations survive for twelve months after Closing.",
+  }] }, [source]);
+  assert.equal(kept.status, "found");
+  assert.equal(kept.severity, "HIGH");
+  assert.equal(kept.analysis, "General representations survive for twelve months after Closing.");
 });
 
 test("gate follow-up source headings keep hidden comments out of citation locations", async (t) => {

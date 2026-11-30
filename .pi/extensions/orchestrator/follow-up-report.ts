@@ -201,10 +201,80 @@ function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined 
   return { document: passage.source.document, location: heading ? `${heading} · ${lines}` : lines, start, end, text };
 }
 
-function unsupportedNumbers(claim: string, evidence: string): boolean {
+const NUMBER_WORDS: Record<string, number> = Object.fromEntries([
+  ..."zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
+    .split(" ").map((word, value) => [word, value]),
+  ..."twenty thirty forty fifty sixty seventy eighty ninety".split(" ").map((word, i) => [word, 20 + 10 * i]),
+  ["hundred", 100], ["thousand", 1000],
+]);
+const NUMBER_WORD = `(?:${Object.keys(NUMBER_WORDS).sort((a, b) => b.length - a.length).join("|")})\\b`;
+// Legal drafting writes periods and rates as words, often with the digits in
+// parentheses: "eighteen (18) months", "thirty days’ notice", "ten percent".
+// Only words attached to such a unit count, so "one of the parties" does not.
+const SPELLED_QUANTITY = new RegExp(
+  `\\b${NUMBER_WORD}(?:(?:[ \\t-]+|(?<=hundred|thousand)[ \\t]+and[ \\t]+)${NUMBER_WORD})*` +
+  `(?=[ \\t]*(?:\\([ \\t]*\\d[\\d,.]*%?[ \\t]*\\)[ \\t]*)?[ \\t-]*(?:(?:business|calendar)[ \\t]+)?` +
+  `(?:days?|weeks?|months?|years?|quarters?|hours?|percent|per[ \\t]?cent|%)(?![\\p{L}\\p{N}]))`,
+  "giu",
+);
+
+/** The value of a spelled cardinal such as "one hundred and eighty"; NaN when the words do not form one number. */
+export function spelledNumber(words: string): number {
+  const parts = words.toLowerCase().split(/[ \t-]+/).filter(Boolean);
+  if (parts.length === 1 && parts[0] === "zero") return 0;
+  let total = 0, group = 0, last: "unit" | "teen" | "tens" | "hundred" | "thousand" | "and" | undefined;
+  // Each word may follow only the words that can precede it in a cardinal.
+  const after = (...allowed: Array<typeof last>) => allowed.includes(last);
+  for (const word of parts) {
+    const value = NUMBER_WORDS[word];
+    if (word === "and") {
+      if (!after("hundred", "thousand")) return NaN;
+      last = "and";
+    } else if (value === undefined || value === 0) {
+      return NaN;
+    } else if (word === "thousand") {
+      if (!after(undefined, "unit", "teen", "tens", "hundred") || total) return NaN;
+      total = (group || 1) * 1000;
+      group = 0;
+      last = "thousand";
+    } else if (word === "hundred") {
+      if (!after(undefined, "unit", "thousand") || group > 9) return NaN;
+      group = (group || 1) * 100;
+      last = "hundred";
+    } else if (value >= 20) {
+      if (!after(undefined, "hundred", "thousand", "and")) return NaN;
+      group += value;
+      last = "tens";
+    } else {
+      if (!after(undefined, "hundred", "thousand", "and", ...(value < 10 ? ["tens" as const] : []))) return NaN;
+      group += value;
+      last = value >= 10 ? "teen" : "unit";
+    }
+  }
+  return last && last !== "and" ? total + group : NaN;
+}
+
+/** Spelled quantities ("eighteen months", "thirty (30) days") as numbers. */
+export function spelledQuantities(text: string): number[] {
+  return [...text.matchAll(SPELLED_QUANTITY)].map(([words]) => spelledNumber(words));
+}
+
+/**
+ * Every number in the claim must appear in the verified quotes. Digits are
+ * compared as written; spelled quantities by value, so an analysis that says
+ * "eighteen months" cannot pass against a quote that says "twelve (12) months".
+ */
+export function unsupportedNumbers(claim: string, evidence: string): boolean {
   const numbers = (text: string) => text.match(/\d[\d,.]*\d%?|\d%?/g) ?? [];
-  const given = new Set(numbers(evidence));
-  return numbers(claim).some((number) => !given.has(number));
+  const digits = numbers(evidence);
+  const spelled = spelledQuantities(evidence).filter(Number.isFinite);
+  const given = new Set([...digits, ...spelled.flatMap((n) => [String(n), n.toLocaleString("en-US")])]);
+  const values = new Set([
+    ...spelled,
+    ...digits.map((number) => Number(number.replace(/[,%]/g, ""))).filter(Number.isFinite),
+  ]);
+  return numbers(claim).some((number) => !given.has(number)) ||
+    spelledQuantities(claim).some((value) => !values.has(value));
 }
 
 export function groundFindings(questions: Question[], output: unknown, sources: Source[]): Finding[] {
