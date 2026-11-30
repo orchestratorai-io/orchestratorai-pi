@@ -10,7 +10,9 @@ import { approvedEndpoint } from "../follow-up-endpoint.ts";
 import { DatabaseSync } from "node:sqlite";
 import { RunStore } from "../store.ts";
 import { parseTopics, runFollowUp } from "../follow-up.ts";
-import { groundFindings, prepareSearch } from "../follow-up-report.ts";
+import {
+  groundFindings, prepareSearch, readQuantities, spelledNumber, spelledQuantities, unsupportedNumbers,
+} from "../follow-up-report.ts";
 
 const QUOTE = "Either party may terminate upon a change of control.";
 const SOURCE = `# Synthetic MSA\r\n\r\n## Section 8 · Assignment\r\n${QUOTE}\r\n`;
@@ -167,6 +169,194 @@ test("follow-up requires the quote to identify one occurrence in the cited passa
     document: source.document, location: "Executed assignment clause · line 9",
     start, end: start + QUOTE.length, text: QUOTE,
   }]);
+});
+
+test("spelled cardinals parse only as one well-formed number", () => {
+  for (const [words, value] of [
+    ["eighteen", 18], ["twenty-four", 24], ["Ninety Nine", 99], ["one hundred and eighty", 180],
+    ["one hundred eighty", 180], ["hundred", 100], ["two thousand five hundred", 2500], ["zero", 0],
+  ] as const) assert.equal(spelledNumber(words), value, words);
+  for (const words of [
+    "twenty twenty", "eighteen twelve", "twenty nineteen", "two and three", "one hundred and",
+    "five hundred two hundred", "thousand thousand", "zero five", "twelve hundred", "one thousand hundred",
+  ]) assert.ok(Number.isNaN(spelledNumber(words)), words);
+});
+
+test("spelled quantities count only when attached to a period or rate", () => {
+  assert.deepEqual(spelledQuantities([
+    "Representations survive for eighteen (18) months after Closing.",
+    "Either party may terminate on thirty days’ written notice; one of the parties must cure.",
+    "A Ten percent holdback and a twenty-four-month tail, paid within one hundred and eighty calendar days.",
+    "Between two and three years; five% interest; seventy daysx; ten business days.",
+  ].join(" ")), [18, 30, 10, 24, 180, 2, 3, 5, 10]);
+});
+
+test("words and digits that restate a quantity must agree in either order", () => {
+  for (const text of [
+    "Claims survive twenty-four (18) months.", "Claims survive 18 (twenty-four) months.",
+    "The holdback is ten percent (15%).", "The holdback is 10% (fifteen percent).",
+    "Claims survive eighteen months (24 months).", "Claims survive eighteen (18) days (18 months).",
+  ]) {
+    assert.ok(readQuantities(text).contradictions > 0, text);
+    assert.equal(unsupportedNumbers("Claims survive 18 months; the holdback is 10%.", text), true, `evidence: ${text}`);
+    assert.equal(unsupportedNumbers(text, "Claims survive 18 months; the holdback is 10%."), true, `claim: ${text}`);
+  }
+  for (const text of [
+    "Claims survive eighteen (18) months.", "Claims survive 18 (eighteen) months.",
+    "The holdback is ten percent (10%).", "The holdback is 10% (ten percent).", "thirty (30) days (the Cure Period)",
+  ]) assert.equal(readQuantities(text).contradictions, 0, text);
+});
+
+test("follow-up numbers must match the quoted unit, and percent forms match each other", () => {
+  assert.equal(unsupportedNumbers("Claims survive eighteen months.", "Claims survive 18 days."), true);
+  assert.equal(unsupportedNumbers("Claims survive 18 months.", "Claims survive eighteen days."), true);
+  assert.equal(unsupportedNumbers("The term is ten years.", "The holdback is 10%."), true);
+  assert.equal(unsupportedNumbers("The holdback is 10%.", "The term is ten years."), true);
+  assert.equal(unsupportedNumbers("Cure within 10 days.", "Cure within ten business days."), true);
+  for (const [claim, quote] of [
+    ["The holdback is 10%.", "The holdback is ten percent."],
+    ["The holdback is ten percent.", "The holdback is 10%."],
+    ["The holdback is ten per cent.", "The holdback is 10 percent."],
+    ["The holdback is 10 %.", "The holdback is ten (10%)."],
+    ["Claims survive 18 months.", "Claims survive an eighteen-month period."],
+  ]) assert.equal(unsupportedNumbers(claim, quote), false, `${claim} | ${quote}`);
+});
+
+test("spelled quantities survive wrapping, NBSP, Unicode hyphens and Markdown emphasis", () => {
+  for (const [text, value, unit] of [
+    ["paid within one hundred\neighty days", 180, "day"],
+    ["paid within one hundred\n  and eighty days", 180, "day"],
+    ["survive twenty\u2010four months", 24, "month"],
+    ["survive twenty\u2011four\u00a0months", 24, "month"],
+    ["survive twenty\u2013four months", 24, "month"],
+    ["survive **eighteen** months", 18, "month"],
+    ["survive _eighteen_ months", 18, "month"],
+    ["survive **eighteen (18)** months", 18, "month"],
+    ["a ten-business-day cure period", 10, "business day"],
+    ["a ten\u2011business\u2011day cure period", 10, "business day"],
+    ["within ten business days", 10, "business day"],
+    ["within ten calendar days", 10, "day"],
+  ] as const) {
+    assert.deepEqual(readQuantities(text).quantities.map(({ value, unit }) => ({ value, unit })), [{ value, unit }], text);
+  }
+  assert.equal(unsupportedNumbers("Pay within 180 days.", "Pay within one hundred\neighty days."), false);
+  assert.equal(unsupportedNumbers("Pay within 80 days.", "Pay within one hundred\neighty days."), true);
+  assert.equal(unsupportedNumbers("Survive 4 months.", "survive twenty\u2010four months"), true);
+  assert.equal(unsupportedNumbers("Cure in 10 business days.", "a ten-business-day cure period"), false);
+  assert.deepEqual(spelledQuantities("survive for one\n\neighty days"), [80], "a blank line ends the phrase");
+});
+
+test("a malformed spelled cardinal holds the finding instead of reading as a number", () => {
+  assert.deepEqual(spelledQuantities("survive one thousand hundred days"), [NaN]);
+  assert.equal(unsupportedNumbers("Claims survive 1,100 days.", "Claims survive one thousand hundred days."), true);
+  assert.equal(unsupportedNumbers("Claims survive one thousand hundred days.", "Claims survive 1,100 days."), true);
+  assert.equal(unsupportedNumbers("Claims survive 1,100 days.", "Claims survive one thousand one hundred days."), false);
+});
+
+test("spelled ranges check both bounds", () => {
+  const quote = "Claims survive for twelve to eighteen months.";
+  assert.deepEqual(spelledQuantities(quote), [12, 18]);
+  assert.deepEqual(spelledQuantities("between two and three years; thirty or sixty days; 12\u201318 months"), [2, 3, 30, 60]);
+  assert.equal(unsupportedNumbers("Claims survive at least 12 months.", quote), false);
+  assert.equal(unsupportedNumbers("Claims survive up to 18 months.", quote), false);
+  assert.equal(unsupportedNumbers("Claims survive 6 to 18 months.", quote), true);
+  assert.equal(unsupportedNumbers("Claims survive twelve to twenty-four months.", quote), true);
+  assert.equal(unsupportedNumbers("Claims survive twelve days to eighteen months.", quote), true);
+  assert.equal(unsupportedNumbers("Claims survive 12-18 months.", quote), false);
+});
+
+test("digits restating unitless spelled words still count as numbers", () => {
+  assert.equal(unsupportedNumbers("The cap is five (5) million dollars.", "The cap is $1 million."), true);
+  assert.equal(unsupportedNumbers("The cap is $5 million.", "The cap is five (5) million dollars."), false);
+  assert.equal(unsupportedNumbers("The cap is $1 million.", "The cap is five (5) million dollars."), true);
+  assert.equal(unsupportedNumbers("The basket is $10,000.", "a basket of ten thousand (10,000) dollars"), false);
+  assert.equal(unsupportedNumbers("A panel of 3 arbitrators.", "one (1) arbitrator"), true);
+  assert.equal(unsupportedNumbers("A single (1) arbitrator.", "one (1) arbitrator"), false);
+  assert.deepEqual(readQuantities("five (5) million dollars").quantities.map(({ value }) => value), [5]);
+  assert.equal(readQuantities("five (5) million dollars").contradictions, 0);
+  assert.ok(readQuantities("five (10) million dollars").contradictions > 0);
+});
+
+test("an em dash or horizontal bar is a clause break, not a hyphen or range", () => {
+  for (const dash of ["\u2014", "\u2015"]) {
+    const phase = readQuantities(`Phase one ${dash} six months`);
+    assert.equal(phase.contradictions, 0);
+    assert.deepEqual(phase.quantities, [{ value: 6, unit: "month", spelled: true }], dash);
+    assert.deepEqual(readQuantities(`Section 1 ${dash} ten days`).quantities.map(({ value, unit }) => ({ value, unit })),
+      [{ value: 1, unit: undefined }, { value: 10, unit: "day" }], dash);
+    assert.deepEqual(readQuantities(`Year one ${dash} 10%`).quantities.map(({ value, unit }) => ({ value, unit })),
+      [{ value: 10, unit: "percent" }], dash);
+    assert.equal(unsupportedNumbers("Phase one lasts 6 months.", `Phase one ${dash} six months`), false, dash);
+    assert.equal(unsupportedNumbers("Cure within 1 day.", `Section 1 ${dash} ten days`), true, dash);
+    assert.equal(unsupportedNumbers("Cure within 10 days under Section 1.", `Section 1 ${dash} ten days`), false, dash);
+    assert.equal(unsupportedNumbers("The rate is 10%.", `Year one ${dash} 10%`), false, dash);
+  }
+  assert.deepEqual(readQuantities("survive twenty\u2014four months").quantities.map(({ value, unit }) => ({ value, unit })),
+    [{ value: 4, unit: "month" }], "an em dash does not join a compound");
+});
+
+test("a label followed by a parenthetical quantity is not a restatement", () => {
+  for (const [text, value, unit] of [
+    ["Phase 1 (six months)", 6, "month"], ["Tier 1 (ten percent)", 10, "percent"],
+    ["Phase one (6 months)", 6, "month"], ["Tier one (10%)", 10, "percent"],
+  ] as const) {
+    const reading = readQuantities(text);
+    assert.equal(reading.contradictions, 0, text);
+    assert.ok(reading.quantities.some((q) => q.value === value && q.unit === unit), text);
+    assert.equal(unsupportedNumbers(`The period is ${value}${unit === "percent" ? "%" : " months"}.`, text), false, text);
+  }
+  for (const text of ["Claims survive twenty-four (18) months.", "Claims survive 18 (twenty-four) months.",
+    "The holdback is ten percent (15%)."]) assert.ok(readQuantities(text).contradictions > 0, text);
+});
+
+test("spelled dash and en-dash ranges yield both bounds", () => {
+  for (const [text, low, high, unit] of [
+    ["twelve\u2013eighteen months", 12, 18, "month"], ["twelve-eighteen months", 12, 18, "month"],
+    ["two-three years", 2, 3, "year"], ["two\u2013three years", 2, 3, "year"],
+  ] as const) {
+    assert.deepEqual(readQuantities(text).quantities, [
+      { value: low, unit, spelled: true }, { value: high, unit, spelled: true },
+    ], text);
+  }
+  assert.equal(unsupportedNumbers("Claims survive 12 to 18 months.", "twelve\u2013eighteen months"), false);
+  assert.equal(unsupportedNumbers("Claims survive 6 to 18 months.", "twelve\u2013eighteen months"), true);
+  assert.deepEqual(spelledQuantities("survive twenty-four months"), [24], "a compound is not a range");
+});
+
+test("follow-up numbers compare spelled survival periods and rates by value", () => {
+  const evidence = "General representations survive for twelve (12) months after Closing. The holdback is 10% of the price.";
+  assert.equal(unsupportedNumbers("Representations survive eighteen months.", evidence), true);
+  assert.equal(unsupportedNumbers("Representations survive for two years.", evidence), true);
+  assert.equal(unsupportedNumbers("The holdback is fifteen percent.", evidence), true);
+  assert.equal(unsupportedNumbers("Representations survive twelve months.", evidence), false);
+  assert.equal(unsupportedNumbers("Representations survive 12 months; the holdback is ten percent.", evidence), false);
+  assert.equal(unsupportedNumbers("One party may seek indemnity after Closing.", evidence), false);
+  assert.equal(unsupportedNumbers("Claims survive 18 months.", "Claims survive eighteen months."), false);
+  assert.equal(unsupportedNumbers("Claims survive 1,000 days.", "Claims survive one thousand days."), false);
+  assert.equal(unsupportedNumbers("Claims survive 24 months.", "Claims survive eighteen months."), true);
+});
+
+test("an analysis that misstates a spelled survival period is held to the verified quote", () => {
+  const quote = "The general representations survive for twelve (12) months after the Closing Date.";
+  const source = { document: "spa.md", state: "searched" as const, text: `# Purchase agreement\n\n## Section 9.1 · Survival\n${quote}\n` };
+  const { questions } = prepareSearch(["Survival period for general representations"], [source]);
+  const answer = {
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: quote }],
+    analysis: "General representations survive for eighteen months after Closing.",
+    suggested_action: "Negotiate a longer survival period.", severity: "HIGH",
+  };
+  const [held] = groundFindings(questions, { answers: [answer] }, [source]);
+  assert.equal(held.status, "partial");
+  assert.equal(held.severity, "INFO");
+  assert.doesNotMatch(held.analysis, /eighteen/);
+  assert.equal(held.verbatim_quotes.length, 1, "the verified quote stays for attorney review");
+
+  const [kept] = groundFindings(questions, { answers: [{
+    ...answer, analysis: "General representations survive for twelve months after Closing.",
+  }] }, [source]);
+  assert.equal(kept.status, "found");
+  assert.equal(kept.severity, "HIGH");
+  assert.equal(kept.analysis, "General representations survive for twelve months after Closing.");
 });
 
 test("gate follow-up source headings keep hidden comments out of citation locations", async (t) => {
