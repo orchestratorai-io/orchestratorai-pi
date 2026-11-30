@@ -173,6 +173,30 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertEqual(summary.changes.first?.from, recipe.description)
     }
 
+    func testOnlyGuardedRecipesClaimReviewedReportGuards() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let template = try customizer.newDraft()
+        XCTAssertTrue(template.recipe.isTemplate)
+        XCTAssertFalse(template.recipe.hasReportGuards)
+        let saved = try customizer.save(template)
+        XCTAssertFalse(try customizer.edit(id: saved.id).recipe.hasReportGuards)
+        XCTAssertEqual(LegalWorkflowCatalog.workflow(id: saved.id, projectDirectory: project)?.status, .ready)
+
+        for id in WorkflowCustomization.reviewedRecipes.keys {
+            let draft = try customizer.edit(id: id)
+            XCTAssertTrue(draft.recipe.hasReportGuards, id)
+            let copy = try customizer.save(draft)
+            XCTAssertTrue(try customizer.edit(id: copy.id).recipe.hasReportGuards, id)
+        }
+    }
+
+    func testBlankValuesReadAsEmptyInChangeSummary() {
+        XCTAssertEqual(WorkflowCustomization.Change.display(""), "(empty)")
+        XCTAssertEqual(WorkflowCustomization.Change.display("  \n\t "), "(empty)")
+        XCTAssertEqual(WorkflowCustomization.Change.display(" a "), " a ")
+    }
+
     func testLegacyGuardlessCopyOffersRevisionBeforeLaunch() throws {
         let project = try workspace(copyRecipes: true)
         let customizer = WorkflowCustomization(projectDirectory: project)

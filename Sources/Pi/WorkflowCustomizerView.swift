@@ -116,19 +116,22 @@ struct WorkflowCustomizerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(change.label)
                         .font(.caption.weight(.semibold))
-                    Text(change.from.isEmpty ? "(empty)" : change.from)
+                    Text(WorkflowCustomization.Change.display(change.from))
                         .strikethrough()
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
-                    Text(change.to.isEmpty ? "(empty)" : change.to)
+                    Text(WorkflowCustomization.Change.display(change.to))
                         .lineLimit(2)
                 }
                 .font(.caption)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("customizer.change.\(change.id)")
             }
-            Text("Steps, agents, and report guards stay as reviewed.")
+            Text(draft.recipe.hasReportGuards
+                 ? "Steps, agents, and report guards stay as reviewed."
+                 : "Steps and agents stay as reviewed.")
                 .font(.caption)
+                .accessibilityIdentifier("customizer.changes.unchanged")
                 .foregroundStyle(.secondary)
         }
     }

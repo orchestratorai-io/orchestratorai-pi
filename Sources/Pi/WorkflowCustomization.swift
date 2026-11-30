@@ -44,6 +44,8 @@ struct WorkflowCustomization {
         let launch: WorkflowLaunchSpec
         let steps: [Step]
         var isTemplate: Bool { id == templateID }
+        /// Whether the recipe declares the report guard fence the runtime enforces.
+        var hasReportGuards: Bool { WorkflowCustomization.declaresGuards(doc) }
 
         fileprivate let yaml: Node
         fileprivate let launchYAML: Node
@@ -198,6 +200,11 @@ struct WorkflowCustomization {
         let label: String
         let from: String
         let to: String
+
+        /// How a compared value reads in the summary; blank values read as empty.
+        static func display(_ value: String) -> String {
+            value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(empty)" : value
+        }
     }
 
     /// What saving would change: against the previous version when revising,
@@ -460,9 +467,12 @@ struct WorkflowCustomization {
     // Older saves can match the reviewed recipe after parsing but hide its guard
     // fence from the runtime, which looks for the fence in the raw YAML.
     private static func needsNewVersion(recipe: Recipe, yaml: String) -> Bool {
-        guard case .body = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: recipe.doc) else { return false }
-        if case .body = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: yaml) { return false }
-        return true
+        recipe.hasReportGuards && !declaresGuards(yaml)
+    }
+
+    fileprivate static func declaresGuards(_ text: String) -> Bool {
+        if case .body = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: text) { return true }
+        return false
     }
 
     private func verified(id: String) -> (Version, Recipe, String)? {
