@@ -9,8 +9,9 @@ import { once } from "node:events";
 import { approvedEndpoint } from "../follow-up-endpoint.ts";
 import { DatabaseSync } from "node:sqlite";
 import { RunStore } from "../store.ts";
-import { parseTopics, runFollowUp } from "../follow-up.ts";
-import { groundFindings, prepareSearch } from "../follow-up-report.ts";
+import { INSTRUCTIONS, parseTopics, runFollowUp } from "../follow-up.ts";
+import { groundFindings, MAX_QUOTE_LENGTH, prepareSearch } from "../follow-up-report.ts";
+import { MIN_QUOTE_WORDS } from "../guards.ts";
 import {
   readQuantities, spelledNumber, spelledQuantities, termMismatch, unsupportedNumbers, unsupportedTerms,
 } from "../quantities.ts";
@@ -213,6 +214,50 @@ test("follow-up quotes keep a number's sign and leading decimal point", () => {
     const finding = answer(whole);
     assert.equal(finding.status, "found", whole);
     assert.equal(finding.verbatim_quotes[0].start, source.text.indexOf(whole), whole);
+  }
+});
+
+test("the follow-up instructions state each rule a quote and its analysis are held to", () => {
+  const numberWords = ["zero", "one", "two", "three", "four", "five"];
+  const rules = INSTRUCTIONS.replace(/\s+/g, " ");
+  assert.doesNotMatch(rules, /short exact/, "a quote short enough to follow the old prompt can hold the topic");
+  assert.match(rules, new RegExp(`at least ${numberWords[MIN_QUOTE_WORDS]} whole words and at most ${MAX_QUOTE_LENGTH} characters`));
+  assert.match(rules, /starting and ending on whole words, never part of a longer word or number/);
+  assert.match(rules, /appear only once in that passage/);
+  assert.match(rules, /A quote that breaks any of these holds the whole topic for attorney review/);
+  assert.match(rules, /state a date, number, period or rate only when one of your quotes states it/);
+  assert.match(rules, /double quotation marks only when they are copied from one of your quotes/);
+
+  const clause = "On a change of control the Buyer shall pay $2,500,000 within thirty (30) days.";
+  const later = "Notice was given on 14 May 2024 under the separate side letter.";
+  const keep = "the Buyer shall pay $2,500,000 within thirty (30) days";
+  const longLine = Array.from({ length: 24 }, (_, i) => `Instalment ${i + 1} is paid in cleared funds.`).join(" ");
+  assert.ok(longLine.length > MAX_QUOTE_LENGTH);
+  const source = { document: "agreement.md", state: "searched" as const, text: `## Section 8 · Assignment\n${clause}\n${later}\n${longLine}\n` };
+  const { questions, input } = prepareSearch(["Change-of-control payment"], [source]);
+  assert.equal(input.passages.length, 1, "one passage holds every line quoted below");
+  const run = (quotes: string[], analysis = "The Buyer pays on a change of control.") => groundFindings(questions, { answers: [{
+    number: 1, status: "found", quotes: quotes.map((text) => ({ passage_id: 1, text })),
+    analysis, suggested_action: "Confirm the payment mechanics.", severity: "HIGH",
+  }] }, [source])[0].status;
+  // Each requirement the instructions state, met and then broken alongside a quote that meets them all.
+  for (const [quotes, analysis, status] of [
+    [[keep], undefined, "found"],
+    [[keep, "$2,500,000"], undefined, "partial"],
+    [[keep, "Buyer shall"], undefined, "partial"],
+    [[keep, "uyer shall pay"], undefined, "partial"],
+    // Line breaks are kept as written, so a quote may run onto the next line.
+    [[keep, "within thirty (30) days.\nNotice was given"], undefined, "found"],
+    [[keep, "within thirty (30) days. Notice was given"], undefined, "partial"],
+    [[keep, longLine], undefined, "partial"],
+    [[keep, longLine.slice(0, MAX_QUOTE_LENGTH).replace(/\s+\S*$/, "")], undefined, "found"],
+    [[keep], "The Buyer pays $2,500,000 within thirty days.", "found"],
+    [[keep], "The Buyer pays $2,500,000 within thirty days after notice on 14 May 2024.", "partial"],
+    [[keep], "The Buyer pays $3,000,000 within thirty days.", "partial"],
+    [[keep], 'The Buyer "shall pay $2,500,000" on a change.', "found"],
+    [[keep], 'The Buyer pays "under the separate side letter".', "partial"],
+  ] as const) {
+    assert.equal(run(quotes, analysis), status, `${quotes.join(" | ")} / ${analysis ?? "default analysis"}`);
   }
 });
 

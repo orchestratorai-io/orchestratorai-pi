@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { locateVerbatimQuote, missingDates, quoteWords, unsupportedQuotes } from "./guards.ts";
+import { locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, unsupportedQuotes } from "./guards.ts";
 import { unsupportedNumbers } from "./quantities.ts";
 import type { Source, SourceAudit } from "./follow-up-sources.ts";
 
@@ -187,8 +187,11 @@ function precedingHeading(lines: string[]): string | undefined {
   return visible ? visible + label.slice(heading.text.length) : undefined;
 }
 
+/** The longest follow-up quote `verifyQuote` accepts, in characters. */
+export const MAX_QUOTE_LENGTH = 900;
+
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
-  if (text.length > 900 || quoteWords(text).length < 3) return;
+  if (text.length > MAX_QUOTE_LENGTH || quoteWords(text).length < MIN_QUOTE_WORDS) return;
   // A second whole-word occurrence makes the quote ambiguous; a partial-word one does not.
   const match = locateVerbatimQuote(passage.text, text);
   if (!match || locateVerbatimQuote(passage.text, text, match.start + 1)) return;
