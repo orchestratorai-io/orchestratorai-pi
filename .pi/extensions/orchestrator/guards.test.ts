@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import YAML from "yaml";
+import { unsupportedNumbers, unsupportedTerms } from "./quantities.ts";
 import { route, type Rubric, type DecisionClient } from "./decisions/index.ts";
 import { loadRubricDir } from "./decisions/node.ts";
 import {
@@ -131,6 +132,52 @@ test("checklist evidence requires item-level attribution and verbatim wording in
     const result = (await checklistRun("due-diligence", report + suffix, [...sources])).results.find(r => r.guard === "checklist-evidence");
     assert.equal(result?.decision, expected, suffix);
   }
+});
+
+test("a verbatim checklist quotation must state the periods and rates its item does", async () => {
+  const survival = { name: "room/02-spa.pdf.md", text: [
+    "# Share purchase agreement",
+    "The general representations shall survive for twelve (12) months after Closing.",
+    "The Seller shall indemnify the Buyer for losses up to ten per cent of the Purchase Price.",
+    "Notice of any claim must be given within 30 business days.",
+  ].join("\n") };
+  const [reps, cap, notice] = survival.text.split("\n").slice(1);
+  const run = async (item: string, quote: string) => (await checklistRun("deal-memo",
+    "## Attorney review focus\n- [ ] HIGH — " + item + "\n  Evidence: `" + survival.name + "` — \"" + quote + "\"",
+    [survival])).results.find(r => r.guard === "checklist-evidence")!;
+  for (const [item, quote, expected] of [
+    ["Confirm the general representations survive twelve months, not the eighteen-month market norm.", reps, "review"],
+    ["The general representations survive eighteen months; confirm the survival period.", reps, "review"],
+    ["The general representations survive 12 days after Closing.", reps, "review"],
+    ["The general representations survive for twenty-four (12) months.", reps, "review"],
+    ["The indemnity cap is 15% of the Purchase Price.", cap, "review"],
+    ["The indemnity is capped at ten years of the Purchase Price.", cap, "review"],
+    ["Claims notice is due within 30 calendar days.", notice, "review"],
+    ["Claims notice is due within thirty days.", notice, "review"],
+    ["Claims notice is due within thirty business-days.", notice, "pass"],
+    ["Under SPA s.9.2 (R-4), the general representations survive 12 months after Closing.", reps, "pass"],
+    ["The general representations survive **twelve** months; confirm the survival period.", reps, "pass"],
+    ["The indemnity cap is 10% of the $40 million Purchase Price.", cap, "pass"],
+    ["Claims notice is due within thirty (30) business days.", notice, "pass"],
+    ["Confirm the indemnity cap with the Seller.", cap, "pass"],
+  ] as const) {
+    const result = await run(item, quote);
+    assert.equal(result.decision, expected, item);
+    if (expected === "review") assert.match(result.items[0].reason, /^quotation is verbatim, but the item states a period or rate it does not$/);
+  }
+  // Bare references need not be quoted; the follow-up check stays stricter.
+  assert.equal(unsupportedTerms("MSA s.11 (R-1) and $5 million", "Consent is required."), false);
+  assert.equal(unsupportedNumbers("MSA s.11 (R-1) and $5 million", "Consent is required."), true);
+  assert.equal(unsupportedTerms("ten percent for two to three years", "10% for 2 years and 3 years"), false);
+  // An inexact quotation still blocks, whatever the item states.
+  assert.equal((await run("The general representations survive eighteen months.", reps.replace("twelve", "eighteen"))).decision, "block");
+  // A malformed or contradictory number in the quotation itself holds the item.
+  const odd = { ...survival, text: survival.text + "\nThe tax representations survive for six (7) years." };
+  const held = (await checklistRun("due-diligence", "## Issues requiring attorney review\n- [ ] MEDIUM — The tax representations survive six years.\n" +
+    "  Evidence: `" + survival.name + "` — \"The tax representations survive for six (7) years.\"", [odd])).results.find(r => r.guard === "checklist-evidence")!;
+  assert.equal(held.decision, "review");
+  assert.match(held.reason, /^0\/1 checklist quotations verified/);
+  assert.match(held.reason, /checks wording and the periods and rates each item states/);
 });
 
 test("context subtrees cannot author checklist items, supply evidence lines, or prove source quotes", async () => {
