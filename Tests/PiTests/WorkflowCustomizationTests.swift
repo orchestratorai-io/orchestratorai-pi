@@ -32,8 +32,9 @@ final class WorkflowCustomizationTests: XCTestCase {
         ]
         let project = try workspace(copyRecipes: true)
         let customizer = WorkflowCustomization(projectDirectory: project)
-        let readyIDs = Set(LegalWorkflowCatalog.workflows(projectDirectory: project).filter(\.isReady).map(\.id))
-        XCTAssertEqual(readyIDs, eligible.union(builtInOnly))
+        let ready = LegalWorkflowCatalog.workflows(projectDirectory: project).filter(\.isReady)
+        XCTAssertEqual(Set(ready.map(\.id)), eligible.union(builtInOnly))
+        XCTAssertEqual(Set(ready.filter { $0.customization == .available }.map(\.id)), eligible)
         XCTAssertEqual(Set(WorkflowCustomization.reviewedRecipes.keys), eligible)
         for id in eligible {
             XCTAssertNil(WorkflowCustomization.customizationRestriction(for: id), id)
@@ -43,6 +44,7 @@ final class WorkflowCustomizationTests: XCTestCase {
         }
         for id in builtInOnly {
             let restriction = try XCTUnwrap(WorkflowCustomization.customizationRestriction(for: id))
+            XCTAssertEqual(ready.first { $0.id == id }?.customization, .restricted(restriction))
             XCTAssertThrowsError(try customizer.edit(id: id)) { error in
                 XCTAssertEqual(error.localizedDescription, restriction, id)
             }
@@ -121,6 +123,7 @@ final class WorkflowCustomizationTests: XCTestCase {
 
         let oldEntry = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: first.id, projectDirectory: project))
         XCTAssertEqual(oldEntry.status, .needsNewVersion)
+        XCTAssertEqual(oldEntry.customization, .available)
         XCTAssertFalse(oldEntry.isReady)
         XCTAssertFalse(customizer.canLaunch(try XCTUnwrap(oldEntry.launch)))
 
@@ -135,6 +138,31 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertTrue(newEntry.isReady)
         XCTAssertTrue(customizer.canLaunch(try XCTUnwrap(newEntry.launch)))
         XCTAssertEqual(LegalWorkflowCatalog.workflow(id: first.id, projectDirectory: project)?.status, .needsNewVersion)
+    }
+
+    func testDuplicateEligibilityRequiresReviewedDependencyEvenWhenWorkflowIsReady() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let saved = try customizer.save(customizer.edit(id: "contract-review"))
+        let original = try Data(contentsOf: yaml(saved.id, in: project))
+        let dependency = yaml("red-blue-review", in: project)
+        let reviewed = try Data(contentsOf: dependency)
+        try (reviewed + Data("# Local edit\n".utf8)).write(to: dependency)
+
+        let entry = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: "contract-review", projectDirectory: project))
+        XCTAssertTrue(entry.isReady)
+        let reason = "The installed red-blue-review YAML does not match its reviewed recipe."
+        XCTAssertEqual(entry.customization, .restricted(reason))
+        XCTAssertThrowsError(try customizer.edit(id: entry.id)) { error in
+            XCTAssertEqual(error.localizedDescription, reason)
+        }
+        XCTAssertEqual(try Data(contentsOf: yaml(saved.id, in: project)), original)
+
+        try reviewed.write(to: dependency)
+        let restored = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: entry.id, projectDirectory: project))
+        XCTAssertEqual(restored.customization, .available)
+        XCTAssertTrue(try customizer.edit(id: restored.id).recipe.steps.contains(where: \.isAttorneyGate))
+        XCTAssertTrue(customizer.canLaunch(try XCTUnwrap(customizer.savedLaunch(id: saved.id)?.spec)))
     }
 
     func testDraftRejectsInvalidChoiceAndPathAndExtraInputs() throws {
