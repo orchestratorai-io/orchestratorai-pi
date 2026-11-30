@@ -181,6 +181,8 @@ attorney review checkpoints before saving. **Save Workflow** adds the YAML to
 `.pi/workflows` under **Custom Workflows**. **Customize…** on a saved copy opens
 it for **Save New Version**, keeping each earlier version available in the
 sidebar. A run starts when you select **Start local workflow** on its launch card.
+If an older copy shows **Needs revision**, choose **Customize…** and
+**Save New Version** to restore its report guards before starting a new run.
 
 You can duplicate Document Onboarding, Contract Review, Brief Stress Test,
 Discovery Review, Compliance Audit, and Trial Simulator. Use the built-in

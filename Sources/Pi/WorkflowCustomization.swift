@@ -344,16 +344,16 @@ struct WorkflowCustomization {
         }
     }
 
-    func launchSpec(id: String) -> WorkflowLaunchSpec? {
-        guard let (_, _, yaml) = verified(id: id) else { return nil }
-        return WorkflowLaunchSpec.parse(yaml: yaml)
+    func savedLaunch(id: String) -> (spec: WorkflowLaunchSpec, needsNewVersion: Bool)? {
+        guard let (_, recipe, yaml) = verified(id: id), let spec = WorkflowLaunchSpec.parse(yaml: yaml) else { return nil }
+        return (spec, Self.needsNewVersion(recipe: recipe, yaml: yaml))
     }
 
     func canLaunch(_ launch: WorkflowLaunchSpec) -> Bool {
         let id = launch.workflowName
-        guard let (version, recipe, yaml) = verified(id: id), WorkflowLaunchSpec.parse(yaml: yaml) == launch else { return false }
-        if case .body = WorkflowLaunchSpec.fencedBlock(named: Self.guardFence, in: recipe.doc) {
-            guard case .body = WorkflowLaunchSpec.fencedBlock(named: Self.guardFence, in: yaml) else { return false }
+        guard let (version, recipe, yaml) = verified(id: id), WorkflowLaunchSpec.parse(yaml: yaml) == launch,
+              !Self.needsNewVersion(recipe: recipe, yaml: yaml) else {
+            return false
         }
         return (try? withWorkflowDirectory { fd in
             var expectedNames: Set<String> = [id]
@@ -363,6 +363,14 @@ struct WorkflowCustomization {
             let filenames = Set(expectedNames.map { "\($0).yaml" })
             return try expectedNames.isDisjoint(with: workflowNames(in: fd, excluding: filenames))
         }) == true
+    }
+
+    // Older saves can match the reviewed recipe after parsing but hide its guard
+    // fence from the runtime, which looks for the fence in the raw YAML.
+    private static func needsNewVersion(recipe: Recipe, yaml: String) -> Bool {
+        guard case .body = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: recipe.doc) else { return false }
+        if case .body = WorkflowLaunchSpec.fencedBlock(named: guardFence, in: yaml) { return false }
+        return true
     }
 
     private func verified(id: String) -> (Version, Recipe, String)? {
