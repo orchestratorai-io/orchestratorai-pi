@@ -26,7 +26,7 @@ Pi-native legal agent workspace (not a second web platform). Since 2026-11-23 Pi
 - `./scripts/build-app.sh` then `open dist/Pi.app`
 
 ## Claude working directory
-`cd /Users/golfergeek/projects/orchestratorai/orchestratorai-pi` then `~/.local/bin/claude -p "..."`
+From the repo root (`cd "$(git rev-parse --show-toplevel)"`), run `~/.local/bin/claude -p "..."`
 
 ## Pointers
 - README.md, scripts/, fixtures/, docs/ as they exist

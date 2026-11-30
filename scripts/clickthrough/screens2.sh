@@ -20,7 +20,9 @@ say "coming-soon switch absent: $([ "$($D exists sidebar.show_coming_soon)" = NO
 $D click sidebar.inbox >/dev/null; sleep 2
 # Look the probe runs up by workflow in the store: run ids are not always prefixed
 # with the workflow name, so matching on the row id alone could miss one.
-DB=/Users/golfergeek/projects/orchestratorai/orchestratorai-pi/data/orchestrator.sqlite
+# The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
+REPO="${PI_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+DB=$REPO/data/orchestrator.sqlite
 IDS=$($D ids | cut -f1)
 P=0; N=0
 for id in $(sqlite3 "$DB" "select id from runs where workflow in ('prep-probe-qwen36','prep-probe-qwen38','prep-probe-coder');"); do
@@ -39,7 +41,7 @@ $D press runs.search.clear >/dev/null; sleep 1
 
 say "--- a stopped run: resume card, step editing ---"
 $D click sidebar.workflow.contract-review >/dev/null; sleep 2
-RID=$(sqlite3 /Users/golfergeek/projects/orchestratorai/orchestratorai-pi/data/orchestrator.sqlite \
+RID=$(sqlite3 "$DB" \
   "select id from runs where workflow='contract-review' and status='stopped' order by created_at desc limit 1;")
 if [ -n "$RID" ]; then
   $D click runs.row.$RID >/dev/null; sleep 3
@@ -53,7 +55,7 @@ fi
 say "--- an approved run: report, evaluations, reopen ---"
 # The detail pane only shows a run that belongs to the active workflow, so select
 # the workflow first — reaching it through Inbox leaves the cards unrendered.
-RID=$(sqlite3 /Users/golfergeek/projects/orchestratorai/orchestratorai-pi/data/orchestrator.sqlite \
+RID=$(sqlite3 "$DB" \
   "select r.id from runs r join checkpoints c on c.run_id=r.id where c.kind='final_review' and c.status='approved' and r.workflow='contract-review' order by r.created_at desc limit 1;")
 $D click sidebar.workflow.contract-review >/dev/null; sleep 2
 $D click runs.row.$RID >/dev/null; sleep 4

@@ -1,6 +1,8 @@
 #!/bin/bash
 # mkrows.sh — one markdown row per workflow, built from the store, not from memory.
-DB=/Users/golfergeek/projects/orchestratorai/orchestratorai-pi/data/orchestrator.sqlite
+# The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
+REPO="${PI_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+DB=$REPO/data/orchestrator.sqlite
 SINCE="${1:-2026-09-28T21:25}"
 q(){ sqlite3 "$DB" "$1" 2>/dev/null; }
 for WF in document-onboarding contract-review due-diligence deal-memo adversarial-brief \

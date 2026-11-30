@@ -5,7 +5,9 @@
 # and the final review — with real clicks.
 set -u
 WF="$1"; RID="$2"; NOTE="${3:-Click-through 2026-09-28: report reviewed.}"
-DB=/Users/golfergeek/projects/orchestratorai/orchestratorai-pi/data/orchestrator.sqlite
+# The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
+REPO="${PI_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+DB=$REPO/data/orchestrator.sqlite
 D=/tmp/pidrv/d
 T=/tmp/pidrv/t
 LOG=/tmp/pidrv/review-$WF.log

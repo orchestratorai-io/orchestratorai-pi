@@ -49,7 +49,7 @@ const stepOutput = (run: string, label: string) =>
     .get(run, label, `resume:${label}`) as { detail?: string } | undefined)?.detail ?? undefined;
 // Runs made before the repo moved carry the old absolute path.
 const relocate = (v: unknown): unknown =>
-  typeof v === "string" ? v.replace(/^\/Users\/golfergeek\/projects\/golfergeek\/orchestratorai\/orchestratorai-pi\//, projectDir + "/") : v;
+  typeof v === "string" ? v.replace(/^\/(?:Users|home)\/[^/]+\/projects\/[^/]+\/orchestratorai\/orchestratorai-pi\//, projectDir + "/") : v;
 
 /**
  * One planted defect per guard, and the decision that must catch it. The plants are the failures the

@@ -183,7 +183,7 @@ reducer; token-level streaming is per-agent, not per-token in the UI. Neither ch
 .pi/runtime/pi --approve                             # TUI; /contract-review fixtures/example-nda.md
 sqlite3 data/orchestrator.sqlite 'select title,status,agents from runs order by created_at desc limit 10;'
 # guards
-cd .pi/extensions/orchestrator && DECISION_BASE_URL=http://gg-macstudio:11434 npm run cases   # 29/29 on clef
+cd .pi/extensions/orchestrator && DECISION_BASE_URL=http://studio.local:11434 npm run cases   # 29/29 on clef
 ```
 
 Fixtures to reach for on camera: `fixtures/onboarding/conflicting-version-nda.md` (fast, visibly

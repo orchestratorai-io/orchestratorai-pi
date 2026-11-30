@@ -464,7 +464,7 @@ test("wrong passage, non-verbatim wording and unsupported factual analysis stay 
 });
 
 test("numeric loopback and an exact explicitly approved private endpoint are permitted", () => {
-  const exact = "http://100.64.3.44:11434/v1";
+  const exact = "http://100.64.0.1:11434/v1";
   assert.equal(approvedEndpoint(exact, exact + "/").href, exact);
   assert.equal(approvedEndpoint("http://127.0.0.1:3000/v1").hostname, "127.0.0.1");
   assert.equal(approvedEndpoint("http://[::1]:3000/v1").hostname, "[::1]");

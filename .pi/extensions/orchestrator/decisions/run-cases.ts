@@ -1,5 +1,5 @@
 // Labelled cases for the vendored rubrics, run live against the decision model.
-// Usage (from .pi/extensions/orchestrator): DECISION_BASE_URL=http://gg-macstudio:11434 npm run cases -- [--model=clef-flash] [--rubric=name] [--dry]
+// Usage (from .pi/extensions/orchestrator): DECISION_BASE_URL=http://studio.local:11434 npm run cases -- [--model=clef-flash] [--rubric=name] [--dry]
 // --dry validates every rubric and case file without calling the model.
 import * as fs from "node:fs";
 import * as path from "node:path";
