@@ -52,7 +52,7 @@ struct WorkflowCustomization {
         var restoreNote: String? {
             guard restores != nil else { return nil }
             let rebuilt = recipe.hasReportGuards ? "steps, agents, and report guards" : "steps and agents"
-            return "Rebuilds the \(rebuilt) from the reviewed recipe. Edits made to the file outside Pi are not kept, and the changed file stays on disk until you remove it."
+            return "Rebuilds the \(rebuilt) from the reviewed recipe. Edits made to the file outside Pi are not kept. The changed copy stays listed until you choose Remove This Copy… on it."
         }
     }
 
@@ -66,8 +66,8 @@ struct WorkflowCustomization {
         let canRestore: Bool
 
         static let explanation = "This saved workflow was changed outside Pi, so Pi cannot confirm that it still matches its reviewed recipe. It will not start from this app."
-        static let restoreAdvice = "Choose Restore from Reviewed Recipe… to save a new version with its title and launch defaults. Edits made to the file outside Pi are not kept."
-        static let removeAdvice = "Pi cannot rebuild this copy from a reviewed recipe. Choose Remove This Copy… to delete the changed file from .pi/workflows, or start a new copy from the original workflow."
+        static let restoreAdvice = "Choose Restore from Reviewed Recipe… to save a new version with its title and launch defaults. Edits made to the file outside Pi are not kept. Choose Remove This Copy… when you no longer need the changed file."
+        static let removeAdvice = "Pi cannot rebuild this copy from a reviewed recipe. Choose Remove This Copy… to delete the changed file, then start a new copy from the original workflow if you need one."
     }
 
     /// The exact file a removal confirmation describes. Removal goes ahead only
@@ -82,8 +82,10 @@ struct WorkflowCustomization {
         var fileName: String { "\(id).yaml" }
 
         static let warning = "This permanently deletes the changed file from .pi/workflows on this Mac. The original workflow, your other saved versions and past runs are not affected."
-        static let notRemovable = "Pi only removes a saved copy that is a regular file it can read in .pi/workflows. This one is a link or another kind of file, so remove it yourself in Finder."
+        static let notRemovable = "Pi only removes a saved copy that is a regular file in .pi/workflows. This one is a link, a folder or another kind of file, so Pi left it in place. Remove it yourself in Finder if you no longer need it."
         static let changed = "This copy changed after you chose Remove, so Pi left it in place. Choose Remove This Copy… again to review it."
+        static let alreadyRemoved = "This copy is no longer in .pi/workflows. It was already removed outside Pi, so there is nothing left to remove."
+        static let nowVerified = "This copy matches its reviewed recipe again, so Pi kept it. It can start from this app."
     }
 
     struct Recipe {
@@ -267,14 +269,21 @@ struct WorkflowCustomization {
         )
     }
 
-    /// Pins the unverified copy a removal confirmation will describe; nil when
-    /// the ID is not an unverified saved copy, or its file is a symlink or not a
-    /// regular file Pi can read.
-    func removalTicket(id: String) -> RemovalTicket? {
-        guard unverifiedCopy(id: id) != nil else { return nil }
-        let found = try? withWorkflowDirectory { fd in try Self.readFile("\(id).yaml", from: fd) }
-        guard let (info, data) = found ?? nil else { return nil }
-        return RemovalTicket(id: id, device: info.st_dev, inode: info.st_ino, digest: SHA256.hash(data: data))
+    /// Pins the unverified copy a removal confirmation will describe. Throws
+    /// a message saying why not when the copy is already gone, verifies again,
+    /// or is a symlink or not a regular file Pi can read.
+    func removalTicket(id: String) throws -> RemovalTicket {
+        guard Self.validSavedID(id) else { throw Problem(message: RemovalTicket.notRemovable) }
+        let target = try withWorkflowDirectory { fd in try Self.removalTarget("\(id).yaml", in: fd) }
+        switch target {
+        case .missing:
+            throw Problem(message: RemovalTicket.alreadyRemoved)
+        case .notRegular:
+            throw Problem(message: RemovalTicket.notRemovable)
+        case let .file(info, data):
+            guard verified(id: id) == nil else { throw Problem(message: RemovalTicket.nowVerified) }
+            return RemovalTicket(id: id, device: info.st_dev, inode: info.st_ino, digest: SHA256.hash(data: data))
+        }
     }
 
     /// Deletes the confirmed unverified copy. The file is first renamed to a
@@ -282,14 +291,12 @@ struct WorkflowCustomization {
     /// only the confirmed file can be deleted; anything else is put back.
     func remove(_ ticket: RemovalTicket) throws {
         guard Self.validSavedID(ticket.id) else { throw Problem(message: RemovalTicket.notRemovable) }
-        guard verified(id: ticket.id) == nil else {
-            throw Problem(message: "This copy now matches its reviewed recipe, so Pi kept it.")
-        }
+        guard verified(id: ticket.id) == nil else { throw Problem(message: RemovalTicket.nowVerified) }
         try withWorkflowDirectory { fd in
             let name = ticket.fileName
             let holding = ".pi-custom-\(UUID().uuidString).removing"
             guard renameatx_np(fd, name, fd, holding, UInt32(RENAME_EXCL)) == 0 else {
-                if errno == ENOENT { throw Problem(message: "That copy is no longer in .pi/workflows.") }
+                if errno == ENOENT { throw Problem(message: RemovalTicket.alreadyRemoved) }
                 throw Self.ioProblem()
             }
             func putBack(_ reason: String) -> Problem {
@@ -298,17 +305,45 @@ struct WorkflowCustomization {
                 }
                 return Problem(message: reason)
             }
-            // O_NOFOLLOW: a symlink swapped in after confirming fails to open and is put back.
-            let found = try? Self.readFile(holding, from: fd)
-            guard let (info, data) = found ?? nil,
-                  info.st_dev == ticket.device, info.st_ino == ticket.inode,
-                  SHA256.hash(data: data) == ticket.digest else {
+            // A symlink or folder swapped in after confirming is never opened and is put back.
+            switch try? Self.removalTarget(holding, in: fd) {
+            case .missing:
+                throw Problem(message: RemovalTicket.alreadyRemoved)
+            case .notRegular:
+                throw putBack(RemovalTicket.notRemovable)
+            case let .file(info, data)?
+                where info.st_dev == ticket.device && info.st_ino == ticket.inode
+                    && SHA256.hash(data: data) == ticket.digest:
+                break
+            default:
                 throw putBack(RemovalTicket.changed)
             }
             guard unlinkat(fd, holding, 0) == 0 else {
-                throw putBack("Pi could not remove this copy. \(String(cString: strerror(errno))).")
+                let reason = String(cString: strerror(errno))
+                throw putBack("Pi could not remove this copy (\(reason)). Remove .pi/workflows/\(name) yourself in Finder if you no longer need it.")
             }
         }
+    }
+
+    private enum RemovalTarget {
+        case missing
+        case notRegular
+        case file(stat, Data)
+    }
+
+    /// What is at a name a removal would delete, without following a symlink.
+    private static func removalTarget(_ name: String, in directory: Int32) throws -> RemovalTarget {
+        var info = stat()
+        guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return .missing }
+            throw ioProblem()
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { return .notRegular }
+        // O_NOFOLLOW: a symlink swapped in after the check fails to open.
+        guard let (opened, data) = try readFile(name, from: directory) else {
+            return fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 ? .notRegular : .missing
+        }
+        return .file(opened, data)
     }
 
     private func makeDraft(recipe: Recipe, titleSuffix: String, slug: String) -> Draft {

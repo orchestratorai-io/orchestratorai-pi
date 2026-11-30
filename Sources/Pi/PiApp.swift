@@ -266,10 +266,12 @@ struct ContentView: View {
 
     /// Pins the file the confirmation names, so only that file can be removed.
     private func confirmRemoval(of workflow: WorkflowDefinition) {
-        if let ticket = customizer.removalTicket(id: workflow.id) {
-            copyPendingRemoval = ticket
-        } else {
-            runner.errorMessage = WorkflowCustomization.RemovalTicket.notRemovable
+        do {
+            copyPendingRemoval = try customizer.removalTicket(id: workflow.id)
+        } catch {
+            // The list may be stale: the copy was removed or repaired outside Pi.
+            runner.errorMessage = error.localizedDescription
+            reloadAfterRemoval()
         }
     }
 
@@ -280,6 +282,11 @@ struct ContentView: View {
         } catch {
             runner.errorMessage = error.localizedDescription
         }
+        reloadAfterRemoval()
+    }
+
+    /// Refreshes the list, leaving the selection only when its copy is gone.
+    private func reloadAfterRemoval() {
         reloadProject()
         if !workflows.contains(where: { $0.id == selectedWorkflow }) {
             sidebarSelection = .workflow("contract-review")
