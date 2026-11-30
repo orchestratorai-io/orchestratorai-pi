@@ -10,9 +10,8 @@ import { approvedEndpoint } from "../follow-up-endpoint.ts";
 import { DatabaseSync } from "node:sqlite";
 import { RunStore } from "../store.ts";
 import { parseTopics, runFollowUp } from "../follow-up.ts";
-import {
-  groundFindings, prepareSearch, readQuantities, spelledNumber, spelledQuantities, unsupportedNumbers,
-} from "../follow-up-report.ts";
+import { groundFindings, prepareSearch } from "../follow-up-report.ts";
+import { readQuantities, spelledNumber, spelledQuantities, unsupportedNumbers } from "../quantities.ts";
 
 const QUOTE = "Either party may terminate upon a change of control.";
 const SOURCE = `# Synthetic MSA\r\n\r\n## Section 8 · Assignment\r\n${QUOTE}\r\n`;

@@ -57,8 +57,10 @@ retain their original projection and scorecard fields.
 The normal Deal Memo and Due Diligence report guards record checklist contract version 1
 on the report guard event. An indented `Evidence:` line under each checklist item identifies a
 pinned original and its quoted wording. Missing evidence routes to review. A quotation absent
-from an available named original blocks. The check verifies wording and leaves substantive
-support to the citation guard and attorney. Authored evidence remains in the benchmark projection.
+from an available named original blocks. A verbatim quotation routes to review when its item
+states a period or rate (days, months, years, percent) the quotation does not, or when either
+side's words and digits disagree. The check verifies wording and those terms and leaves other
+substantive support to the citation guard and attorney. Authored evidence remains in the benchmark projection.
 The historical `npm run guards` calibration command keeps the legacy contract.
 
 ## Installed analyst submission regression

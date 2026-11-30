@@ -1,0 +1,279 @@
+/**
+ * Periods and rates read from prose, bound to their units, so deterministic
+ * guards can compare "eighteen months" with "twelve (12) months" by value.
+ * Shared by the partner follow-up findings and the attorney checklist guard.
+ */
+const NUMBER_WORDS: Record<string, number> = Object.fromEntries([
+  ..."zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
+    .split(" ").map((word, value) => [word, value]),
+  ..."twenty thirty forty fifty sixty seventy eighty ninety".split(" ").map((word, i) => [word, 20 + 10 * i]),
+  ["hundred", 100], ["thousand", 1000],
+]);
+const UNITS: Record<string, string> = Object.fromEntries(
+  ["day", "week", "month", "year", "quarter", "hour"].flatMap((unit) => [[unit, unit], [unit + "s", unit]]),
+);
+const RANGE_WORDS = new Set(["to", "through", "or", "and"]);
+/** Units that measure the same thing; a restatement may only compare like with like. */
+const dimension = (unit: string) => unit === "percent" ? "rate" : "time";
+
+/** The value of a spelled cardinal such as "one hundred and eighty"; NaN when the words do not form one number. */
+export function spelledNumber(words: string): number {
+  const parts = words.toLowerCase().split(/[\s\-\u2010-\u2013\u2212]+/).filter(Boolean);
+  if (parts.length === 1 && parts[0] === "zero") return 0;
+  let total = 0, group = 0, last: "unit" | "teen" | "tens" | "hundred" | "thousand" | "and" | undefined;
+  // Each word may follow only the words that can precede it in a cardinal.
+  const after = (...allowed: Array<typeof last>) => allowed.includes(last);
+  for (const word of parts) {
+    const value = NUMBER_WORDS[word];
+    if (word === "and") {
+      if (!after("hundred", "thousand")) return NaN;
+      last = "and";
+    } else if (value === undefined || value === 0) {
+      return NaN;
+    } else if (word === "thousand") {
+      if (!after(undefined, "unit", "teen", "tens", "hundred") || total) return NaN;
+      total = (group || 1) * 1000;
+      group = 0;
+      last = "thousand";
+    } else if (word === "hundred") {
+      // "one thousand one hundred", never "one thousand hundred".
+      if (!after(undefined, "unit") || group > 9) return NaN;
+      group = (group || 1) * 100;
+      last = "hundred";
+    } else if (value >= 20) {
+      if (!after(undefined, "hundred", "thousand", "and")) return NaN;
+      group += value;
+      last = "tens";
+    } else {
+      if (!after(undefined, "hundred", "thousand", "and", ...(value < 10 ? ["tens" as const] : []))) return NaN;
+      group += value;
+      last = value >= 10 ? "teen" : "unit";
+    }
+  }
+  return last && last !== "and" ? total + group : NaN;
+}
+
+type NumberToken = { num: number; percent: boolean } | { word: string } | { mark: string };
+type Value = {
+  values: number[]; spelled: boolean; unit?: string; malformed: boolean; contradiction: boolean; end: number;
+  /** The digits restating a unitless spelled number, as in "five (5) million dollars". */
+  numeral?: number;
+};
+/** A quantity read from text; `unit` is normalized ("month", "business day", "percent") when one is attached. */
+export type Quantity = { value: number; unit?: string; spelled: boolean; malformed?: boolean };
+export type NumberReading = { quantities: Quantity[]; contradictions: number };
+
+function numberTokens(text: string): NumberToken[] {
+  // Line wraps, NBSP and Unicode hyphens are spacing; Markdown emphasis is
+  // dropped, so "**twenty‐four**\nmonths" reads as "twenty-four months".
+  // A blank line ends a phrase. Hyphens, the figure dash, the en dash and the
+  // minus sign join compounds and ranges; an em dash or horizontal bar is a
+  // clause break ("Phase one — six months"), so it stays a separate mark.
+  const normalized = text.replace(/[\u2010-\u2013\u2212]/g, "-");
+  const tokens: NumberToken[] = [];
+  const pattern = /(\n[^\S\n]*\n)|((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(%)?|(\p{L}+)|[*_]|(\S)/gu;
+  for (const [, paragraph, digits, percent, word, mark] of normalized.matchAll(pattern)) {
+    if (paragraph) tokens.push({ mark: "\n" });
+    else if (digits) tokens.push({ num: Number(digits.replace(/,/g, "")), percent: Boolean(percent) });
+    else if (word) tokens.push({ word: word.toLowerCase() });
+    else if (mark) tokens.push({ mark });
+  }
+  return tokens;
+}
+
+/**
+ * Every period and rate in the text, bound to its unit. Spelled words count
+ * only with a unit attached ("eighteen months", "thirty days’ notice", "ten
+ * percent"), so "one of the parties" is not a number. A spelled range
+ * ("twelve to eighteen months") yields both bounds. Words and digits that
+ * restate each other ("eighteen (18) months", "18 (eighteen) months",
+ * "ten percent (10%)") must agree; a mismatch counts as a contradiction.
+ */
+export function readQuantities(text: string): NumberReading {
+  const tokens = numberTokens(text);
+  const word = (i: number) => { const t = tokens[i]; return t && "word" in t ? t.word : undefined; };
+  const mark = (i: number) => { const t = tokens[i]; return t && "mark" in t ? t.mark : undefined; };
+  const numberWord = (i: number) => { const w = word(i); return w !== undefined && w in NUMBER_WORDS; };
+
+  const unitAt = (i: number): { unit: string; end: number } | undefined => {
+    let j = mark(i) === "-" ? i + 1 : i;
+    let qualifier = "";
+    if (word(j) === "business" || word(j) === "calendar") {
+      qualifier = word(j) === "business" ? "business " : "";
+      j += mark(j + 1) === "-" ? 2 : 1;
+    }
+    const w = word(j);
+    if (w && UNITS[w]) return { unit: qualifier + UNITS[w], end: j + 1 };
+    if (qualifier) return;
+    if (w === "percent") return { unit: "percent", end: j + 1 };
+    if (w === "per" && word(j + 1) === "cent") return { unit: "percent", end: j + 2 };
+    if (mark(j) === "%") return { unit: "percent", end: j + 1 };
+  };
+
+  // A spelled cardinal: number words joined by spaces or hyphens.
+  // `hyphens` lists the word positions that follow a hyphen or dash.
+  const run = (i: number): { words: string[]; hyphens: number[]; end: number } | undefined => {
+    if (!numberWord(i)) return;
+    const words = [word(i)!];
+    const hyphens: number[] = [];
+    let j = i + 1;
+    while (numberWord(j) || numberWord(j + 1) && (mark(j) === "-" || word(j) === "and")) {
+      if (word(j) === "and") words.push("and");
+      else if (numberWord(j)) words.push(word(j)!);
+      else hyphens.push(words.length);
+      j++;
+    }
+    return { words, hyphens, end: j };
+  };
+
+  // One number as written, with the restatement that may follow in parentheses.
+  const value = (i: number, nested = false): Value | undefined => {
+    const t = tokens[i];
+    if (t && "num" in t) {
+      const result: Value = {
+        values: [t.num], spelled: false, unit: t.percent ? "percent" : undefined,
+        malformed: false, contradiction: false, end: i + 1,
+      };
+      if (!nested && mark(i + 1) === "(" && run(i + 2)) {
+        const inner = value(i + 2, true)!;
+        const innerUnit = unitAt(inner.end);
+        const close = innerUnit?.end ?? inner.end;
+        // "Phase 1 (six months)" is a label and a period, not a restatement:
+        // words restate digits only when the unit sits outside the
+        // parentheses or both sides measure the same thing.
+        const restates = !innerUnit || Boolean(result.unit && dimension(result.unit) === dimension(innerUnit.unit));
+        if (restates && mark(close) === ")") {
+          result.contradiction = inner.malformed || inner.values.length !== 1 || inner.values[0] !== t.num ||
+            Boolean(result.unit && innerUnit && innerUnit.unit !== result.unit);
+          result.unit ??= innerUnit?.unit;
+          result.end = close + 1;
+        }
+      }
+      return result;
+    }
+    const words = run(i);
+    if (!words) return;
+    const whole = spelledNumber(words.words.join(" "));
+    let values = [whole];
+    if (Number.isNaN(whole)) {
+      // "between two and three years": a range, when each side is a cardinal.
+      for (let k = 1; k < words.words.length - 1 && values.length === 1; k++) {
+        if (words.words[k] !== "and") continue;
+        const low = spelledNumber(words.words.slice(0, k).join(" "));
+        const high = spelledNumber(words.words.slice(k + 1).join(" "));
+        if (!Number.isNaN(low) && !Number.isNaN(high)) values = [low, high];
+      }
+      // "twelve–eighteen months", "two-three years": a dashed range, when each
+      // side is a cardinal and the bounds ascend.
+      for (const k of words.hyphens) {
+        if (values.length === 2) break;
+        const low = spelledNumber(words.words.slice(0, k).join(" "));
+        const high = spelledNumber(words.words.slice(k).join(" "));
+        if (!Number.isNaN(low) && !Number.isNaN(high) && low < high) values = [low, high];
+      }
+    }
+    const result: Value = {
+      values: values.length === 2 ? values : [whole], spelled: true,
+      malformed: values.length === 1 && Number.isNaN(whole), contradiction: false, end: words.end,
+    };
+    const inner = tokens[words.end + 1];
+    if (!nested && mark(words.end) === "(" && inner && "num" in inner) {
+      const innerUnit = inner.percent ? { unit: "percent", end: words.end + 2 } : unitAt(words.end + 2);
+      const close = innerUnit?.end ?? words.end + 2;
+      // "Phase one (6 months)" is a label and a period, not a restatement.
+      if (!innerUnit && mark(close) === ")") {
+        result.contradiction = result.values.length !== 1 || result.values[0] !== inner.num;
+        result.numeral = inner.num;
+        result.end = close + 1;
+      }
+    }
+    return result;
+  };
+
+  const quantities: Quantity[] = [];
+  let contradictions = 0;
+  for (let i = 0; i < tokens.length;) {
+    const first = value(i);
+    if (!first) { i++; continue; }
+    const parts = [first];
+    let end = first.end;
+    const connector = word(end) ?? mark(end);
+    const second = connector && (RANGE_WORDS.has(connector) || connector === "-") ? value(end + 1) : undefined;
+    if (second) parts.push(second), end = second.end;
+
+    const after = parts.at(-1)!.unit ? undefined : unitAt(end);
+    const unit = after?.unit ?? parts.at(-1)!.unit;
+    if (after) end = after.end;
+    // "ten percent (10%)", "thirty days (30 days)": a restatement after the
+    // unit. A parenthetical in another dimension ("ten percent (six months)")
+    // is a separate quantity and is read on its own.
+    const restated = unit && mark(end) === "(" && parts.length === 1 && first.values.length === 1
+      ? value(end + 1, true) : undefined;
+    if (restated && restated.spelled !== first.spelled) {
+      const restatedUnit = restated.unit ? undefined : unitAt(restated.end);
+      const close = restatedUnit?.end ?? restated.end;
+      const other = restated.unit ?? restatedUnit?.unit;
+      if (mark(close) === ")" && (!other || dimension(other) === dimension(unit))) {
+        if (restated.malformed || restated.values.length !== 1 || restated.values[0] !== first.values[0] ||
+            (other && other !== unit)) contradictions++;
+        end = close + 1;
+      }
+    }
+
+    for (const part of parts) {
+      if (part.contradiction) contradictions++;
+      const partUnit = part.unit ?? unit;
+      // Spelled words without a unit are ordinary prose, not a number, but
+      // the digits restating them still count: "five (5) million dollars" is 5.
+      if (part.spelled && !partUnit) {
+        if (part.numeral !== undefined) quantities.push({ value: part.numeral, spelled: false });
+        continue;
+      }
+      for (const number of part.values) {
+        quantities.push({ value: number, unit: partUnit, spelled: part.spelled, ...(part.malformed && { malformed: true }) });
+      }
+    }
+    i = Math.max(end, i + 1);
+  }
+  return { quantities, contradictions };
+}
+
+/** Spelled quantities ("eighteen months", "thirty (30) days") as numbers; NaN for a malformed cardinal. */
+export function spelledQuantities(text: string): number[] {
+  return readQuantities(text).quantities.filter(({ spelled }) => spelled).map(({ value }) => value);
+}
+
+/**
+ * Every number in the claim must appear in the verified quotes. A number
+ * with a unit must appear with the same unit, so an analysis that says
+ * "eighteen months" cannot pass against "18 days" or "twelve (12) months",
+ * and "ten years" cannot pass against "10%". "10%", "10 percent" and "ten
+ * per cent" are the same rate. A bare number need only appear somewhere.
+ * Malformed spelled cardinals and words that contradict their digits, on
+ * either side, hold the finding for attorney review.
+ */
+export function unsupportedNumbers(claim: string, evidence: string): boolean {
+  return unsupported(claim, evidence, true);
+}
+
+/**
+ * Like `unsupportedNumbers`, but only periods and rates must appear in the
+ * evidence. Bare numbers ("MSA s.11", "R-1", "$5 million") are left out:
+ * an attorney checklist item routinely names references its one quotation
+ * does not repeat. A period or rate it states is the term the quotation is
+ * there to prove, so "survives eighteen months" cannot pass against "twelve
+ * (12) months". Contradictory or malformed numbers still count.
+ */
+export function unsupportedTerms(claim: string, evidence: string): boolean {
+  return unsupported(claim, evidence, false);
+}
+
+function unsupported(claim: string, evidence: string, bare: boolean): boolean {
+  const stated = readQuantities(claim);
+  const quoted = readQuantities(evidence);
+  if (stated.contradictions || quoted.contradictions ||
+      [...stated.quantities, ...quoted.quantities].some(({ malformed }) => malformed)) return true;
+  const withUnit = new Set(quoted.quantities.filter(({ unit }) => unit).map(({ value, unit }) => `${value} ${unit}`));
+  const anywhere = new Set(quoted.quantities.map(({ value }) => value));
+  return stated.quantities.some(({ value, unit }) => unit ? !withUnit.has(`${value} ${unit}`) : bare && !anywhere.has(value));
+}

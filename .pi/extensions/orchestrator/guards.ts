@@ -14,6 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { runRubric, type DecisionClient, type Rubric, type RubricResult } from "./decisions/index.ts";
 import { attorneyChecklist, CHECKLIST_VERSION, markdownLines, type ChecklistItem } from "./attorney-checklist.ts";
+import { unsupportedTerms } from "./quantities.ts";
 
 export type Decision = "pass" | "review" | "block";
 export const GUARDS = ["citations", "severity", "privilege", "signals", "coaching"] as const;
@@ -557,12 +558,18 @@ function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Do
     const quote = match[2] ?? match[3];
     // Context-only appendices are never eligible, even in a selected source file.
     const exact = markdownLines(named[0].text).some(({ raw, inContext }) => !inContext && locateVerbatimQuote(raw, quote));
-    items.push(exact
-      ? { item, decision: "pass", reason: "quotation is verbatim in the named source" }
-      : { item, decision: "block", reason: "quotation is absent verbatim from the named source outside context-only excerpts" });
+    if (!exact) {
+      items.push({ item, decision: "block", reason: "quotation is absent verbatim from the named source outside context-only excerpts" });
+      continue;
+    }
+    // A verbatim quotation of the wrong term is still the wrong term: the item's
+    // periods and rates must be the ones its quotation states.
+    items.push(unsupportedTerms(text, quote)
+      ? { item, decision: "review", reason: "quotation is verbatim, but the item states a period or rate it does not" }
+      : { item, decision: "pass", reason: "quotation is verbatim in the named source" });
   }
   const flagged = items.filter(({ decision }) => decision !== "pass");
-  const reason = `${items.length - flagged.length}/${items.length} checklist quotations verified in their named sources. Quote verification checks wording only.` +
+  const reason = `${items.length - flagged.length}/${items.length} checklist quotations verified in their named sources. Quote verification checks wording and the periods and rates each item states.` +
     flagged.slice(0, 5).map(i => ` "${clip(i.item, 90)}": ${i.reason}.`).join("") +
     (flagged.length > 5 ? ` ${flagged.length - 5} more item(s) require review.` : "");
   return { guard: "checklist-evidence", rubric, decision: worst(items.map((i) => i.decision)), reason, items };
