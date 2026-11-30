@@ -12,7 +12,7 @@ import { loadRubricDir } from "./decisions/node.ts";
 import {
   datesIn, missingDates, splitSentences, extractClaims, extractFindings, selectSections, pickRecord, loadDocs,
   mentions, mentionedUnder, guardBlock, validateSpec, fill, citationGuard, severityGuard, privilegeGuard, signalGuard,
-  coachingGuard, runGuards, type Doc,
+  coachingGuard, runGuards, locateVerbatimQuote, quoteWords, unsupportedQuotes, type Doc,
 } from "./guards.ts";
 
 const projectDir = path.resolve(import.meta.dirname, "..", "..", "..");
@@ -179,7 +179,7 @@ test("a verbatim checklist quotation must state the periods and rates its item d
     "  Evidence: `" + survival.name + "` — \"The tax representations survive for six (7) years.\"", [odd])).results.find(r => r.guard === "checklist-evidence")!;
   assert.equal(held.decision, "review");
   assert.match(held.reason, /^0\/1 checklist quotations verified/);
-  assert.match(held.reason, /checks wording and the periods and rates each item states/);
+  assert.match(held.reason, /checks whole-word wording and the periods and rates each item states/);
   // The fault is the source's wording, not the item's: say so, even when the item states no term.
   const sourceFault = "quotation is verbatim, but the source states a period or rate there inconsistently (its words and digits disagree, or the number is malformed); confirm the term in the source";
   assert.equal(held.items[0].reason, sourceFault);
@@ -188,6 +188,114 @@ test("a verbatim checklist quotation must state the periods and rates its item d
     "  Evidence: `" + survival.name + "` — \"The tax representations survive for six (7) years.\"", [odd])).results.find(r => r.guard === "checklist-evidence")!;
   assert.equal(unstated.decision, "review");
   assert.equal(unstated.items[0].reason, sourceFault);
+});
+
+test("quotations match whole words, so a fragment of a longer word cannot reverse the clause", () => {
+  const clause = "Consent shall not be unreasonably withheld. The Licensee holds a non-exclusive licence for a twelve-month term.";
+  for (const [quote, found] of [
+    ["reasonably withheld", false],
+    ["exclusive licence", false],
+    ["twelve", false],
+    ["month term", false],
+    ["ensee holds", false],
+    ["Licensee hold", false],
+    ["not be unreasonably withheld", true],
+    ["non-exclusive licence", true],
+    ["twelve-month term.", true],
+    ["Consent shall not be", true],
+    [" a non", false],
+    ["holds a non-exclusive", true],
+  ] as const) assert.equal(!!locateVerbatimQuote(clause, quote), found, quote);
+  // A later whole-word occurrence still counts, at its own offset.
+  assert.deepEqual(locateVerbatimQuote("unreasonably withheld; reasonably withheld", "reasonably withheld"), { start: 23, end: 42 });
+  assert.deepEqual(locateVerbatimQuote("Fees are 112 days or 12 days.", "12 days"), { start: 21, end: 28 });
+  assert.deepEqual(unsupportedQuotes('The licence is described as "exclusive licence for a".', [{ name: "a", text: clause }]), ["exclusive licence for a"]);
+  assert.deepEqual(unsupportedQuotes('The licence is "non-exclusive licence for a".', [{ name: "a", text: clause }]), []);
+});
+
+test("numbers, contractions, possessives and hyphenated words are whole words of a quotation", () => {
+  const clause = "Interest accrues at 18.5% per annum. Liability is capped at $1,000,000 in total. " +
+    "The Seller warrants that Buyer can't assign without the Company\u2019s consent. " +
+    "The Licensee receives a non-exclusive licence to the Platform, and a non\u2011exclusive one to the Tools. Closing is 2026-01-15.";
+  for (const [quote, found] of [
+    ["5% per annum", false],
+    [".5% per annum", false],
+    ["8.5% per annum", false],
+    ["Interest accrues at 18.", false],
+    ["capped at $1", false],
+    ["capped at $1,000", false],
+    [",000 in total", false],
+    ["000 in total", false],
+    ["that Buyer can", false],
+    ["t assign without", false],
+    ["without the Company", false],
+    ["-exclusive licence to the Platform", false],
+    ["exclusive licence to the Platform", false],
+    ["exclusive one to the Tools", false],
+    ["Closing is 2026-01", false],
+    ["01-15.", false],
+    ["at 18.5% per annum", true],
+    ["capped at $1,000,000 in total", true],
+    ["$1,000,000 in total", true],
+    ["that Buyer can't assign", true],
+    ["without the Company\u2019s consent", true],
+    ["a non-exclusive licence to the Platform", true],
+    ["Closing is 2026-01-15.", true],
+  ] as const) assert.equal(!!locateVerbatimQuote(clause, quote), found, quote);
+  // A quotation ending on a full stop or comma before a space is still whole.
+  assert.ok(locateVerbatimQuote("Interest is 5. Fees, if any, are due.", "Interest is 5."));
+  assert.ok(locateVerbatimQuote("Fees, if any, are due.", "Fees, if any,"));
+  // fromIndex skips earlier occurrences and still enforces whole words.
+  const twice = "a non-exclusive licence to use; an exclusive licence to use";
+  assert.deepEqual(locateVerbatimQuote(twice, "exclusive licence to use"), { start: 35, end: 59 });
+  assert.equal(locateVerbatimQuote("an exclusive licence to use; a non-exclusive licence to use", "exclusive licence to use", 4), undefined);
+});
+
+test("quoteWords counts compounds, formatted numbers and possessives as single words", () => {
+  for (const [quote, count] of [
+    ["$1,000,000", 1], ["2026-01-15", 1], ["change-of-control", 1], ["Company's consent", 2],
+    ["Company\u2019s consent", 2], ["can't assign", 2], ["18.5% per annum", 3], ["01/15/2026", 1],
+    ["the parties' consent", 3], ["Fees, if any, are due.", 5], ["non\u2011exclusive licence", 2],
+  ] as const) assert.equal(quoteWords(quote).length, count, quote);
+});
+
+test("checklist quotations must be at least three whole words of the named source", async () => {
+  const licence = { name: "room/03-licence.pdf.md", text: [
+    "# Licence agreement",
+    "Consent to assignment shall not be unreasonably withheld or delayed.",
+    "The Licensee receives a non-exclusive licence to the Platform.",
+  ].join("\n") };
+  const run = async (item: string, quote: string) => (await checklistRun("due-diligence",
+    "## Issues requiring attorney review\n- [ ] HIGH — " + item + "\n  Evidence: `" + licence.name + "` — \"" + quote + "\"",
+    [licence])).results.find(r => r.guard === "checklist-evidence")!;
+  const partial = "quotation appears in the named source only inside longer words, which can reverse its meaning";
+  const short = "quotation is too short to show support; quote at least 3 words of the clause";
+  for (const [item, quote, decision, reason] of [
+    ["The licensor may refuse consent to assignment at will.", "reasonably withheld or delayed", "block", partial],
+    ["The licence is exclusive; confirm field-of-use limits.", "exclusive licence to the Platform", "block", partial],
+    ["The licence is exclusive; confirm field-of-use limits.", "Licensee", "review", short],
+    ["The licence is exclusive; confirm field-of-use limits.", "non-exclusive", "review", short],
+    ["Assignment needs consent.", "Consent to", "review", short],
+    // Too short to support an item, but fabricated or partial-word wording still blocks first.
+    ["Liquidated damages apply on delay.", "liquidated damages", "block", "quotation is absent verbatim from the named source outside context-only excerpts"],
+    ["The licence is exclusive; confirm field-of-use limits.", "exclusive licence", "block", partial],
+    ["The licensor may refuse consent to assignment at will.", "reasonably withheld", "block", partial],
+    ["The licence is exclusive; confirm field-of-use limits.", "-exclusive licence", "block", partial],
+    ["The licence is non-exclusive; confirm the scope.", "non-exclusive licence", "review", short],
+    ["Assignment needs consent.", "exclusive licence to the Licensor", "block", "quotation is absent verbatim from the named source outside context-only excerpts"],
+    ["Consent to assignment cannot be unreasonably withheld.", "shall not be unreasonably withheld", "pass", "quotation is verbatim in the named source"],
+    ["The licence is non-exclusive; confirm the scope.", "a non-exclusive licence", "pass", "quotation is verbatim in the named source"],
+  ] as const) {
+    const result = await run(item, quote);
+    assert.equal(result.decision, decision, quote);
+    assert.equal(result.items[0].reason, reason, quote);
+  }
+  // The fragment cannot be rescued by a context-only copy of the whole clause either.
+  const withContext = { ...licence, text: licence.text + "\n\n## Source excerpts (mechanically attached)\n\n> reasonably withheld or delayed" };
+  const hidden = (await checklistRun("due-diligence", "## Issues requiring attorney review\n- [ ] HIGH — Consent may be refused.\n" +
+    "  Evidence: `" + licence.name + "` — \"reasonably withheld or delayed\"", [withContext])).results.find(r => r.guard === "checklist-evidence")!;
+  assert.equal(hidden.decision, "block");
+  assert.equal(hidden.items[0].reason, partial);
 });
 
 test("termMismatch names the side of a checklist quotation to fix", () => {

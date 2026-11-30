@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { locateVerbatimQuote, missingDates, unsupportedQuotes } from "./guards.ts";
+import { locateVerbatimQuote, missingDates, quoteWords, unsupportedQuotes } from "./guards.ts";
 import { unsupportedNumbers } from "./quantities.ts";
 import type { Source, SourceAudit } from "./follow-up-sources.ts";
 
@@ -188,9 +188,10 @@ function precedingHeading(lines: string[]): string | undefined {
 }
 
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
-  if (text.length > 900 || terms(text).length < 3) return;
+  if (text.length > 900 || quoteWords(text).length < 3) return;
+  // A second whole-word occurrence makes the quote ambiguous; a partial-word one does not.
   const match = locateVerbatimQuote(passage.text, text);
-  if (!match || passage.text.indexOf(text, match.start + 1) !== -1) return;
+  if (!match || locateVerbatimQuote(passage.text, text, match.start + 1)) return;
   const start = passage.start + match.start;
   const end = passage.start + match.end;
   const before = passage.source.text.slice(0, start).split(/\r\n|\r|\n/);

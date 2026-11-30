@@ -170,6 +170,47 @@ test("follow-up requires the quote to identify one occurrence in the cited passa
   }]);
 });
 
+test("follow-up quotes must start and end on whole words of the passage", () => {
+  const clause = "Neither party may terminate upon a change of control without consent, which shall not be unreasonably withheld.";
+  const source = { document: "agreement.md", state: "searched" as const, text: `## Section 8 · Assignment\n${clause}\n` };
+  const { questions } = prepareSearch(TOPICS.slice(0, 1), [source]);
+  const answer = (text: string) => groundFindings(questions, { answers: [{
+    number: 1, status: "found", quotes: [{ passage_id: 1, text }],
+    analysis: "A control transaction may trigger a termination right.",
+    suggested_action: "Consider requiring notice before exercise.", severity: "HIGH",
+  }] }, [source])[0];
+  // "either party may terminate" is inside "Neither party may terminate": the opposite term.
+  // "e unreasonably withheld" starts inside "be": a fragment of the consent standard.
+  for (const fragment of ["ither party may terminate upon a change of control", "e unreasonably withheld."]) {
+    assert.ok(clause.includes(fragment), fragment);
+    const finding = answer(fragment);
+    assert.equal(finding.status, "partial", fragment);
+    assert.deepEqual(finding.verbatim_quotes, [], fragment);
+  }
+  const whole = answer("Neither party may terminate upon a change of control");
+  assert.equal(whole.status, "found");
+  assert.equal(whole.verbatim_quotes[0].start, source.text.indexOf("Neither"));
+});
+
+test("a partial-word repeat does not make a whole-word follow-up quote ambiguous", () => {
+  const text = "## Section 4 · Licence\nThe Licensee receives an exclusive licence to use the Platform. " +
+    "The Licensor keeps a non-exclusive licence to use the Platform.\n";
+  const source = { document: "licence.md", state: "searched" as const, text };
+  const { questions } = prepareSearch(TOPICS.slice(0, 1), [source]);
+  const answer = (quote: string) => groundFindings(questions, { answers: [{
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: quote }],
+    analysis: "The licence grant is exclusive.",
+    suggested_action: "Confirm the field of use.", severity: "MEDIUM",
+  }] }, [source])[0];
+  const unique = answer("exclusive licence to use");
+  assert.equal(unique.status, "found");
+  assert.equal(unique.verbatim_quotes[0].start, text.indexOf("exclusive licence to use"));
+  // Two whole-word occurrences are still ambiguous and held.
+  const repeated = answer("licence to use the Platform");
+  assert.equal(repeated.status, "partial");
+  assert.deepEqual(repeated.verbatim_quotes, []);
+});
+
 test("spelled cardinals parse only as one well-formed number", () => {
   for (const [words, value] of [
     ["eighteen", 18], ["twenty-four", 24], ["Ninety Nine", 99], ["one hundred and eighty", 180],

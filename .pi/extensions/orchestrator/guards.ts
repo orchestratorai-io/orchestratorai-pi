@@ -60,12 +60,61 @@ export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[
   return out;
 }
 
-/** The exact occurrence of a proposed quotation in one source. No whitespace or Unicode folding. */
-export function locateVerbatimQuote(source: string, quote: string): { start: number; end: number } | undefined {
-  if (!quote.trim()) return;
-  const start = source.indexOf(quote);
-  if (start >= 0) return { start, end: start + quote.length };
+const WORD = /[\p{L}\p{N}]/u;
+const LETTER = /\p{L}/u;
+const DIGIT = /\p{N}/u;
+const HYPHEN = /[-‐‑]/u;
+const APOSTROPHE = /['’]/u;
+const NUMBER_SEPARATOR = /[.,/]/u;
+const test = (pattern: RegExp, ch: string | undefined) => ch !== undefined && pattern.test(ch);
+
+/**
+ * Whether `joiner` holds `left` and `right` together as one word: a hyphen between letters or
+ * digits ("non-exclusive", "2026-01-15"), an apostrophe between letters ("can't", "Company’s"),
+ * or a separator between digits ("18.5", "1,000,000", "01/15").
+ */
+function joins(left: string | undefined, joiner: string | undefined, right: string | undefined): boolean {
+  if (test(HYPHEN, joiner)) return test(WORD, left) && test(WORD, right);
+  if (test(APOSTROPHE, joiner)) return test(LETTER, left) && test(LETTER, right);
+  if (test(NUMBER_SEPARATOR, joiner)) return test(DIGIT, left) && test(DIGIT, right);
+  return false;
 }
+
+/**
+ * Whether the quotation edge at `edge` runs on into the source character at `outside`
+ * (`outside` is `edge - 1` at the start, `edge + 1` at the end): the edge sits inside a longer
+ * word, number, contraction or compound rather than on its boundary. A quotation that begins or
+ * ends on a dangling joiner ("-exclusive", ".5%", ",000") continues the word it was cut from.
+ */
+function continuesWord(text: string, edge: number, outside: number): boolean {
+  const step = outside - edge;
+  const inner = text[edge], outer = text[outside];
+  if (test(WORD, inner) && test(WORD, outer)) return true;
+  if (test(WORD, inner) && joins(inner, outer, text[outside + step])) return true;
+  return joins(outer, inner, text[edge - step]);
+}
+
+/**
+ * The first exact occurrence of a proposed quotation in one source, at or after `fromIndex`,
+ * that starts and ends on whole words. No whitespace or Unicode folding. Hyphenated compounds,
+ * formatted numbers and contractions are whole words, so "exclusive licence" is not found in
+ * "non-exclusive licence", "reasonably withheld" in "unreasonably withheld", "5% per annum" in
+ * "18.5% per annum", nor "that Buyer can" in "that Buyer can't".
+ */
+export function locateVerbatimQuote(source: string, quote: string, fromIndex = 0): { start: number; end: number } | undefined {
+  if (!quote.trim()) return;
+  for (let start = source.indexOf(quote, fromIndex); start >= 0; start = source.indexOf(quote, start + 1)) {
+    const end = start + quote.length;
+    if (!continuesWord(source, start, start - 1) && !continuesWord(source, end - 1, end)) return { start, end };
+  }
+}
+
+/**
+ * The words a quotation carries, on the same boundaries `locateVerbatimQuote` matches:
+ * "$1,000,000", "2026-01-15" and "change-of-control" are one word each, "Company's consent" two.
+ */
+export const quoteWords = (quote: string) =>
+  quote.match(/[\p{L}\p{N}]+(?:(?:[-‐‑]|(?<=\p{L})['’](?=\p{L})|(?<=\p{N})[.,/](?=\p{N}))[\p{L}\p{N}]+)*/gu) ?? [];
 
 /** The direct quotations in a claim that cannot be verified in its cited evidence. */
 export function unsupportedQuotes(claim: string, record: Doc[]): string[] {
@@ -546,6 +595,9 @@ const TERM_MISMATCH_REASONS: Record<TermMismatch, string> = {
   missing: "quotation is verbatim, but the item states a period or rate the quotation does not",
 };
 
+/** The fewest words a checklist quotation needs, the same floor as partner follow-up quotations. */
+const MIN_QUOTE_WORDS = 3;
+
 function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Doc[]): GuardResult {
   const items: ItemResult[] = [];
   const rubric = "checklist-evidence-v1";
@@ -564,9 +616,19 @@ function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Do
     }
     const quote = match[2] ?? match[3];
     // Context-only appendices are never eligible, even in a selected source file.
-    const exact = markdownLines(named[0].text).some(({ raw, inContext }) => !inContext && locateVerbatimQuote(raw, quote));
-    if (!exact) {
-      items.push({ item, decision: "block", reason: "quotation is absent verbatim from the named source outside context-only excerpts" });
+    const eligible = markdownLines(named[0].text).filter(({ inContext }) => !inContext);
+    if (!eligible.some(({ raw }) => locateVerbatimQuote(raw, quote))) {
+      // Inside longer words ("exclusive" in "non-exclusive") the wording can say the opposite.
+      const partial = eligible.some(({ raw }) => raw.includes(quote));
+      items.push({ item, decision: "block", reason: partial
+        ? "quotation appears in the named source only inside longer words, which can reverse its meaning"
+        : "quotation is absent verbatim from the named source outside context-only excerpts" });
+      continue;
+    }
+    // A word or two is found almost anywhere and shows nothing about the item. Checked only
+    // once the wording is proven verbatim, so a short fabricated or partial-word quotation blocks.
+    if (quoteWords(quote).length < MIN_QUOTE_WORDS) {
+      items.push({ item, decision: "review", reason: `quotation is too short to show support; quote at least ${MIN_QUOTE_WORDS} words of the clause` });
       continue;
     }
     // A verbatim quotation of the wrong term is still the wrong term: the item's
@@ -577,7 +639,7 @@ function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Do
       : { item, decision: "pass", reason: "quotation is verbatim in the named source" });
   }
   const flagged = items.filter(({ decision }) => decision !== "pass");
-  const reason = `${items.length - flagged.length}/${items.length} checklist quotations verified in their named sources. Quote verification checks wording and the periods and rates each item states.` +
+  const reason = `${items.length - flagged.length}/${items.length} checklist quotations verified in their named sources. Quote verification checks whole-word wording and the periods and rates each item states.` +
     flagged.slice(0, 5).map(i => ` "${clip(i.item, 90)}": ${i.reason}.`).join("") +
     (flagged.length > 5 ? ` ${flagged.length - 5} more item(s) require review.` : "");
   return { guard: "checklist-evidence", rubric, decision: worst(items.map((i) => i.decision)), reason, items };
