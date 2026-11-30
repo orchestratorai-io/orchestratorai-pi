@@ -286,12 +286,16 @@ struct ContentView: View {
     }
 
     /// Refreshes the list, leaving the selection only when its copy is gone.
+    /// A copy that stays (say, repaired outside Pi) gets its launch fields
+    /// again from the reloaded recipe, since an unverified copy had none.
     private func reloadAfterRemoval() {
         reloadProject()
         if !workflows.contains(where: { $0.id == selectedWorkflow }) {
             sidebarSelection = .workflow("contract-review")
             selectedWorkflow = "contract-review"
             startNewRun()
+        } else {
+            resetParams()
         }
     }
 

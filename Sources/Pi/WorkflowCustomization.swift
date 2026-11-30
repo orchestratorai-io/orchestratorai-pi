@@ -85,7 +85,7 @@ struct WorkflowCustomization {
         static let notRemovable = "Pi only removes a saved copy that is a regular file in .pi/workflows. This one is a link, a folder or another kind of file, so Pi left it in place. Remove it yourself in Finder if you no longer need it."
         static let changed = "This copy changed after you chose Remove, so Pi left it in place. Choose Remove This Copy… again to review it."
         static let alreadyRemoved = "This copy is no longer in .pi/workflows. It was already removed outside Pi, so there is nothing left to remove."
-        static let nowVerified = "This copy matches its reviewed recipe again, so Pi kept it. It can start from this app."
+        static let nowVerified = "This copy passes verification again, so Pi kept it. Check its status in the list before you start a run."
     }
 
     struct Recipe {

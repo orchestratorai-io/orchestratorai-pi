@@ -939,6 +939,10 @@ final class WorkflowCustomizationTests: XCTestCase {
         }
         XCTAssertTrue(Ticket.notRemovable.contains("yourself in Finder"))
         XCTAssertNotEqual(Ticket.alreadyRemoved, Ticket.nowVerified)
+        // A repaired copy may still need a new version or be blocked from launch,
+        // so the refusal must not promise that it can start.
+        XCTAssertFalse(Ticket.nowVerified.contains("can start"), Ticket.nowVerified)
+        XCTAssertTrue(Ticket.nowVerified.contains("status"), Ticket.nowVerified)
         XCTAssertNotEqual(Ticket.alreadyRemoved, Ticket.notRemovable)
     }
 }
