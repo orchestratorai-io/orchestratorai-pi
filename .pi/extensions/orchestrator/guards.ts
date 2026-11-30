@@ -641,8 +641,11 @@ const TERM_MISMATCH_REASONS: Record<TermMismatch, string> = {
   missing: "quotation is verbatim, but the item states a period or rate the quotation does not",
 };
 
-/** The fewest words a checklist quotation needs, the same floor as partner follow-up quotations. */
-const MIN_QUOTE_WORDS = 3;
+/**
+ * The fewest words a checklist quotation needs, the same floor as partner follow-up quotations.
+ * The Deal Memo and Due Diligence report prompts state it; a test keeps them in step.
+ */
+export const MIN_QUOTE_WORDS = 3;
 
 function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Doc[]): GuardResult {
   const items: ItemResult[] = [];

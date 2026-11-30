@@ -234,7 +234,10 @@ flow:
         items are MEDIUM. Prefer 4-8 items.
         Directly below each item add two spaces then Evidence: `path` — "exact quotation".
         Use the project-relative path of the original room document and a single verbatim excerpt
-        that supports the finding. If the original or a supporting quotation is unavailable, use
+        that supports the finding: at least three whole words copied character for character from
+        one line of that document, starting and ending on whole words, never part of a longer word
+        or number, and stating every period and rate the item states. If the original or a
+        supporting quotation is unavailable, use
         `  Evidence: unavailable`. The mechanically attached room excerpts are context only.
         Keep the complete final memo under 2,700 words and at most 13,000 characters. Copy quoted
         excerpts verbatim from MEMO. Do not add facts or deal terms absent from MEMO; proposals must
