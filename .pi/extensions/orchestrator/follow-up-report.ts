@@ -100,16 +100,40 @@ export function prepareSearch(topics: string[], sources: Source[]) {
   };
 }
 
+function precedingHeading(lines: string[]): string | undefined {
+  let heading: string | undefined;
+  let fence: string | undefined;
+  for (const line of lines) {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const marker = match?.[1];
+    const rest = match?.[2] ?? "";
+    if (fence) {
+      if (marker && marker[0] === fence[0] && marker.length >= fence.length && !rest.trim()) {
+        fence = undefined;
+      }
+      continue;
+    }
+    if (marker && (marker[0] === "~" || !rest.includes("`"))) {
+      fence = marker;
+      continue;
+    }
+    const title = /^#{1,6}[ \t]+(.+)$/.exec(line)?.[1];
+    if (title) heading = title.trimStart();
+  }
+  return heading;
+}
+
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
   if (text.length > 900 || terms(text).length < 3) return;
   const match = locateVerbatimQuote(passage.text, text);
   if (!match) return;
   const start = passage.start + match.start;
   const end = passage.start + match.end;
-  const prefix = passage.source.text.slice(0, start);
-  const startLine = prefix.split(/\r\n|\r|\n/).length;
+  const before = passage.source.text.slice(0, start).split(/\r\n|\r|\n/);
+  const startLine = before.length;
   const endLine = startLine + text.trimEnd().split(/\r\n|\r|\n/).length - 1;
-  const heading = prefix.match(/^#{1,6}[ \t]+[^\r\n]+(?=\r?\n)/gm)?.at(-1)?.replace(/^#+\s+/, "");
+  before.pop(); // The current line may end in the middle of a heading.
+  const heading = precedingHeading(before);
   const lines = startLine === endLine ? `line ${startLine}` : `lines ${startLine}–${endLine}`;
   return { document: passage.source.document, location: heading ? `${heading} · ${lines}` : lines, start, end, text };
 }

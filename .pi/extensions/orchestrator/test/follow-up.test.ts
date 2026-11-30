@@ -10,6 +10,7 @@ import { approvedEndpoint } from "../follow-up-endpoint.ts";
 import { DatabaseSync } from "node:sqlite";
 import { RunStore } from "../store.ts";
 import { parseTopics, runFollowUp } from "../follow-up.ts";
+import { groundFindings, prepareSearch } from "../follow-up-report.ts";
 
 const QUOTE = "Either party may terminate upon a change of control.";
 const SOURCE = `# Synthetic MSA\r\n\r\n## Section 8 · Assignment\r\n${QUOTE}\r\n`;
@@ -102,6 +103,28 @@ test("parses one to five free-text or bulleted topics and preserves internal spa
   for (const invalid of [" ", "a\nb\nc\nd\ne\nf", ["x".repeat(601)], ["a\nb"], "a\0b", [1]]) {
     assert.throws(() => parseTopics(invalid), /one to five topics/);
   }
+});
+
+test("follow-up quotes use the source heading outside fenced exhibits", () => {
+  const source = {
+    document: "agreement.md", state: "searched" as const,
+    text: [
+      "# Synthetic agreement", "", "## Section 8 · Assignment", "",
+      "~~~~text", "### Embedded exhibit label", "~~~", "## Another exhibit line", "~~~~", "", QUOTE,
+    ].join("\r\n"),
+  };
+  const { questions } = prepareSearch(TOPICS.slice(0, 1), [source]);
+  const [finding] = groundFindings(questions, { answers: [{
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: QUOTE }],
+    analysis: "A control transaction may trigger a termination right.",
+    suggested_action: "Consider requiring notice before exercise.", severity: "HIGH",
+  }] }, [source]);
+  const start = source.text.indexOf(QUOTE);
+  assert.equal(finding.status, "found");
+  assert.deepEqual(finding.verbatim_quotes, [{
+    document: source.document, location: "Section 8 · Assignment · line 11",
+    start, end: start + QUOTE.length, text: QUOTE,
+  }]);
 });
 
 test("completed run saves verified quotes, scoped no-match, audit and immutable cumulative revisions", async (t) => {
