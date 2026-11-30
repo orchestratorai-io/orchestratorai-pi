@@ -11,7 +11,9 @@ import { DatabaseSync } from "node:sqlite";
 import { RunStore } from "../store.ts";
 import { parseTopics, runFollowUp } from "../follow-up.ts";
 import { groundFindings, prepareSearch } from "../follow-up-report.ts";
-import { readQuantities, spelledNumber, spelledQuantities, unsupportedNumbers } from "../quantities.ts";
+import {
+  readQuantities, spelledNumber, spelledQuantities, termMismatch, unsupportedNumbers, unsupportedTerms,
+} from "../quantities.ts";
 
 const QUOTE = "Either party may terminate upon a change of control.";
 const SOURCE = `# Synthetic MSA\r\n\r\n## Section 8 · Assignment\r\n${QUOTE}\r\n`;
@@ -430,6 +432,53 @@ test("a conversion gloss between units is not a contradiction", () => {
     "5 business days (7 days)"]) assert.equal(readQuantities(text).contradictions, 0, text);
   for (const text of ["15% (10%)", "30 days (45 days)", "30 (45) days", "12 months (18 months)",
     "5 business days (6 business days)"]) assert.equal(readQuantities(text).contradictions, 1, text);
+});
+
+test("periods that convert exactly support each other", () => {
+  for (const [claim, quote] of [
+    ["Representations survive one year.", "Representations survive for twelve (12) months after Closing."],
+    ["Representations survive 12 months.", "Representations survive for one (1) year after Closing."],
+    ["Either party may terminate on four weeks' notice.", "Either party may terminate on 28 days' notice."],
+    ["Fundamental representations survive two years.", "Fundamental representations survive 24 months."],
+    ["The earn-out runs one quarter.", "The earn-out runs three (3) months."],
+    ["The tail is eighteen months.", "The tail is 1.5 years."],
+    ["Claims survive two to three years.", "Claims survive 24 to 36 months."],
+    ["Notice is due within 14 days.", "Notice is due within two weeks."],
+    ["The holdback is 10% for one year.", "The holdback is ten percent (10%) for twelve months."],
+  ]) {
+    assert.equal(unsupportedNumbers(claim, quote), false, `${claim} | ${quote}`);
+    assert.equal(unsupportedTerms(claim, quote), false, `${claim} | ${quote}`);
+  }
+  // Periods that do not convert exactly must be quoted as written.
+  for (const [claim, quote] of [
+    ["Representations survive one year.", "Representations survive 365 days."],
+    ["Notice is due within one month.", "Notice is due within 30 days."],
+    ["Notice is due within one day.", "Notice is due within 24 hours."],
+    ["Cure within one week.", "Cure within five business days."],
+    ["Cure within 7 business days.", "Cure within one week."],
+    ["Representations survive two years.", "Representations survive 18 months."],
+    ["Claims survive one quarter.", "Claims survive four months."],
+    ["The holdback is 12%.", "The holdback runs one year."],
+  ]) {
+    assert.equal(unsupportedNumbers(claim, quote), true, `${claim} | ${quote}`);
+    assert.equal(unsupportedTerms(claim, quote), true, `${claim} | ${quote}`);
+  }
+});
+
+test("a gloss in a unit that converts exactly must agree once converted", () => {
+  for (const [text, claim] of [
+    ["one year (12 months)", "12 months"], ["twelve months (1 year)", "one year"], ["two weeks (14 days)", "14 days"],
+    ["one year (twelve months)", "1 year"], ["eighteen months (1.5 years)", "18 months"],
+    ["one quarter (3 months)", "three months"], ["12 months (one year)", "twelve months"],
+  ]) {
+    assert.equal(readQuantities(text).contradictions, 0, text);
+    assert.equal(termMismatch(`Claims survive ${claim}.`, `Claims survive ${text}.`), undefined, text);
+  }
+  for (const text of ["12 months (2 years)", "one year (18 months)", "two weeks (10 days)", "1 year (6 months)",
+    "one quarter (4 months)", "eighteen days (18 months)"]) {
+    assert.equal(readQuantities(text).contradictions, 1, text);
+    assert.equal(termMismatch("Claims survive 24 months.", `Claims survive ${text}.`), "quote", text);
+  }
 });
 
 test("grouped thousands and words disagreeing with digits keep reading correctly", () => {

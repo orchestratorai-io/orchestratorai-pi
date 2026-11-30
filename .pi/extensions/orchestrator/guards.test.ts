@@ -417,6 +417,10 @@ test("termMismatch names the side of a checklist quotation to fix", () => {
     ["The holdback is 10%.", "The term is ten years.", "missing"],
     ["Survives 12 months under MSA s.11.", "survive for twelve (12) months", undefined],
     ["Confirm the cap with the Seller.", "up to ten per cent", undefined],
+    ["Survives one year under MSA s.11.", "survive for twelve (12) months", undefined],
+    ["Terminable on four weeks' notice.", "on twenty-eight (28) days' written notice", undefined],
+    ["Survives one year.", "survive for 365 days", "missing"],
+    ["Survives two years.", "survive for twelve (12) months (2 years)", "quote"],
   ] as const) {
     assert.equal(termMismatch(claim, quote), expected, `${claim} | ${quote}`);
     assert.equal(unsupportedTerms(claim, quote), expected !== undefined, `${claim} | ${quote}`);
