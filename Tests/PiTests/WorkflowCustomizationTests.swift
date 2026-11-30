@@ -649,12 +649,12 @@ final class WorkflowCustomizationTests: XCTestCase {
         try "name: notes\n".write(to: yaml("notes", in: project), atomically: true, encoding: .utf8)
 
         // Only unverified saved copies can be pinned for removal.
-        XCTAssertNil(customizer.removalTicket(id: kept.id))
-        XCTAssertNil(customizer.removalTicket(id: "notes"))
-        XCTAssertNil(customizer.removalTicket(id: "document-intake-template"))
-        XCTAssertNil(customizer.removalTicket(id: "../\(changed.id)"))
-        XCTAssertNil(customizer.removalTicket(id: "pi-custom-missing-v1"))
-        let ticket = try XCTUnwrap(customizer.removalTicket(id: changed.id))
+        assertRemovalRefused(customizer, id: kept.id, WorkflowCustomization.RemovalTicket.nowVerified)
+        assertRemovalRefused(customizer, id: "notes", WorkflowCustomization.RemovalTicket.notRemovable)
+        assertRemovalRefused(customizer, id: "document-intake-template", WorkflowCustomization.RemovalTicket.notRemovable)
+        assertRemovalRefused(customizer, id: "../\(changed.id)", WorkflowCustomization.RemovalTicket.notRemovable)
+        assertRemovalRefused(customizer, id: "pi-custom-missing-v1", WorkflowCustomization.RemovalTicket.alreadyRemoved)
+        let ticket = try customizer.removalTicket(id: changed.id)
         XCTAssertEqual(ticket.fileName, "\(changed.id).yaml")
 
         try customizer.remove(ticket)
@@ -665,7 +665,7 @@ final class WorkflowCustomizationTests: XCTestCase {
 
         // A second confirmation for the same file finds nothing to remove.
         XCTAssertThrowsError(try customizer.remove(ticket)) {
-            XCTAssertEqual($0.localizedDescription, "That copy is no longer in .pi/workflows.")
+            XCTAssertEqual($0.localizedDescription, WorkflowCustomization.RemovalTicket.alreadyRemoved)
         }
         XCTAssertEqual(try workflowDirectoryEntries(in: project), ["notes.yaml", "\(kept.id).yaml"])
     }
@@ -676,9 +676,8 @@ final class WorkflowCustomizationTests: XCTestCase {
         let first = try customizer.save(customizer.edit(id: "document-onboarding"))
         try "name: \(first.id)\nflow: [unterminated\n".write(to: yaml(first.id, in: project), atomically: true, encoding: .utf8)
         XCTAssertEqual(customizer.unverifiedCopy(id: first.id)?.canRestore, false)
-        XCTAssertTrue(WorkflowCustomization.UnverifiedCopy.removeAdvice.contains("Remove This Copy…"))
 
-        try customizer.remove(try XCTUnwrap(customizer.removalTicket(id: first.id)))
+        try customizer.remove(try customizer.removalTicket(id: first.id))
         XCTAssertNil(LegalWorkflowCatalog.workflow(id: first.id, projectDirectory: project))
         XCTAssertTrue(FileManager.default.fileExists(atPath: yaml("document-onboarding", in: project).path))
     }
@@ -692,7 +691,7 @@ final class WorkflowCustomizationTests: XCTestCase {
         let before = try workflowDirectoryEntries(in: project)
 
         // Different contents in place.
-        let ticket = try XCTUnwrap(customizer.removalTicket(id: copy.id))
+        let ticket = try customizer.removalTicket(id: copy.id)
         let handle = try FileHandle(forWritingTo: url)
         try handle.seekToEnd()
         try handle.write(contentsOf: Data("# later edit\n".utf8))
@@ -704,7 +703,7 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertEqual(try workflowDirectoryEntries(in: project), before)
 
         // Same contents, but a different file swapped in under the name.
-        let sameBytes = try XCTUnwrap(customizer.removalTicket(id: copy.id))
+        let sameBytes = try customizer.removalTicket(id: copy.id)
         let data = try Data(contentsOf: url)
         try FileManager.default.removeItem(at: url)
         try data.write(to: url)
@@ -715,7 +714,7 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertEqual(try workflowDirectoryEntries(in: project), before)
 
         // A fresh confirmation of the new file still works.
-        try customizer.remove(try XCTUnwrap(customizer.removalTicket(id: copy.id)))
+        try customizer.remove(try customizer.removalTicket(id: copy.id))
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
@@ -733,19 +732,19 @@ final class WorkflowCustomizationTests: XCTestCase {
         let linked = "pi-custom-linked-v1"
         try FileManager.default.createSymbolicLink(at: yaml(linked, in: project), withDestinationURL: outside)
         XCTAssertNotNil(customizer.unverifiedCopy(id: linked))
-        XCTAssertNil(customizer.removalTicket(id: linked))
+        assertRemovalRefused(customizer, id: linked, WorkflowCustomization.RemovalTicket.notRemovable)
 
         // A directory with a saved copy's name is not pinned either.
         let folder = "pi-custom-folder-v1"
         try FileManager.default.createDirectory(at: yaml(folder, in: project), withIntermediateDirectories: false)
-        XCTAssertNil(customizer.removalTicket(id: folder))
+        assertRemovalRefused(customizer, id: folder, WorkflowCustomization.RemovalTicket.notRemovable)
 
         // A symlink swapped in after confirming is put back, and its target is untouched.
-        let ticket = try XCTUnwrap(customizer.removalTicket(id: copy.id))
+        let ticket = try customizer.removalTicket(id: copy.id)
         try FileManager.default.removeItem(at: url)
         try FileManager.default.createSymbolicLink(at: url, withDestinationURL: outside)
         XCTAssertThrowsError(try customizer.remove(ticket)) {
-            XCTAssertEqual($0.localizedDescription, WorkflowCustomization.RemovalTicket.changed)
+            XCTAssertEqual($0.localizedDescription, WorkflowCustomization.RemovalTicket.notRemovable)
         }
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: url.path), outside.path)
         XCTAssertEqual(try Data(contentsOf: outside), outsideBytes)
@@ -768,6 +767,7 @@ final class WorkflowCustomizationTests: XCTestCase {
         let note = try XCTUnwrap(restore.restoreNote)
         XCTAssertTrue(note.hasPrefix("Rebuilds the steps and agents from the reviewed recipe."))
         XCTAssertFalse(note.contains("guard"))
+        XCTAssertTrue(note.hasSuffix("The changed copy stays listed until you choose Remove This Copy… on it."))
         XCTAssertFalse(WorkflowCustomization.UnverifiedCopy.explanation.contains("guard"))
         XCTAssertTrue(customizer.issues(in: restore).isEmpty)
         let second = try customizer.save(restore)
@@ -845,5 +845,104 @@ final class WorkflowCustomizationTests: XCTestCase {
             XCTAssertEqual(saved.number, 2)
             XCTAssertEqual(LegalWorkflowCatalog.workflow(id: saved.id, projectDirectory: project)?.status, .ready)
         }
+    }
+
+    private func assertRemovalRefused(_ customizer: WorkflowCustomization, id: String, _ message: String,
+                                      file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try customizer.removalTicket(id: id), file: file, line: line) {
+            XCTAssertEqual($0.localizedDescription, message, file: file, line: line)
+        }
+    }
+
+    func testRemovalExplainsACopyDeletedOutsidePi() throws {
+        let project = try workspace()
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let copy = try customizer.save(customizer.newDraft())
+        try handEdit(copy.id, in: project)
+        let url = yaml(copy.id, in: project)
+
+        // Deleted while the list still showed it, before choosing Remove This Copy….
+        try FileManager.default.removeItem(at: url)
+        assertRemovalRefused(customizer, id: copy.id, WorkflowCustomization.RemovalTicket.alreadyRemoved)
+
+        // Deleted while the confirmation was open.
+        try "# restored by hand\n".write(to: url, atomically: true, encoding: .utf8)
+        let ticket = try customizer.removalTicket(id: copy.id)
+        try FileManager.default.removeItem(at: url)
+        XCTAssertThrowsError(try customizer.remove(ticket)) {
+            XCTAssertEqual($0.localizedDescription, WorkflowCustomization.RemovalTicket.alreadyRemoved)
+        }
+        XCTAssertEqual(try workflowDirectoryEntries(in: project), [])
+    }
+
+    func testRemovalKeepsACopyRepairedOutsidePi() throws {
+        let project = try workspace()
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let copy = try customizer.save(customizer.newDraft())
+        let url = yaml(copy.id, in: project)
+        let original = try Data(contentsOf: url)
+        try handEdit(copy.id, in: project)
+
+        // Repaired while the list still showed it as changed.
+        try original.write(to: url)
+        assertRemovalRefused(customizer, id: copy.id, WorkflowCustomization.RemovalTicket.nowVerified)
+
+        // Repaired while the confirmation was open: the verified copy is kept.
+        try handEdit(copy.id, in: project)
+        let ticket = try customizer.removalTicket(id: copy.id)
+        try original.write(to: url)
+        XCTAssertThrowsError(try customizer.remove(ticket)) {
+            XCTAssertEqual($0.localizedDescription, WorkflowCustomization.RemovalTicket.nowVerified)
+        }
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(LegalWorkflowCatalog.workflow(id: copy.id, projectDirectory: project)?.status, .ready)
+
+        // Changed again but still unverified: left in place to review again.
+        try handEdit(copy.id, in: project)
+        let stale = try customizer.removalTicket(id: copy.id)
+        try handEdit(copy.id, in: project)
+        XCTAssertThrowsError(try customizer.remove(stale)) {
+            XCTAssertEqual($0.localizedDescription, WorkflowCustomization.RemovalTicket.changed)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testRemovalRefusesAFolderSwappedInAfterConfirming() throws {
+        let project = try workspace()
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let copy = try customizer.save(customizer.newDraft())
+        try handEdit(copy.id, in: project)
+        let url = yaml(copy.id, in: project)
+        let ticket = try customizer.removalTicket(id: copy.id)
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try customizer.remove(ticket)) {
+            XCTAssertEqual($0.localizedDescription, WorkflowCustomization.RemovalTicket.notRemovable)
+        }
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue)
+        XCTAssertEqual(try workflowDirectoryEntries(in: project), ["\(copy.id).yaml"])
+    }
+
+    func testUnverifiedCopyAdvicePointsToTheInAppButtons() {
+        typealias Copy = WorkflowCustomization.UnverifiedCopy
+        typealias Ticket = WorkflowCustomization.RemovalTicket
+        XCTAssertTrue(Copy.restoreAdvice.contains("Restore from Reviewed Recipe…"))
+        XCTAssertTrue(Copy.restoreAdvice.contains("Remove This Copy…"))
+        XCTAssertTrue(Copy.removeAdvice.contains("Remove This Copy…"))
+        XCTAssertFalse(Copy.removeAdvice.contains("Restore from Reviewed Recipe…"))
+        // Manual steps appear only where Pi cannot remove the copy itself.
+        for advice in [Copy.restoreAdvice, Copy.removeAdvice, Copy.explanation, Ticket.alreadyRemoved, Ticket.nowVerified, Ticket.changed] {
+            XCTAssertFalse(advice.contains("Finder"), advice)
+            XCTAssertFalse(advice.contains("yourself"), advice)
+        }
+        XCTAssertTrue(Ticket.notRemovable.contains("yourself in Finder"))
+        XCTAssertNotEqual(Ticket.alreadyRemoved, Ticket.nowVerified)
+        // A repaired copy may still need a new version or be blocked from launch,
+        // so the refusal must not promise that it can start.
+        XCTAssertFalse(Ticket.nowVerified.contains("can start"), Ticket.nowVerified)
+        XCTAssertTrue(Ticket.nowVerified.contains("status"), Ticket.nowVerified)
+        XCTAssertNotEqual(Ticket.alreadyRemoved, Ticket.notRemovable)
     }
 }
