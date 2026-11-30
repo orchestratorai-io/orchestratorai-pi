@@ -30,6 +30,7 @@ struct WorkflowDefinition: Identifiable, Hashable {
     let status: WorkflowInstallStatus
     /// Launch metadata from the installed workflow, including copies that need revision.
     let launch: WorkflowLaunchSpec?
+    var customization: WorkflowCustomization.Availability = .hidden
 
     var isReady: Bool { status == .ready && launch != nil }
     var fileLabel: String { launch?.fileLabel ?? "document" }
@@ -117,7 +118,8 @@ enum LegalWorkflowCatalog {
                 description: launch.map { $0.description.isEmpty ? entry.description : $0.description } ?? entry.description,
                 groupId: launch.flatMap { $0.groupId.isEmpty ? nil : $0.groupId } ?? entry.groupId,
                 status: launch == nil ? .comingSoon : .ready,
-                launch: launch
+                launch: launch,
+                customization: launch.map { customizer.duplicationAvailability(id: $0.workflowName) } ?? .hidden
             )
         }
 
@@ -150,7 +152,8 @@ enum LegalWorkflowCatalog {
             known.insert(id)
             definitions.append(WorkflowDefinition(
                 id: id, title: launch.title, icon: launch.icon, description: launch.description,
-                groupId: launch.groupId, status: status, launch: launch
+                groupId: launch.groupId, status: status, launch: launch,
+                customization: WorkflowCustomization.owns(id) ? .available : customizer.duplicationAvailability(id: id)
             ))
         }
         return definitions

@@ -210,6 +210,25 @@ struct WorkflowCustomization {
         }
     }
 
+    enum Availability: Hashable {
+        case hidden
+        case available
+        case restricted(String)
+    }
+
+    func duplicationAvailability(id: String) -> Availability {
+        if let reason = Self.customizationRestriction(for: id) {
+            return .restricted(reason)
+        }
+        guard Self.reviewedRecipes[id] != nil else { return .hidden }
+        do {
+            _ = try loadRecipe(id)
+            return .available
+        } catch {
+            return .restricted(error.localizedDescription)
+        }
+    }
+
     private func loadRecipe(_ id: String) throws -> Recipe {
         let yaml: String
         var dependencies: [String: Node] = [:]

@@ -408,8 +408,8 @@ struct ContentView: View {
                             .foregroundStyle(.blue.opacity(0.75))
                     }
 
-                    if workflow.launch != nil,
-                       WorkflowCustomization.reviewedRecipes[workflow.id] != nil || WorkflowCustomization.owns(workflow.id) {
+                    switch workflow.customization {
+                    case .available:
                         Button {
                             openCustomizer(for: workflow)
                         } label: {
@@ -418,11 +418,13 @@ struct ContentView: View {
                         }
                         .buttonStyle(.bordered)
                         .accessibilityIdentifier("customizer.duplicate")
-                    } else if workflow.isReady, let reason = WorkflowCustomization.customizationRestriction(for: workflow.id) {
+                    case .restricted(let reason):
                         Text(reason)
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .accessibilityIdentifier("customizer.restriction")
+                    case .hidden:
+                        EmptyView()
                     }
 
                     if let launch = workflow.launch {
