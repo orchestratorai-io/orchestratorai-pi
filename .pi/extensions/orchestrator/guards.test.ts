@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import YAML from "yaml";
-import { unsupportedNumbers, unsupportedTerms } from "./quantities.ts";
+import { termMismatch, unsupportedNumbers, unsupportedTerms } from "./quantities.ts";
 import { route, type Rubric, type DecisionClient } from "./decisions/index.ts";
 import { loadRubricDir } from "./decisions/node.ts";
 import {
@@ -163,7 +163,9 @@ test("a verbatim checklist quotation must state the periods and rates its item d
   ] as const) {
     const result = await run(item, quote);
     assert.equal(result.decision, expected, item);
-    if (expected === "review") assert.match(result.items[0].reason, /^quotation is verbatim, but the item states a period or rate it does not$/);
+    if (expected === "review") assert.equal(result.items[0].reason, /\(12\)/.test(item)
+      ? "quotation is verbatim, but the item states a period or rate inconsistently (its words and digits disagree, or the number is malformed)"
+      : "quotation is verbatim, but the item states a period or rate the quotation does not", item);
   }
   // Bare references need not be quoted; the follow-up check stays stricter.
   assert.equal(unsupportedTerms("MSA s.11 (R-1) and $5 million", "Consent is required."), false);
@@ -178,6 +180,32 @@ test("a verbatim checklist quotation must state the periods and rates its item d
   assert.equal(held.decision, "review");
   assert.match(held.reason, /^0\/1 checklist quotations verified/);
   assert.match(held.reason, /checks wording and the periods and rates each item states/);
+  // The fault is the source's wording, not the item's: say so, even when the item states no term.
+  const sourceFault = "quotation is verbatim, but the source states a period or rate there inconsistently (its words and digits disagree, or the number is malformed); confirm the term in the source";
+  assert.equal(held.items[0].reason, sourceFault);
+  assert.doesNotMatch(held.reason, /item states a period or rate/);
+  const unstated = (await checklistRun("due-diligence", "## Issues requiring attorney review\n- [ ] MEDIUM — Confirm the tax survival period.\n" +
+    "  Evidence: `" + survival.name + "` — \"The tax representations survive for six (7) years.\"", [odd])).results.find(r => r.guard === "checklist-evidence")!;
+  assert.equal(unstated.decision, "review");
+  assert.equal(unstated.items[0].reason, sourceFault);
+});
+
+test("termMismatch names the side of a checklist quotation to fix", () => {
+  for (const [claim, quote, expected] of [
+    ["The tax representations survive six years.", "survive for six (7) years", "quote"],
+    ["Confirm the tax survival period.", "survive for six (7) years", "quote"],
+    ["Survives 1,100 days.", "survives one thousand hundred days", "quote"],
+    ["Survives six (7) years.", "survive for six (7) years", "quote"],
+    ["Survives twenty-four (12) months.", "survive for twelve (12) months", "claim"],
+    ["Survives one thousand hundred days.", "survives 1,100 days", "claim"],
+    ["Survives eighteen months.", "survive for twelve (12) months", "missing"],
+    ["The holdback is 10%.", "The term is ten years.", "missing"],
+    ["Survives 12 months under MSA s.11.", "survive for twelve (12) months", undefined],
+    ["Confirm the cap with the Seller.", "up to ten per cent", undefined],
+  ] as const) {
+    assert.equal(termMismatch(claim, quote), expected, `${claim} | ${quote}`);
+    assert.equal(unsupportedTerms(claim, quote), expected !== undefined, `${claim} | ${quote}`);
+  }
 });
 
 test("context subtrees cannot author checklist items, supply evidence lines, or prove source quotes", async () => {

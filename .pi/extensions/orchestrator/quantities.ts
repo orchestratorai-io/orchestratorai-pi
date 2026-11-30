@@ -268,12 +268,32 @@ export function unsupportedTerms(claim: string, evidence: string): boolean {
   return unsupported(claim, evidence, false);
 }
 
+/**
+ * Why `unsupportedTerms` holds a claim, so the attorney is told which side
+ * to fix: "quote" when the quotation itself states a period or rate
+ * inconsistently ("six (7) years"), "claim" when the claim does, and
+ * "missing" when the claim states a period or rate the quotation does not.
+ * A problem in the quotation is reported first: it is the source's wording.
+ */
+export type TermMismatch = "quote" | "claim" | "missing";
+export function termMismatch(claim: string, evidence: string): TermMismatch | undefined {
+  return mismatch(claim, evidence, false);
+}
+
+const inconsistent = ({ contradictions, quantities }: NumberReading) =>
+  contradictions > 0 || quantities.some(({ malformed }) => malformed);
+
 function unsupported(claim: string, evidence: string, bare: boolean): boolean {
+  return mismatch(claim, evidence, bare) !== undefined;
+}
+
+function mismatch(claim: string, evidence: string, bare: boolean): TermMismatch | undefined {
   const stated = readQuantities(claim);
   const quoted = readQuantities(evidence);
-  if (stated.contradictions || quoted.contradictions ||
-      [...stated.quantities, ...quoted.quantities].some(({ malformed }) => malformed)) return true;
+  if (inconsistent(quoted)) return "quote";
+  if (inconsistent(stated)) return "claim";
   const withUnit = new Set(quoted.quantities.filter(({ unit }) => unit).map(({ value, unit }) => `${value} ${unit}`));
   const anywhere = new Set(quoted.quantities.map(({ value }) => value));
-  return stated.quantities.some(({ value, unit }) => unit ? !withUnit.has(`${value} ${unit}`) : bare && !anywhere.has(value));
+  return stated.quantities.some(({ value, unit }) => unit ? !withUnit.has(`${value} ${unit}`) : bare && !anywhere.has(value))
+    ? "missing" : undefined;
 }

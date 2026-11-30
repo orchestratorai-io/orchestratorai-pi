@@ -14,7 +14,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { runRubric, type DecisionClient, type Rubric, type RubricResult } from "./decisions/index.ts";
 import { attorneyChecklist, CHECKLIST_VERSION, markdownLines, type ChecklistItem } from "./attorney-checklist.ts";
-import { unsupportedTerms } from "./quantities.ts";
+import { termMismatch, type TermMismatch } from "./quantities.ts";
 
 export type Decision = "pass" | "review" | "block";
 export const GUARDS = ["citations", "severity", "privilege", "signals", "coaching"] as const;
@@ -539,6 +539,13 @@ export async function severityGuard(ctx: GuardContext, report: string, checklist
   return { guard: "severity", rubric: rubric.name, decision, reason, items };
 }
 
+/** Which side of a verbatim checklist quotation the attorney must fix. */
+const TERM_MISMATCH_REASONS: Record<TermMismatch, string> = {
+  quote: "quotation is verbatim, but the source states a period or rate there inconsistently (its words and digits disagree, or the number is malformed); confirm the term in the source",
+  claim: "quotation is verbatim, but the item states a period or rate inconsistently (its words and digits disagree, or the number is malformed)",
+  missing: "quotation is verbatim, but the item states a period or rate the quotation does not",
+};
+
 function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Doc[]): GuardResult {
   const items: ItemResult[] = [];
   const rubric = "checklist-evidence-v1";
@@ -564,8 +571,9 @@ function checklistEvidenceGuard(checklist: ChecklistItem[], sources: readonly Do
     }
     // A verbatim quotation of the wrong term is still the wrong term: the item's
     // periods and rates must be the ones its quotation states.
-    items.push(unsupportedTerms(text, quote)
-      ? { item, decision: "review", reason: "quotation is verbatim, but the item states a period or rate it does not" }
+    const mismatch = termMismatch(text, quote);
+    items.push(mismatch
+      ? { item, decision: "review", reason: TERM_MISMATCH_REASONS[mismatch] }
       : { item, decision: "pass", reason: "quotation is verbatim in the named source" });
   }
   const flagged = items.filter(({ decision }) => decision !== "pass");
