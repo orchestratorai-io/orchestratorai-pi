@@ -157,8 +157,17 @@ struct WorkflowCustomization {
 
     private func makeDraft(recipe: Recipe, titleSuffix: String, slug: String) -> Draft {
         let launch = recipe.launch
+        var number = 1
+        var suggestedSlug = slug
+        if let names = try? withWorkflowDirectory({ try workflowNames(in: $0) }) {
+            while Self.latestVersion(slug: suggestedSlug, names: names) > 0 {
+                number += 1
+                suggestedSlug = "\(slug)-\(number)"
+            }
+        }
+        let title = launch.title + titleSuffix + (number > 1 ? " \(number)" : "")
         return Draft(recipe: recipe, previous: nil, values: Values(
-            slug: slug, title: launch.title + titleSuffix, description: launch.description,
+            slug: suggestedSlug, title: title, description: launch.description,
             defaults: Dictionary(uniqueKeysWithValues: launch.fields.map { ($0.param, $0.defaultValue) })
         ))
     }
@@ -364,8 +373,7 @@ struct WorkflowCustomization {
         }
         return try withWorkflowDirectory(createIfMissing: true) { fd in
             let names = try workflowNames(in: fd)
-            let stem = "\(Self.prefix)\(draft.values.slug)-v"
-            let latest = names.filter { $0.hasPrefix(stem) }.compactMap { Int($0.dropFirst(stem.count)) }.max() ?? 0
+            let latest = Self.latestVersion(slug: draft.values.slug, names: names)
             let base = max(latest, draft.previous?.number ?? 0)
             guard draft.previous != nil || base == 0 else {
                 throw DuplicateWorkflowID()
@@ -375,6 +383,11 @@ struct WorkflowCustomization {
             try Self.publish(render(version, recipe: recipe), named: "\(version.id).yaml", in: fd)
             return version
         }
+    }
+
+    private static func latestVersion(slug: String, names: [String]) -> Int {
+        let stem = "\(prefix)\(slug)-v"
+        return names.filter { $0.hasPrefix(stem) }.compactMap { Int($0.dropFirst(stem.count)) }.max() ?? 0
     }
 
     func savedLaunch(id: String) -> (spec: WorkflowLaunchSpec, needsNewVersion: Bool)? {

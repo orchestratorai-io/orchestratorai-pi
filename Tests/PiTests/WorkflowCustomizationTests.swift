@@ -109,6 +109,36 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertTrue(customizer.canLaunch(launch))
     }
 
+    func testNewDraftSuggestsAnUnusedWorkflowIDWithoutChangingSavedVersions() throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let draft = try customizer.newDraft()
+        let first = try customizer.save(draft)
+        let original = try Data(contentsOf: yaml(first.id, in: project))
+        let second = try customizer.newDraft()
+
+        XCTAssertEqual(second.values.slug, "document-intake-2")
+        XCTAssertEqual(second.values.title, "Document Intake 2")
+        let competingDraft = try customizer.newDraft()
+        XCTAssertEqual(try customizer.save(second).number, 1)
+        XCTAssertThrowsError(try customizer.save(competingDraft)) { error in
+            XCTAssertTrue(error is WorkflowCustomization.DuplicateWorkflowID)
+        }
+        XCTAssertEqual(try customizer.newDraft().values.slug, "document-intake-3")
+        let revision = try customizer.edit(id: first.id)
+        XCTAssertEqual(revision.values.slug, draft.values.slug)
+        XCTAssertEqual(try customizer.save(revision).number, 2)
+        XCTAssertEqual(try Data(contentsOf: yaml(first.id, in: project)), original)
+
+        let builtIn = try customizer.edit(id: "contract-review")
+        let copy = try customizer.save(builtIn)
+        let duplicatedAgain = try customizer.edit(id: "contract-review")
+        XCTAssertEqual(duplicatedAgain.values.slug, "contract-review-copy-2")
+        XCTAssertEqual(duplicatedAgain.values.title, "Contract Review Copy 2")
+        XCTAssertTrue(duplicatedAgain.recipe.steps.contains(where: \.isAttorneyGate))
+        XCTAssertEqual(try customizer.edit(id: copy.id).values, builtIn.values)
+    }
+
     func testLegacyGuardlessCopyOffersRevisionBeforeLaunch() throws {
         let project = try workspace(copyRecipes: true)
         let customizer = WorkflowCustomization(projectDirectory: project)
