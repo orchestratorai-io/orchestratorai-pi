@@ -22,7 +22,7 @@ doc: |-
   group: document-management
   file: { label: contract, param: target }
   fields:
-    - { param: reviewer_side, label: Our side, kind: choice, options: [Receiving party, Disclosing party, Both parties, Not specified] }
+    - { param: reviewer_side, label: Our side, kind: choice, options: [Buyer or customer, Vendor or supplier, Receiving party, Disclosing party, Both parties, Not specified] }
     - { param: context, label: Objective, kind: text }
   samples:
     - { title: Mutual NDA, path: matters/contract-review/nda/example-mutual-nda.md }

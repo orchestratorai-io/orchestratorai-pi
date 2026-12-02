@@ -29,7 +29,7 @@ to Pi. In a terminal, export them before you run `pi`.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DECISION_BASE_URL` | none (required) | The endpoint. On the Studio it is `http://127.0.0.1:11434`. From another machine on the tailnet it is `http://studio.local:11434`. If it is not set, `jev_check` returns an error, never a decision. |
+| `DECISION_BASE_URL` | none (required) | The endpoint. Locally it is `http://127.0.0.1:11434`. From another machine on your private network it is `http://<ollama-host>:11434`. If it is not set, `jev_check` returns an error, never a decision. |
 | `DECISION_MODEL` | `clef` | `clef` or `clef-flash`. |
 | `DECISION_API_KEY` | empty | Sent as a Bearer token when set. Ollama ignores it. A hosted endpoint needs it. |
 | `DECISION_TIMEOUT_MS` | `120000` | Loading Clef cold takes tens of seconds. |
@@ -55,7 +55,7 @@ The runner is TypeScript that Node runs directly, so it needs Node 22.18 or late
 ```sh
 cd .pi/extensions/orchestrator
 npm install                                                # once: installs yaml
-DECISION_BASE_URL=http://studio.local:11434 npm run cases  # live, against clef
+DECISION_BASE_URL=http://127.0.0.1:11434 npm run cases  # live, against clef
 npm run cases -- --dry                                     # validate rubrics and cases only
 npm run cases -- --model=clef-flash --rubric=witness-coaching
 ```

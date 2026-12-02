@@ -85,22 +85,34 @@ flow:
           Objective: {params.context}
 
           Set source to the exact pinned path and status to reviewed for readable text. Copy the title,
-          issue date, and party names verbatim when stated. Give each party's stated role. Include a
-          separate finding for each material risk or obligation, including each deal-breaker and consent right.
-          Each finding has a short topic, severity and one contiguous verbatim quote. Put conditional
-          buyer impact in assessment. Preserve the trigger, actor, remedy and whether it is optional.
-          CLOSED RECORD: aim for 350 words and use only this document. Do not add outside law, regulatory
+          issue date, and party names verbatim when stated (or omit optional title/date/locator rather
+          than risking a capitalization mismatch). Give each party's stated role. Include a separate
+          finding for EVERY material risk, financial metric, footnote, obligation, deal-breaker, consent
+          right, earnout metric, indemnity cap/basket/retention/carve-out, disclosed litigation item
+          (separating quantified estimates from unquantified exposures), and pre-/post-closing covenant
+          across the ENTIRE document.
+          Each finding has a short topic, severity and one contiguous verbatim quote. NEVER use "..."
+          ellipses inside a quote — prefer an offered `selectionId` (`{"selectionId":"q..."}`) whenever
+          an offered excerpt covers the finding, or call `diligence_select_exact`, or copy one exact
+          contiguous source line verbatim without omitting words. Put conditional buyer impact in
+          assessment. Preserve exact numbers, periods (actual FY vs. projected FY), triggers, actors,
+          remedies and whether they are optional.
+          CLOSED RECORD: aim for 350 words on short documents (and cover EVERY material issue across
+          the entire document within Pi's byte budget on dense multi-page documents, including financial
+          statement footnotes, headline vs. underlying organic growth, one-time vs. recurring items,
+          receivables/DSO/deferred revenue, and contract carve-outs). Do not add outside law, regulatory
           history/dates, fine caps, market practice, assumed documents, or arithmetic not printed in the source.
           Include a privacy finding only if this document provides evidence for it. Do not infer the
           existence of a data-processing agreement, a transfer mechanism, or missing attachments.
-          For source locators, copy the printed page, section, or note label when available.
-          Use missingMaterials only for a material expressly described as absent. Copy its name within
-          the exact supporting quote. Use unsupported for important questions the document leaves open
+          For source locators, copy the printed page, section, or note label verbatim when available (or omit).
+          Use missingMaterials only for a material expressly described as absent. Copy its name verbatim
+          within the exact supporting quote. Use unsupported for important questions the document leaves open
           (including legal conclusions marked for verification). If no material findings are stated, record
           that limitation. For a source Pi marks unavailable, copy its status and return empty arrays.
 
           Final action: call pi_agents_submit_result with the complete structured object as `result`.
-          Use empty arrays for categories with no entries. Do not write the deliverable as a message.
+          If a submission is rejected, fix the named field(s) and call pi_agents_submit_result again immediately;
+          never stop with plain prose alone. Use empty arrays for categories with no entries.
         json:
           type: object
           required: [source, status, parties, findings, missingMaterials, unsupported]
@@ -205,16 +217,34 @@ flow:
 
         Use the complete journaled handoff supplied by Pi for the inventory and per-document findings.
         Keep the synthesis under 1,500 words. Give each risk one canonical row with the exact source
-        and conditional consequence. Reference risk IDs from the other sections instead of repeating
-        the evidence or recommendations. Preserve exact source facts and conditional language; prefix
-        every inference with `Assessment:` and every proposed action with `Recommendation:`.
+        path, exact verbatim supporting quote(s) from the analyst findings, and conditional consequence.
+        Perform rigorous cross-document reconciliation across EVERY pair/group of documents:
+        - In financial rooms, explicitly reconcile P&L revenue/net income vs. Balance Sheet accounts
+          receivable/allowance/DSO/deferred revenue vs. Cash Flow operating cash flow/collections vs.
+          management projections (recurring vs. non-recurring revenue, headline vs. underlying growth,
+          and valuation/forecasting consequences). Keep actual/historical
+          fiscal periods strictly separate from projected fiscal periods and
+          keep revenue recognition strictly separate from cash collection.
+        - In legal/transactional rooms, reconcile cross-section interactions (earnout metrics vs. their
+          underlying figures, consents vs. closing blockers/MAE, indemnity basket/retention/caps vs.
+          uncapped carve-outs, quantified vs. unquantified litigation, regulatory timing vs. outside
+          date, interim & restrictive covenants).
+        For every HIGH/CRITICAL risk and deal-breaker, supply concrete buyer-side remediation levers
+        (price/earnout re-basing, specific escrow/holdback/special indemnity, closing-condition backstops,
+        proposed fallback terms marked `Recommendation:`, and concrete document requests for gaps) plus
+        partner-level negotiation strategy (leverage, sequencing, must-haves vs. concessions).
+        Reference risk IDs from the other sections instead of repeating the evidence. Preserve exact source
+        facts and conditional language; prefix every inference with `Assessment:` and every proposed action
+        with `Recommendation:`. Copy exact verbatim quotes from the analyst handoff without altering a
+        single word; keep paraphrases unquoted.
         Carry forward only source locators actually supplied by the analysts. Never use a finding
         category or a report heading as a source locator.
         Carry forward missingMaterials with their quotes. Keep unsupported questions marked [VERIFY]
         and identify missing and unsupported documents from the coverage as record gaps.
         Identify excluded entries and their reasons as scope limits.
         This is a closed-record synthesis: do not add outside law, regulatory history, fine caps, legal-validity
-        conclusions, or market practice. Use `[VERIFY]` when the supplied findings do not establish a conclusion.
+        conclusions, or market practice. Raise an issue only when a room document supports it.
+        Use `[VERIFY]` when the supplied findings do not establish a conclusion.
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
       as: matrix
@@ -255,24 +285,61 @@ flow:
         The first line must be exactly:
         # Due diligence - [deal or room name]
         Then: ## Executive summary, ## Attorney review focus, ## Risk matrix, ## Deal-breaker analysis,
-        ## Cross-document findings, ## Missing materials, ## Reviewer decisions, ## Limitations.
+        ## Cross-document findings, ## Negotiation strategy and remediation, ## Missing materials,
+        ## Reviewer decisions, ## Limitations.
 
-        Under ## Attorney review focus list unchecked tasks with the issue and action, mapping
-        CRITICAL and HIGH risks to HIGH. Prefer 5-10 items; lead with deal-breakers.
+        Under ## Executive summary: write a crisp, partner-ready client brief (2 short paragraphs) stating
+        the room scope, top 3–5 valuation/closing risks with exact verified figures and cross-document
+        connections, and a clear go/reprice/hold recommendation — ready for client circulation with minimal edits.
+        Under ## Attorney review focus list unchecked tasks with the issue and concrete action, mapping
+        CRITICAL and HIGH risks to HIGH. Prefer 5-10 items; lead with deal-breakers and cross-document blockers.
         If either gate requested changes, address the COMMENT explicitly in the affected sections.
         Every checklist line MUST begin exactly with `- [ ] HIGH —`, `- [ ] MEDIUM —`, or `- [ ] LOW —`.
         Directly below each item add two spaces then Evidence: `path` — "exact quotation".
         Use the project-relative path of the original room document and a single verbatim excerpt
         that supports the finding: at least three whole words copied character for character from
-        one line of that document, starting and ending on whole words, never part of a longer word
+        one line of that document (NEVER use "..." ellipses inside quotation marks!), starting and ending on whole words, never part of a longer word
         or number, and stating every period and rate the item states. If the original or a
         supporting quotation is unavailable, use
         `  Evidence: unavailable`. The mechanically attached room excerpts are context only.
-        A skipped gate records no correction. Keep the report under 1,600 words, preserve exact conditional
-        language, and label every inference `Assessment:` and proposed action `Recommendation:`.
+        STRICT QUOTE DISCIPLINE: Never put your own summary sentences, paraphrases, approximate figures,
+        computed ratios, labels, or proposed fallback clauses in double
+        quotation marks `""`. Use double quotes ONLY for exact contiguous verbatim text copied character-
+        for-character from the matrix's verified source quotes. Place proposed clause wording inside a
+        ` ```text ` fenced block or plain unquoted text under `Proposed fallback language:` — NEVER in
+        double quotes `""` or `>` blockquotes.
+        Under ## Negotiation strategy and remediation: provide partner-ready guidance covering:
+        - Leverage & commercial posture: anchor leverage in the documented findings that most affect value or closing certainty, and flag internal inconsistencies or diverging metric definitions across room documents.
+        - Negotiation sequence (a recommended order of play: resolve gating verification items first, then price and structure, then protective mechanics before signing)
+        - Must-haves vs. fallbacks vs. concrete tradeable concessions (what Buyer must insist on, fallback mechanisms, and genuinely low-cost timing/process concessions Buyer can offer in exchange — keep concessions crisp and never contradict your valuation posture)
+        - Concrete `Proposed fallback language:` (in a ` ```text ` block or plain unquoted text, NEVER in
+          double quotes!) for closing conditions, dollar-for-dollar purchase-price adjustments, earnout
+          re-basing, or dedicated escrow/holdback/special indemnity — every proposed escrow or holdback
+          dollar figure and percentage MUST reconcile arithmetically against an explicit stated base!
+          Plus concrete document/data requests (`Recommendation:`) for every record gap.
+        - Accounting, tax, or regulatory
+          watchpoints (marked `[VERIFY]` where external law or accounting standards govern).
+        A skipped gate records no correction. Keep the report concise and strictly under 2,200 words
+        and 22,000 characters (so mechanically attached excerpts always fit cleanly within 26,000 characters),
+        preserve exact conditional language, and label every inference `Assessment:` and proposed action
+        `Recommendation:`. Keep assessments measured, source-accurate, and arithmetically exact:
+        - Describe each figure's sign and direction exactly as the source states it.
+        - State growth, share and composition figures as printed; never generalize a partial figure to the whole.
+        - Describe whether revenue or a contract recurs only as the source states it; keep a management projection distinct from a historical transaction.
+        - Use characterizations such as "audited", "secured" or "unsecured" only when the source uses those words.
+        - Cite only figures printed in the source, not derived or rounded ones.
+        - Attribute each fact only to the room document(s) that state it.
+        - Supply a verbatim single-line `Evidence:` quote for each checklist item the room supports.
+        - Do not speculate about outcomes the record does not support.
+        - Keep distinct quantities distinct (for example contract value vs. outstanding balance, collections vs. revenue recognized, current vs. total balances), and size any proposed protection against the base it protects.
+        - SEVERITY RANKING: rank deal-breakers and cross-document blockers HIGH/CRITICAL and secondary trends MEDIUM.
+        - In ## Attorney review focus checklist items, state no percentage or period absent from that item's
+          `Evidence:` quote; put proposed sizing in ## Negotiation strategy and remediation instead.
         Do not add outside law, regulatory history, fine caps, legal-validity conclusions, or market practice;
         keep unsupported legal conclusions marked `[VERIFY]`.
-        Include privacy facts only when the matrix traces them to a source. Copy actual source
+        Include privacy facts only when the matrix traces them to a source.
+        Keep actual/historical fiscal periods strictly separate from projected fiscal periods
+        and never conflate revenue recognition with cash collection. Copy actual source
         locators from the matrix when available, or cite the exact path. List a missing material
         only when the matrix ties it to a source reference;
         prefix inferred document requests `Recommendation:` and never invent their title, date, meeting, or existence.
@@ -303,7 +370,7 @@ flow:
         {matrix}
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-      json: { type: string, maxLength: 15000, pattern: '^# Due diligence - [^\r\n]+\r?\n\s*\S' }
+      json: { type: string, maxLength: 26000, pattern: '^# Due diligence - [^\r\n]+\r?\n\s*\S' }
       as: draft
 
     # Quality guards (see the orchestrator-guards block in doc): Clef checks the finished report,

@@ -145,20 +145,34 @@ export function resultProblem(result: AnalystResult, source: Source, budget: num
   if (!result.findings.length && !result.unsupported.length && !result.missingMaterials.length) {
     return "Submit the findings or record what the source could not establish in unsupported.";
   }
-  const literals = [
-    ...[result.title, result.date].filter((value): value is string => value !== undefined),
-    ...result.parties.map(({ name }) => name),
-    ...result.findings.flatMap(({ quote, locator }) => locator === undefined ? [quote] : [quote, locator]),
-    ...result.missingMaterials.map(({ quote }) => quote),
+  const literals: [string, string][] = [
+    ...(result.title !== undefined ? [["title", result.title] as [string, string]] : []),
+    ...(result.date !== undefined ? [["date", result.date] as [string, string]] : []),
+    ...result.parties.map(({ name }, i) => [`parties[${i}].name`, name] as [string, string]),
+    ...result.findings.flatMap(({ quote, locator }, i) =>
+      locator === undefined
+        ? [[`findings[${i}].quote`, quote] as [string, string]]
+        : [[`findings[${i}].quote`, quote] as [string, string], [`findings[${i}].locator`, locator] as [string, string]]),
+    ...result.missingMaterials.map(({ quote }, i) => [`missingMaterials[${i}].quote`, quote] as [string, string]),
   ];
-  if (literals.some(value => !locateVerbatimQuote(source.text, value))) {
-    return literals.some(value => value.trim() && source.text.includes(value) && !locateVerbatimQuote(source.text, value))
-      ? "Copy source fields and quotation text verbatim on whole words; a submitted value appears only inside longer words of the pinned original."
-      : "Copy source fields and quotation text verbatim from the pinned original.";
+  const badLiterals = literals.filter(([, value]) => !locateVerbatimQuote(source.text, value));
+  if (badLiterals.length) {
+    const fields = badLiterals.slice(0, 6).map(([field]) => field).join(", ");
+    const suffix = ` Fix field(s): ${fields}. Copy exact contiguous source text without "..." ellipses (or use an offered selectionId; omit optional title/date/locator, or use [] for non-verbatim parties). IMPORTANT: Call pi_agents_submit_result immediately with the fixed JSON object; do NOT reply with plain prose.`;
+    return badLiterals.some(([, value]) => value.trim() && source.text.includes(value))
+      ? "Copy source fields and quotation text verbatim on whole words; a submitted value appears only inside longer words of the pinned original." + suffix
+      : "Copy source fields and quotation text verbatim from the pinned original." + suffix;
   }
-  if (literals.some(value => !witnessed(value))) return "Read the pinned source lines supporting each submitted source field and quotation.";
-  if (result.missingMaterials.some(({ material, quote }) => !locateVerbatimQuote(quote, material))) {
-    return "Each missing material must be named verbatim, on whole words, in its supporting quotation.";
+  const unwitnessed = literals.filter(([, value]) => !witnessed(value));
+  if (unwitnessed.length) {
+    const fields = unwitnessed.slice(0, 6).map(([field]) => field).join(", ");
+    return `Read the pinned source lines supporting each submitted source field and quotation. Unread field(s): ${fields}.`;
+  }
+  const badMissing = result.missingMaterials
+    .map(({ material, quote }, i) => (!locateVerbatimQuote(quote, material) ? `missingMaterials[${i}].material ("${material.slice(0, 60)}")` : undefined))
+    .filter((entry): entry is string => entry !== undefined);
+  if (badMissing.length) {
+    return `Each missing material must be named verbatim, on whole words, in its supporting quotation. Fix: ${badMissing.slice(0, 4).join(", ")}, or move unresolved questions to unsupported and call pi_agents_submit_result again.`;
   }
 }
 

@@ -152,7 +152,7 @@ struct WorkflowCustomization {
     static let reviewedRecipes = [
         "adversarial-brief": "7fc44532cf7e852f341eade448e9bc5e3475f3d2cfd8e9d39df6cd113ac98abd",
         "compliance-audit": "3a870c145ba0f75b0b4c9b4ce40cb15db78dfd136e03b1dc6f7142e628ce259c",
-        "contract-review": "dbd1fa05bb3a059c660cc4b1e92b343c0ee1843bd11bf0ea99e03cd33814b12f",
+        "contract-review": "a110780901ac46ed2f8e1baec27ecfb3282fe47f42e58bc3623c69e6a9a660ec",
         "discovery-review": "8f3e503085d1b96d767ba094a2be7deab5ec65f9b5ab40fd891548d101b13da2",
         "document-onboarding": "605ea656e12831ac0db281ebec217c803fbeeba856f079123cb5ce9a9605d97d",
         "monte-carlo-trial-simulator": "6e34c0ce795a17fc3c454a9d3fb28f7432d1b6d3c9c58ea2d0570254fcc64c2d",
@@ -174,8 +174,8 @@ struct WorkflowCustomization {
     }
 
     private static let contractDependencies = [
-        "red-blue-review": "bd092ae908156fcbad611828f0936b84c95cc55ed2cae68ea0727d4712324aa4",
-        "summary-generation": "84d2898a0b36ba66f325af397cc849de0f341386b0763c5e5e253765816ef5c0",
+        "red-blue-review": "6f3a1cec790cb2b80c2d0e238982fdb0b1c2d3031c5a00656c16d724b9a6d914",
+        "summary-generation": "6aff0e3733df8217823730a7b0fb282929f43f6247ca4894fd4bd54b7b0a75a6",
     ]
 
     /// A small read-only flow using the existing document classifier persona.

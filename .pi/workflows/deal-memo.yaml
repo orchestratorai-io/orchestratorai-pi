@@ -44,25 +44,52 @@ flow:
   steps:
     - kind: agent
       profile: deal-memo-drafter
+      thinking: off
       label: intake
       tools: []
       task: |-
         Deal Memo handoff: intake {params.run_id}
-        Use the pinned primary source supplied by Pi. Submit drafting context of at most 7,200 characters. Preserve the transaction,
-        material findings, finding IDs (`R-n`), source names, amounts with their distinct purposes,
-        conditions, deal-breakers and open items. Include exact excerpts only where the record gives
-        that wording. Keep paraphrases unquoted. Do not draft a memo section.
-        If Pi supplies a pinned original, cross-check the report's material facts against it. Carry
-        forward supported report findings and their original finding IDs. If the original does not
-        support a report assertion, leave the disputed term open for counsel. Keep legal assessments
-        from the report distinct from documented terms. Do not create new findings or finding IDs.
-        Keep a quotation only when its wording is exact in the original, if supplied.
-        For a disclosed claim, keep its status, any quantified estimate and any unresolved exposure
-        distinct. For indemnity and insurance, preserve each amount with its exact purpose and trigger.
+        Use the pinned primary source (and the pinned original, if Pi attached it) supplied by Pi. Submit
+        a complete, structured drafting context of at most 14,500 characters (hard ceiling 16,000). Preserve the transaction,
+        all material findings, finding IDs (`R-n`), exact source path(s) and section references (`§X.Y`),
+        every distinct dollar amount with its exact purpose and mechanics, conditions, deal-breakers,
+        and expressly open items. Do not draft a memo section.
+
+        MANDATORY PINNED-ORIGINAL AUDIT (when Pi supplies a pinned original):
+        - Cross-check EVERY assertion in the diligence report against the pinned original, and extract
+          EVERY material transaction term directly from the pinned original so downstream section drafters
+          never falsely report a documented term as "silent" or "missing".
+        - Specifically preserve exact documented facts (with section citations and exact verbatim quotes
+          copied character-for-character from one line of the pinned original) across all 7 areas when present:
+          1. Economics & Earnout: purchase price, contingent consideration, exact metric threshold, ALL
+             stated metric options and trailing figures and how each definition affects Buyer vs. Seller
+             payout economics, plus any open calculation exhibits (and what each exhibit actually defines).
+          2. Reps, Financials & Survival: audited vs. unaudited financial statements by period, IP/assignment
+             reps, and exact survival periods per category (general, IP, fundamental, covenants).
+          3. Indemnification & Insurance: exact basket amount AND whether it is tipping/first-dollar or
+             deductible; separate representation-and-warranty insurance policy limit, retention, and status
+             if documented; General Cap; escrow amount and purpose; AND every carve-out / uncapped / several
+             seller liability category (e.g., disclosed litigation schedules, fraud, fundamental reps).
+          4. Disclosed Litigation & Claims: list EACH matter separately with exact status, whether counsel
+             supplied a quantified range (copy exact dollar range!), whether it is unquantified (NEVER lump
+             a quantified matter together with an unquantified matter!), and which indemnity bucket/cap/carve-out
+             and trigger conditions apply to it verbatim.
+          5. Conditions Precedent & Outside Date: list each closing condition separately and copy any stated outside or termination date with its trigger; distinguish consents that are closing conditions from consents that are only expected, and record whether any materiality backstop or termination fee applies.
+          6. Covenants: interim operating covenants (ordinary course, dollar caps on debt/capex, material-contract
+             consents, compensation/merit caps, notice/access), restrictive covenants (non-compete duration &
+             geography, employee/customer non-solicits), and post-closing / TSA terms.
+          7. Dispute Resolution & Open Items: governing law, arbitration forum/city, and expressly open terms.
+        - If the diligence report omits or contradicts a term expressly stated in the pinned original,
+          record the pinned original's exact verified term (and note the discrepancy so downstream drafters
+          rely on the verified original). Keep legal assessments distinct from documented terms.
+        - Include a `## Verified verbatim quotes` list at the end of your drafting context with 6–10 short,
+          exact contiguous single-line quotes copied character-for-character from the pinned original (with
+          exact pinned path and section) covering the top risks, so the final memo's checklist evidence is
+          100% verbatim. Keep all paraphrases unquoted.
         Transaction: {params.transaction}
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-      json: { type: string, minLength: 1, maxLength: 7200, pattern: '\S' }
+      json: { type: string, minLength: 1, maxLength: 16000, pattern: '\S' }
       as: record
 
     - kind: parallel
@@ -79,15 +106,15 @@ flow:
                 task: |-
                   Section result: Representations and Warranties
                   Deal Memo handoff: section {params.run_id}
-                  Start with `## Representations and Warranties`. Give only the material findings and recommended actions for this section.
+                  Start with `## Representations and Warranties`. Give only the material findings, documented terms, and buyer-side recommended actions for this section.
                   Transaction: {params.transaction}
-                  Cover the reps the buyer should require given the diligence findings, the ones the record shows the seller cannot give, and survival periods.
+                  Cover exact documented financial statement audit status by period, key reps (IP/assignment, litigation, customer contracts), exact survival periods per category from the drafting context, contingent-consideration/earnout metric representations (evaluating objectively how each documented metric definition shifts payout risk between Buyer and Seller), and concrete buyer-side fallback clause recommendations and document requests. Never claim a term is silent without checking the drafting context first.
 
                   DRAFTING CONTEXT (the only source you may cite):
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 4200, pattern: '^## Representations and Warranties\r?\n\s*\S' }
+                json: { type: string, maxLength: 7500, pattern: '^## Representations and Warranties\r?\n\s*\S' }
               indemnity:
                 kind: agent
                 profile: deal-memo-drafter
@@ -97,12 +124,14 @@ flow:
                 task: |-
                   Section result: Indemnification
                   Deal Memo handoff: section {params.run_id}
-                  Start with `## Indemnification`. Give only the material findings and recommended actions for this section.
+                  Start with `## Indemnification`. Give only the material findings, documented terms, and buyer-side recommended actions for this section.
                   Transaction: {params.transaction}
-                  Explain the documented scope, caps, baskets, escrow or holdback, and material
-                  exposure that may warrant a specific indemnity. State which mechanics are open.
+                  Explain the exact documented scope, General Cap, basket (exact dollar amount AND whether tipping/first-dollar or deductible), separate insurance policy limit and retention if documented, escrow amount/purpose, AND every uncapped or special carve-out (including disclosed litigation schedules / several seller liability).
+                  Indemnity direction: state who indemnifies whom for each bucket exactly as documented, and describe the represented party's practical exposure (for example, collection risk where liability is several rather than joint) without inverting the obligation. Preserve documented trigger conditions verbatim.
+                  Keep each disclosed claim distinct, separating any quantified estimate from any unquantified exposure.
+                  Provide buyer-side remediation (`Recommendation:` / `Proposed fallback language:`) tied to documented gaps, such as a special indemnity, escrow or holdback, a clarified interaction between insurance, escrow and indemnities, and specific document requests.
                   The basket and insurance retention are separate. Treat a basket as deductible or
-                  first-dollar only if the record specifies its treatment. Describe the retention
+                  first-dollar only as expressly documented. Describe the retention
                   as its own policy term. State policy coverage, exclusions, any cap exception, and any link
                   between litigation and escrow only when expressly documented.
 
@@ -110,7 +139,7 @@ flow:
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 4200, pattern: '^## Indemnification\r?\n\s*\S' }
+                json: { type: string, maxLength: 7500, pattern: '^## Indemnification\r?\n\s*\S' }
               schedules:
                 kind: agent
                 profile: deal-memo-drafter
@@ -128,7 +157,7 @@ flow:
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 4200, pattern: '^## Disclosure Schedules\r?\n\s*\S' }
+                json: { type: string, maxLength: 7500, pattern: '^## Disclosure Schedules\r?\n\s*\S' }
               conditions:
                 kind: agent
                 profile: deal-memo-drafter
@@ -138,15 +167,17 @@ flow:
                 task: |-
                   Section result: Conditions Precedent
                   Deal Memo handoff: section {params.run_id}
-                  Start with `## Conditions Precedent`. Give only the material findings and recommended actions for this section.
+                  Start with `## Conditions Precedent`. Give only the material findings, documented terms, and buyer-side recommended actions for this section.
                   Transaction: {params.transaction}
-                  Cover closing conditions, consents and approvals the findings require (change of control, assignment, regulatory), and what must be cleared pre-signing.
+                  Cover each documented closing condition (regulatory approvals and their timing relative to any outside date, required third-party consents, and other conditions). Distinguish conditions from covenants and from consents that are only expected, and describe any termination-fee direction exactly as documented, or state that none is documented.
+                  Where contingent consideration depends on an undefined or ambiguous metric, compare each documented candidate definition against the represented party's economic interest and recommend an unambiguous definition; state accurately where the record says the definition will be settled.
+                  Propose buyer-side mechanics (`Recommendation:` / `Proposed fallback language:`) for gaps the record shows, such as consent thresholds, outside-date extensions, unambiguous metric definitions, and specific document requests.
 
                   DRAFTING CONTEXT (the only source you may cite):
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 4200, pattern: '^## Conditions Precedent\r?\n\s*\S' }
+                json: { type: string, maxLength: 7500, pattern: '^## Conditions Precedent\r?\n\s*\S' }
               covenants:
                 kind: agent
                 profile: deal-memo-drafter
@@ -156,35 +187,52 @@ flow:
                 task: |-
                   Section result: Covenants
                   Deal Memo handoff: section {params.run_id}
-                  Start with `## Covenants`. Give only the material findings and recommended actions for this section.
+                  Start with `## Covenants`. Give only the material findings, documented terms, and buyer-side recommended actions for this section.
                   Transaction: {params.transaction}
-                  Cover interim operating covenants, non-competes and non-solicits, and post-closing covenants the findings justify.
+                  Accurately summarize each documented interim operating covenant (ordinary course, dollar thresholds, consents, compensation limits, notice/access), restrictive covenant (duration, geography, non-solicits), post-closing covenant, and dispute-resolution or governing-law term in the drafting context. Do not call a documented covenant absent. Propose buyer-side protections (`Recommendation:`) only for genuine gaps.
 
                   DRAFTING CONTEXT (the only source you may cite):
                   {record}
 
                   Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-                json: { type: string, maxLength: 4200, pattern: '^## Covenants\r?\n\s*\S' }
+                json: { type: string, maxLength: 7500, pattern: '^## Covenants\r?\n\s*\S' }
       as: drafts
 
     - kind: agent
       profile: deal-memo-synthesizer
+      thinking: medium
       tools: []
       label: synthesis
       task: |-
         Deal Memo handoff: synthesis {params.run_id}
-        Assemble the deal memo in at most 11,000 characters. Preserve the exact wording of any
-        excerpts copied from the drafting context; keep paraphrases unquoted.
+        Assemble the partner-ready deal memo in at most 20,000 characters (hard ceiling 24,000). Preserve
+        exact verbatim quotes from the drafting context (character-for-character, no "..." ellipses); keep
+        all paraphrases, analytical prose, and proposed fallback clauses unquoted (NEVER put proposed
+        clauses or your own summary sentences in double quotation marks `""` — put `Proposed fallback language:`
+        in a ` ```text ` code block or plain unquoted prose).
+        MANDATORY BUYER-SIDE ACCURACY AUDIT (audit EVERY section draft against DRAFTING CONTEXT):
+        1. **Contingent-consideration alignment:** Where payout depends on an open or contested metric, check that the recommended definition serves the represented party, pairing an opening position with realistic fallbacks.
+        2. **Indemnity accuracy:** Confirm each indemnity bucket names the correct obligor and beneficiary, preserves documented triggers verbatim, and keeps quantified claims separate from unquantified exposure.
+        3. **Closed-record precision:** Do not call a term absent when the drafting context states it. Distinguish closing conditions, covenants and expected consents; describe fee direction exactly as documented; distinguish what a party will represent from what it has delivered; attribute no motive or pressure the record does not state; and confirm every `[R-n]` citation supports the sentence that cites it.
+        Include:
+        - `## Executive summary`: concise, client-ready partner brief (2 short paragraphs + 3–5 prioritized
+          top risks with exact verified figures and Buyer recommendation — zero boilerplate).
+        - `## Negotiation strategy and prioritization`: leverage grounded only in documented terms, a recommended negotiation sequence, must-haves vs. fallbacks vs. tradeable concessions, and timing risk between required approvals and any outside date (marked `[VERIFY]` where external law governs).
+        - All five assembled sections (`## Representations and Warranties`, `## Indemnification`,
+          `## Disclosure Schedules`, `## Conditions Precedent`, `## Covenants`) with concrete
+          `Recommendation:` / `Proposed fallback language:` terms (in ` ```text ` blocks or plain unquoted prose)
+          and specific document requests for the gaps the record leaves open.
+        - A deduplicated `## References` list using clean short index entries (`[R-n] <source-path> §<section> — <short topic label>`, NEVER long `...`-ellipsed pseudo-quotes!) PLUS a separate `## Verified verbatim quotes` block preserving the exact contiguous single-line quotes from DRAFTING CONTEXT so the finalizer can copy them verbatim into checklist `Evidence:` lines.
         Transaction: {params.transaction}
 
-        DRAFTING CONTEXT (the valid citation ids are listed here):
+        DRAFTING CONTEXT (the valid citation ids, verified facts, and verbatim quotes are listed here):
         {record}
 
         SECTION DRAFTS:
         {drafts}
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-      json: { type: string, minLength: 1, maxLength: 13000, pattern: '\S' }
+      json: { type: string, minLength: 1, maxLength: 24000, pattern: '\S' }
       as: memo
 
     # A saved workflow typed in Pi has no app run id and therefore nobody who can answer
@@ -218,6 +266,7 @@ flow:
 
     - kind: agent
       profile: deal-memo-finalizer
+      thinking: off
       tools: []
       label: report
       task: |-
@@ -226,12 +275,13 @@ flow:
 
         The first line must be exactly:
         # Deal memo - [transaction name]
-        Keep the memo's sections, then append: ## Attorney review focus, ## References, ## Change log,
+        Keep the memo's sections (including ## Executive summary, ## Negotiation strategy and prioritization,
+        and the five core deal sections), then append: ## Attorney review focus, ## References, ## Change log,
         ## Limitations.
 
         Under ## Attorney review focus start each task with `- [ ] HIGH —`, `- [ ] MEDIUM —`, or `- [ ] LOW —`. Every
         unresolved deal-breaker is HIGH, every citation the synthesis could not validate is HIGH, open
-        items are MEDIUM. Prefer 4-8 items.
+        items are MEDIUM. Prefer 5-8 items; lead with HIGH deal-breakers.
         Directly below each item add two spaces then Evidence: `path` — "exact quotation".
         Use the project-relative path of the original room document and a single verbatim excerpt
         that supports the finding: at least three whole words copied character for character from
@@ -239,9 +289,17 @@ flow:
         or number, and stating every period and rate the item states. If the original or a
         supporting quotation is unavailable, use
         `  Evidence: unavailable`. The mechanically attached room excerpts are context only.
-        Keep the complete final memo under 2,700 words and at most 13,000 characters. Copy quoted
-        excerpts verbatim from MEMO. Do not add facts or deal terms absent from MEMO; proposals must
-        be clearly labelled as recommendations.
+        CRITICAL QUOTE RULE: NEVER quote your own analytical prose, summary sentences, or proposed fallback
+        clauses in `Evidence:` lines or in double quotation marks `""` anywhere in the memo — copy ONLY
+        verbatim source lines from MEMO's verified quotes (or write `  Evidence: unavailable`), and put any
+        `Proposed fallback language:` in a ` ```text ` code block or plain unquoted text. If submission is
+        rejected by the grounding check, fix the exact flagged quote(s) and call pi_agents_submit_result again.
+        Deduplicate ## References using clean short index entries (`[R-n] <source-path> §<section> — <short topic>`) — NEVER put long `...`-ellipsed pseudo-quotes in ## References, and verify every `[R-n]` matches the exact finding! Supply exact verbatim single-line `Evidence:` quotes copied character-for-character from MEMO's verified verbatim quotes for EVERY checklist item (avoid `Evidence: unavailable` whenever a verified source quote exists in MEMO). Under ## Change log, record only substantive partner revisions (or state "Approved without substantive revisions"). Do not write blanket assurances like "Quotes are drawn verbatim from the supplied MEMO".
+        Keep the complete final memo concise (under 2,500 words and at most 23,000 characters so
+        mechanically attached excerpts fit cleanly within 26,000 characters). Copy quoted excerpts verbatim
+        from MEMO. Do not add facts or deal terms absent from MEMO; proposals must be clearly labelled as
+        `Recommendation:` or `Proposed fallback language:`.
+        FINAL SELF-AUDIT: Verify that no recommendation is economically adverse to the represented party, every indemnity obligation names the correct obligor, no fact or motive appears that MEMO does not support, and every condition, covenant and fee is described as documented.
 
         PARTNER DECISION:
         {gate}
@@ -250,7 +308,7 @@ flow:
         {memo}
 
         Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
-      json: { type: string, maxLength: 15000, pattern: '^# Deal memo - [^\r\n]+\r?\n\s*\S' }
+      json: { type: string, maxLength: 26000, pattern: '^# Deal memo - [^\r\n]+\r?\n\s*\S' }
       as: draft
 
     # Quality guards (see the orchestrator-guards block in doc): Clef checks the finished report,

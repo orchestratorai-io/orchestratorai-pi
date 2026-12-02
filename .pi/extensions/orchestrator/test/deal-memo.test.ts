@@ -19,7 +19,7 @@ const [intake, sections, synthesis, review, finalizer, guards, exportStep] = wor
 
 test("Deal Memo uses a bounded source-backed handoff and requires all five sections", () => {
   assert.match(intake.task, /^Deal Memo handoff: intake \{params.run_id\}\n/);
-  assert.equal(intake.json.maxLength, 7200);
+  assert.equal(intake.json.maxLength, 16000);
   assert.deepEqual(intake.tools, []);
   assert.equal(sections.onError, "fail");
   assert.equal(sections.concurrency, 2);
@@ -30,7 +30,7 @@ test("Deal Memo uses a bounded source-backed handoff and requires all five secti
     assert.deepEqual(section.tools, []);
     assert.match(section.task, /\{record\}/);
     assert.doesNotMatch(section.task, /\{params.target\}/);
-    assert.equal(section.json.maxLength, 4200);
+    assert.equal(section.json.maxLength, 7500);
     const heading = /Start with `(## [^\x60]+)`/.exec(section.task)?.[1];
     assert.ok(heading, section.label);
     const pattern = new RegExp(section.json.pattern);
@@ -62,7 +62,7 @@ test("Conditions Precedent prose uses the native submission tool only after stru
     "Here is the requested section.",
     "## Conditions Precedent\n  ",
     complete + "\n## Covenants\nExtra section.",
-    complete + "x".repeat(4200),
+    complete + "x".repeat(7500),
   ]) assert.equal(sectionResult(invalid, heading), undefined);
 });
 
@@ -109,7 +109,7 @@ test("both diligence report headers replace excerpts using the journaled session
     assert.doesNotMatch(result, /Draft placeholder|Unrelated synthetic excerpt/);
     assert.match(submit("unassociated-session").result, /Source gap/);
     assert.doesNotMatch(submit("unassociated-session").result, /excerpt\.\s*$/);
-    assert.equal(submit("report-session", "x".repeat(14950)).outcome.block, true);
+    assert.equal(submit("report-session", "x".repeat(25950)).outcome.block, true);
   }
   start("Diligence boundary: synthesis\n" + declaration);
   assert.equal(submit("report-session").result, draft);
@@ -192,7 +192,7 @@ test("Deal Memo binds the selected input to one completed export, including acro
   start("Deal Memo handoff: synthesis memo-a");
   start(RESULT_RECOVERY_PROMPT);
   assert.match(submit("# Memo").result, /> First excerpt/);
-  assert.equal(submit("x".repeat(13000)).outcome.block, true);
+  assert.equal(submit("x".repeat(24000)).outcome.block, true);
   start("Unrelated follow-up");
   assert.equal(submit("# Memo").result, "# Memo");
 
