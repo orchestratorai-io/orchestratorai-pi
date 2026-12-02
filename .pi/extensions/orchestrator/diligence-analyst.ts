@@ -20,7 +20,7 @@ type EvidenceInput = string | { selectionId: string };
 const GATE_TITLE = "Gate 1 - review document classifications and findings";
 const STAGE_HEADER = "Diligence boundary:";
 
-type Stage = "inventory" | "inventory v2" | "analyst" | "review" | "synthesis" | "report" | "invalid";
+type Stage = "inventory" | "inventory v2" | "analyst" | "review" | "synthesis" | "draft-report" | "report" | "invalid";
 const HEADER_ERROR = "Invalid diligence stage header. Restart with the saved workflow.";
 const ANALYST_KEYS = ["source", "status", "parties", "findings", "missingMaterials", "unsupported"] as const;
 
@@ -144,7 +144,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
     const header = prompt.split(/\r?\n/u, 1)[0];
     if (!header.startsWith(STAGE_HEADER) && !header.startsWith("Diligence analyst source:")) return;
     stage = "invalid";
-    const match = /^Diligence boundary: (inventory(?: v2)?|review|synthesis|report|analyst (0|[1-9][0-9]{0,2}))$/u.exec(header);
+    const match = /^Diligence boundary: (inventory(?: v2)?|review|synthesis|draft-report|report|analyst (0|[1-9][0-9]{0,2}))$/u.exec(header);
     if (!match || match[0] !== header) throw new Error(HEADER_ERROR);
     stage = match[2] === undefined ? match[1] as Stage : "analyst";
     const run = runContext(ctx, openStore(ctx.cwd));
@@ -157,7 +157,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
         display: false,
       } };
     }
-    if (stage === "report") {
+    if (stage === "draft-report" || stage === "report") {
       handoff = JSON.stringify(run.inventory().coverage);
       return { message: {
         customType: "orchestrator:diligence-coverage",
@@ -305,7 +305,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
         if (!gateResult || event.input.result !== gateResult) throw new Error("Submit the native attorney review decision verbatim.");
       } else if (stage === "synthesis") {
         if (!handoff || runContext(ctx, openStore(ctx.cwd)).handoff() !== handoff) throw new Error(PIN_ERROR);
-      } else if (stage === "report") {
+      } else if (stage === "draft-report" || stage === "report") {
         if (!handoff || JSON.stringify(runContext(ctx, openStore(ctx.cwd)).inventory().coverage) !== handoff) throw new Error(PIN_ERROR);
       } else {
         const { source, budget } = samePin(ctx);

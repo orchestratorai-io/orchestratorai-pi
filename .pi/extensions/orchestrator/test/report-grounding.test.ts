@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { extractAnalystJson } from "../diligence-analyst.ts";
 import { resultProblem } from "../diligence-boundary.ts";
-import { closestSourceLine, registerReportGrounding, sanitizeUnverifiedQuotes, validateReportGrounding } from "../report-grounding.ts";
+import { buildVerifiedDiligenceQuotes, closestSourceLine, registerReportGrounding, sanitizeUnverifiedQuotes, validateReportGrounding } from "../report-grounding.ts";
 import { createSourceManifest } from "../follow-up-sources.ts";
 import { RunStore } from "../store.ts";
 import { RESULT_RECOVERY_PROMPT } from "../submission-recovery.ts";
@@ -356,4 +356,58 @@ test("closestSourceLine extracts verbatim sentences from long paragraphs (>350 c
     matched,
     "Section 8.2 states that closing must occur before the date that is six months following execution of the definitive agreement (the \"Outside Date\").",
   );
+});
+
+test("buildVerifiedDiligenceQuotes surfaces unexpected errors cleanly instead of swallowing them silently, and injects pinned source text on report stage", (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-report-quotes-err-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(path.join(cwd, "room"));
+  writeFileSync(path.join(cwd, "room", "01-agreement.md"), sampleDoc.text);
+  const db = new RunStore(cwd);
+  t.after(() => db.close());
+  db.createRun({ id: "dd-corrupt", workflow: "due-diligence", title: "DD", params: { target: "room" } });
+  db.appendEvent({ runId: "dd-corrupt", type: "node_session", summary: "Report", detail: "corrupt-session" });
+  db.appendEvent({
+    runId: "dd-corrupt",
+    type: "node_completed",
+    label: "analyse",
+    outputName: "findings",
+    summary: "Corrupt findings",
+    detail: "{not valid json",
+  });
+
+  const warnings: string[] = [];
+  const corruptOut = buildVerifiedDiligenceQuotes(
+    { cwd, sessionManager: { getSessionFile: () => "corrupt-session", getSessionDir: () => cwd } } as any,
+    () => db,
+    { onWarning: (msg) => warnings.push(msg) },
+  );
+  assert.equal(corruptOut, undefined);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Failed to build verified diligence quote\/source context:/);
+
+  const storeWarnings: string[] = [];
+  const storeErrOut = buildVerifiedDiligenceQuotes(
+    { cwd, sessionManager: { getSessionFile: () => "corrupt-session", getSessionDir: () => cwd } } as any,
+    () => { throw new Error("SQLITE_IOERR"); },
+    { onWarning: (msg) => storeWarnings.push(msg) },
+  );
+  assert.equal(storeErrOut, undefined);
+  assert.equal(storeWarnings.length, 1);
+  assert.match(storeWarnings[0], /SQLITE_IOERR/);
+
+  // On due-diligence `report` (surgical claim-verification stage), full pinned source text is included alongside verified quotes.
+  db.createRun({ id: "dd-ok", workflow: "due-diligence", title: "DD OK", params: { target: "room" } });
+  db.appendEvent({ runId: "dd-ok", type: "node_session", summary: "Report", detail: "ok-session" });
+  const handlers = new Map<string, Function>();
+  registerReportGrounding({ on: (event: string, fn: Function) => handlers.set(event, fn) } as any, () => db, {
+    onWarning: (msg) => warnings.push(msg),
+  });
+  const injected = handlers.get("before_agent_start")!(
+    { prompt: "Diligence boundary: report\nVerify draft." },
+    { cwd, sessionManager: { getSessionFile: () => "ok-session", getSessionDir: () => cwd } },
+  );
+  assert.equal(injected?.message?.customType, "orchestrator:diligence-verified-quotes");
+  assert.match(injected?.message?.content ?? "", /Pinned source document text for surgical claim verification/);
+  assert.match(injected?.message?.content ?? "", /Liability is capped at three months of fees paid under the applicable order\./);
 });

@@ -15,7 +15,7 @@ import { RunStore } from "../store.ts";
 import { RESULT_RECOVERY_PROMPT } from "../submission-recovery.ts";
 
 const workflow = parse(readFileSync(new URL("../../../workflows/deal-memo.yaml", import.meta.url), "utf8"));
-const [intake, sections, synthesis, review, finalizer, guards, exportStep] = workflow.flow.steps;
+const [intake, sections, synthesis, review, finalizer, verifier, guards, exportStep] = workflow.flow.steps;
 
 test("Deal Memo uses a bounded source-backed handoff and requires all five sections", () => {
   assert.match(intake.task, /^Deal Memo handoff: intake \{params.run_id\}\n/);
@@ -46,7 +46,12 @@ test("Deal Memo reviews the synthesis before finalization and guards the origina
   assert.equal(review.else.profile, "attorney-gate");
   assert.match(review.else.task, /attorney_review[\s\S]+\{memo\}/);
   assert.match(finalizer.task, /\{gate\}[\s\S]+\{memo\}/);
-  const finalPattern = new RegExp(finalizer.json.pattern);
+  assert.equal(finalizer.label, "draft-report");
+  assert.equal(verifier.label, "report");
+  assert.equal(verifier.profile, "legal-claim-verifier");
+  assert.match(verifier.task, /^Deal Memo handoff: report \{params\.run_id\}\n/);
+  assert.match(verifier.task, /\{pre_draft\}/);
+  const finalPattern = new RegExp(verifier.json.pattern);
   assert.match("# Deal memo - Synthetic acquisition\n\n## Indemnification", finalPattern);
   assert.doesNotMatch("# Deal memo - Synthetic acquisition\n\n", finalPattern);
   assert.match(guards.task, /report_guard/);

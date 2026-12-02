@@ -5,7 +5,7 @@ import { attachPassages, sourcePassages } from "./source-passages.ts";
 import type { RunStore } from "./store.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
-type Stage = "intake" | "section" | "synthesis" | "review" | "report" | "guards";
+type Stage = "intake" | "section" | "synthesis" | "review" | "draft" | "report" | "guards";
 const RESULT_TOOL = "pi_agents_submit_result";
 const MAX_INTAKE_EVIDENCE_BYTES = 32 * 1024;
 
@@ -32,14 +32,14 @@ export function registerDealMemoHandoff(pi: ExtensionAPI, openStore: (cwd: strin
   pi.on("session_shutdown", () => { task = rejection = undefined; });
   pi.on("before_agent_start", ({ prompt }, ctx) => {
     if (prompt !== RESULT_RECOVERY_PROMPT) {
-      const match = /^(?:Section result: [^\r\n]+\r?\n)?Deal Memo handoff: (intake|section|synthesis|review|report|guards) ([^\r\n]*)/.exec(prompt);
+      const match = /^(?:Section result: [^\r\n]+\r?\n)?Deal Memo handoff: (intake|section|synthesis|review|draft|report|guards) ([^\r\n]*)/.exec(prompt);
       task = match ? { stage: match[1] as Stage, runId: match[2] } : undefined;
       rejection = undefined;
     }
     if (!task) return;
     try {
       const { db, source, parent } = checked(ctx, task);
-      if (prompt !== RESULT_RECOVERY_PROMPT && (task.stage === "intake" || task.stage === "synthesis" || task.stage === "report")) {
+      if (prompt !== RESULT_RECOVERY_PROMPT && (task.stage === "intake" || task.stage === "synthesis" || task.stage === "draft" || task.stage === "report")) {
         const sources = parent ? db.diligenceSourceContext(parent).filter(
           ({ reason }) => reason !== "hidden entry or folder README",
         ) : [];

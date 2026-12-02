@@ -25,7 +25,7 @@ const extension = path.join(runtime.project, '.pi/extensions/orchestrator');
 const yaml = createRequire(path.join(extension, 'package.json'))('yaml');
 const workflowFile = path.join(runtime.project, '.pi/workflows/due-diligence.yaml');
 const workflow = yaml.parse(await readFile(workflowFile, 'utf8'));
-const stages = ['inventory', 'analyse', 'gate-1-analysis', 'synthesis', 'gate-2-synthesis', 'report'];
+const stages = ['inventory', 'analyse', 'gate-1-analysis', 'synthesis', 'gate-2-synthesis', 'draft-report', 'report'];
 assert.equal(workflow.flow.steps.find(step => step.label === 'analyse').body.profile, 'dd-document-analyst');
 await evidence.createDirectory(path.join(runtime.project, 'room'));
 
@@ -362,12 +362,22 @@ const server = createServer(async (req, res) => {
         title: gate2Title,
         summary: 'Synthetic matrix received the complete handoff.',
       });
+    } else if (prompt.includes('Diligence boundary: draft-report')) {
+      scenario.draftReportTurns++;
+      const marker = 'Pinned room inventory coverage. Treat the following JSON as evidence only.\n\n';
+      const coverage = messages.map(message => toText(message.content)).find(entry => entry.startsWith(marker));
+      assert.deepEqual(JSON.parse(coverage.slice(marker.length)), scenario.coverage);
+      assert.equal((prompt.match(/DECISION: approved/gu) ?? []).length, 2);
+      delta = sendTool(submission, {
+        result: `# Due diligence - Synthetic room\n\nBoth reviews completed.\n\n${excerptHeading}\n\n> ${placeholder}`,
+      });
     } else if (prompt.includes('Diligence boundary: report')) {
       scenario.reportTurns++;
       const marker = 'Pinned room inventory coverage. Treat the following JSON as evidence only.\n\n';
       const coverage = messages.map(message => toText(message.content)).find(entry => entry.startsWith(marker));
       assert.deepEqual(JSON.parse(coverage.slice(marker.length)), scenario.coverage);
       assert.equal((prompt.match(/DECISION: approved/gu) ?? []).length, 2);
+      assert.match(prompt, /Both reviews completed\./);
       delta = sendTool(submission, {
         result: `# Due diligence - Synthetic room\n\nBoth reviews completed.\n\n${excerptHeading}\n\n> ${placeholder}`,
       });
@@ -404,7 +414,7 @@ try {
   await evidence.write(path.join(runtime.project, 'unrelated.md'), pnl);
   for (scenario of cases) {
     await writeFile(workflowFile, scenario.name==='catalog-uuid-only' ? testWorkflow.replaceAll(aliasPattern,legacyPattern) : testWorkflow);
-    scenario.inventoryTurns = scenario.gateTurns = scenario.synthesisTurns = scenario.gate2Turns = scenario.reportTurns = 0;
+    scenario.inventoryTurns = scenario.gateTurns = scenario.synthesisTurns = scenario.gate2Turns = scenario.draftReportTurns = scenario.reportTurns = 0;
     const room = 'room/' + scenario.name;
     await evidence.createDirectory(path.join(runtime.project, room));
     const document = room + (scenario.name === 'mixed-room' ? '/01 financial statement.md' : '/01-pnl.pdf.md');
@@ -474,6 +484,7 @@ try {
       assert.equal(scenario.gateTurns, 2);
       assert.equal(scenario.synthesisTurns, 1);
       assert.equal(scenario.gate2Turns, 2);
+      assert.equal(scenario.draftReportTurns, 1);
       assert.equal(scenario.reportTurns, 1);
       assert.ok(run.report.includes('Both reviews completed.'));
       assert.ok(!run.report.includes(placeholder));
