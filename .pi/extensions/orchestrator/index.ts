@@ -51,6 +51,7 @@ import { registerRequiredSource } from "./require-source.ts";
 import { runFollowUp } from "./follow-up.ts";
 import { registerDiligenceEvidence } from "./diligence-evidence.ts";
 import { diligenceEvidenceRecord, registerDiligenceAnalyst } from "./diligence-analyst.ts";
+import { registerReportGrounding } from "./report-grounding.ts";
 
 const CALLER = "orchestratorai";
 const REPLY_TYPE = "orchestrator:reply";
@@ -163,6 +164,7 @@ export default function orchestrator(pi: any) {
     });
     registerDiligenceEvidence(pi, (ctx) => diligenceEvidenceRecord(ctx, openStore(ctx.cwd)));
     registerDealMemoResult(pi, (session) => rt.store?.recordAdaptedSubmission(session));
+    registerReportGrounding(pi, openStore);
     registerSourcePassages(pi, openStore);
     registerDealMemoHandoff(pi, openStore);
   }

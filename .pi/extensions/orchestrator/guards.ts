@@ -417,8 +417,8 @@ function entries(text: string): string[] {
 
 /**
  * Does the text refer to this document: by file name or stem, by its full title, or by an entry
- * that carries most of the title's distinctive words (a digest writes "Meridian Analytics v. Corvid
- * Labs (Ninth Circuit)" for the file titled "Ruling - Meridian Analytics v. Corvid Labs (9th Cir.)").
+ * that carries most of the title's distinctive words (a digest writes "Alpha Example v. Beta Example
+ * (Ninth Circuit)" for the file titled "Ruling - Alpha Example v. Beta Example (9th Cir.)").
  */
 export function mentions(text: string, d: Doc): boolean {
   const hay = text.toLowerCase().replace(/[-_]+/g, " ");

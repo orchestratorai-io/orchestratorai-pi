@@ -22,6 +22,29 @@ const STAGE_HEADER = "Diligence boundary:";
 
 type Stage = "inventory" | "inventory v2" | "analyst" | "review" | "synthesis" | "report" | "invalid";
 const HEADER_ERROR = "Invalid diligence stage header. Restart with the saved workflow.";
+const ANALYST_KEYS = ["source", "status", "parties", "findings", "missingMaterials", "unsupported"] as const;
+
+/** Extract a complete AnalystResult JSON object printed in assistant prose (e.g., a ```json block) so native tool validation still runs. */
+export function extractAnalystJson(raw: string): Record<string, unknown> | undefined {
+  const candidates: string[] = [];
+  for (const match of raw.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/gi)) {
+    candidates.push(match[1].trim());
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) candidates.push(trimmed);
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    try {
+      const parsed = JSON.parse(candidates[i]);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      const obj = (parsed as Record<string, unknown>).result && typeof (parsed as Record<string, unknown>).result === "object" && !Array.isArray((parsed as Record<string, unknown>).result)
+        ? (parsed as Record<string, unknown>).result as Record<string, unknown>
+        : parsed as Record<string, unknown>;
+      if (ANALYST_KEYS.every((k) => Object.hasOwn(obj, k))) return obj;
+    } catch {
+      // Try earlier block.
+    }
+  }
+}
 
 function runContext(ctx: ExtensionContext, db: RunStore) {
   const session = ctx.sessionManager.getSessionFile();
@@ -173,6 +196,26 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
     return { message: { customType: "orchestrator:diligence-analyst-source", content, display: false } };
   });
 
+  pi.on("message_end", ({ message }) => {
+    if (stage !== "analyst" || message.role !== "assistant" || message.stopReason !== "stop") return;
+    const parts = Array.isArray(message.content) ? message.content : [];
+    if (!parts.length || parts.some((part: { type: string }) => part.type !== "text" && part.type !== "thinking")) return;
+    if (!pi.getActiveTools().includes(RESULT_TOOL)) return;
+    const raw = parts
+      .filter((part: { type: string }) => part.type === "text")
+      .map((part: { text?: string }) => part.text ?? "")
+      .join("");
+    const parsed = extractAnalystJson(raw);
+    if (!parsed) return;
+    return {
+      message: {
+        ...message,
+        stopReason: "toolUse",
+        content: [{ type: "toolCall", id: `call_${randomUUID()}`, name: RESULT_TOOL, arguments: { result: parsed } }],
+      },
+    };
+  });
+
   pi.on("context_with_system", ({ messages }) => {
     if (stage !== "analyst") return;
     const shortIds = new Map([...quoteAliases].map(([alias, canonical]) => [canonical, alias]));
@@ -269,19 +312,19 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
         if (source.state === "searched" && !pages.length) throw new Error("Read the pinned source before submitting.");
         // Pi validates the tool schema before invoking this hook.
         const submitted = event.input.result as AnalystResult<EvidenceInput>;
-        const resolve = (kind: SelectionKind, value: EvidenceInput) => {
+        const resolve = (kind: SelectionKind, value: EvidenceInput, field: string) => {
           if (typeof value === "string") return value;
           const selection = selections.get(quoteAliases.get(value.selectionId) ?? value.selectionId);
           if (!selection || selection.kind !== kind) {
-            throw new Error("Use a verified selection ID of the right kind from this analyst, or record the unresolved evidence in unsupported.");
+            throw new Error(`Use a verified selection ID of the right kind from this analyst, or record the unresolved evidence in unsupported. Invalid ${kind} selectionId "${value.selectionId}" in ${field}; fix it and call pi_agents_submit_result again.`);
           }
           return selection.text;
         };
         const result: AnalystResult = {
           ...submitted,
-          parties: submitted.parties.map(party => ({ ...party, name: resolve("party", party.name) })),
-          findings: submitted.findings.map(finding => ({ ...finding, quote: resolve("quote", finding.quote) })),
-          missingMaterials: submitted.missingMaterials.map(material => ({ ...material, quote: resolve("quote", material.quote) })),
+          parties: submitted.parties.map((party, i) => ({ ...party, name: resolve("party", party.name, `parties[${i}].name`) })),
+          findings: submitted.findings.map((finding, i) => ({ ...finding, quote: resolve("quote", finding.quote, `findings[${i}].quote`) })),
+          missingMaterials: submitted.missingMaterials.map((material, i) => ({ ...material, quote: resolve("quote", material.quote, `missingMaterials[${i}].quote`) })),
         };
         const problem = resultProblem(result, source, budget, value => deliveredWholeWords(source.text, pages, value));
         if (problem) throw new Error(problem);

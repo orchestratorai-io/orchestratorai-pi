@@ -27,6 +27,14 @@ const CONCEPTS = [
   /\b(?:carve out|carveout|exception|exclude|shall not apply)\b/,
   /\b(?:pricing|prices|fees|rates|charges|costs)\b/,
   /\b(?:escalation|increase|indexation|adjustment|cpi)\b/,
+  /\b(?:earnout|contingent consideration|retention|arr|grr|nrr|logo)\b/,
+  /\b(?:consent|closing condition|condition precedent|material adverse|mae|walk away|veto)\b/,
+  /\b(?:escrow|holdback|basket|deductible|tipping|survival|rwi|retention)\b/,
+  /\b(?:personal data|privacy|dpa|subprocessor|sub processor|security incident|data breach|breach notice)\b/,
+  /\b(?:acceptance|deemed accepted|deliverable|change order|sow|statement of work)\b/,
+  /\b(?:non compete|noncompete|non solicit|nonsolicit|restrictive covenant|interim covenant)\b/,
+  /\b(?:governing law|arbitration|jurisdiction|venue|dispute resolution|jams|aaa)\b/,
+  /\b(?:receivable|accounts receivable|cash flow|deferred revenue|dso|projection|organic growth)\b/,
 ];
 
 type Severity = "HIGH" | "MEDIUM" | "LOW" | "INFO";

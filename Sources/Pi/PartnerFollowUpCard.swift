@@ -15,6 +15,13 @@ struct PartnerFollowUpDraft {
         return Attempt(requestID: UUID(), text: text, stage: stage)
     }
 
+    var parsedTopicCount: Int {
+        text.split(whereSeparator: \.isNewline).map { line in
+            line.replacingOccurrences(of: #"^\s*(?:[-*•]|\d+[.)])\s+"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }.count
+    }
+
     var hasValidTopics: Bool {
         let topics = text.split(whereSeparator: \.isNewline).map { line in
             line.replacingOccurrences(of: #"^\s*(?:[-*•]|\d+[.)])\s+"#, with: "", options: .regularExpression)
@@ -40,9 +47,18 @@ struct PartnerFollowUpCard: View {
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Missed something? Tell your associate what to go find.")
-                    .font(.headline)
-                Text("Enter one to five topics, one per line.")
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Missed something? Tell your associate what to go find.")
+                        .font(.headline)
+                    Spacer()
+                    let count = draft.parsedTopicCount
+                    if count > 0 {
+                        Text("\(count)/5 topic\(count == 1 ? "" : "s")")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(count > 5 ? .red : .secondary)
+                    }
+                }
+                Text("Enter one to five topics, one per line (e.g., change-of-control consents, liability cap carve-outs, subprocessor notice windows).")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 TextEditor(text: $draft.text)

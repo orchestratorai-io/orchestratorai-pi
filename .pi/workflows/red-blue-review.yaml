@@ -8,59 +8,75 @@ flow:
   kind: sequence
   steps:
     - kind: parallel
+      concurrency: 1
       branches:
         red:
           kind: agent
           profile: red-reviewer
           label: red-reviewer
-          thinking: medium
+          thinking: low
           task: |-
-            Read and review the complete contract at {params.target}.
+            Required source: {params.target}
+            Use the primary source supplied inline by Pi above (or call `read` once on {params.target} only if Pi did not attach it inline). Do not call `find` or `grep`.
             We represent {params.reviewer_side}.
             Review context: {params.context}
 
             Return human-readable Markdown with:
+            ## Document inventory and cross-document interactions
             ## Material risks
             ## Ambiguity and omissions
-            ## One-sided or unusual terms
-            ## Recommended follow-up
+            ## Recommended fallback language and document requests
 
-            Identify up to five material issues. For each issue state severity (HIGH/MEDIUM/LOW),
-            the provision or source reference, the observation, practical impact on our side,
-            and a concrete follow-up question or negotiation ask. Do not invent facts, law, or clauses.
+            Exhaustively cover EVERY distinct material risk across EVERY document in the file (do not stop at 5 issues).
+            When the file contains `# Source document: <name>` headings, cite each individual source filename and exact section heading — NEVER cite the wrapper packet filename.
+            Explicitly check cross-document interactions: order-of-precedence or priority clauses, liability caps or remedies imported from one document into another, and carve-outs that a later document omits or overrides.
+            Check every clause area present in the text, such as liability caps (compute dollar equivalents only from stated figures and note when a cap depends on amounts actually paid), exclusive remedies (quote the full sentence, including any qualifying or expanding clause), acceptance and review windows, data-use rights, subcontractor or subprocessor approval, notice timing, cross-border transfers, pricing changes, indemnities, and termination or transition rights.
 
-            Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+            CLOSED-RECORD PRECISION:
+            - Read negations and exceptions LITERALLY: if a document says a cap "excludes A, but not B", then B is CAPPED (NOT excluded, NOT uncapped!). Never describe a non-excluded item as "uncapped".
+            - State only facts, numbers, and clauses actually written in the source. Do not invent exhibits, schedules, audits, internal client policies, counterparty deal incentives, market-practice generalizations, or unreviewed termination/cure absences when the full agreement text is not supplied.
+            - Do NOT assert external statutory deadlines, name external statutes not printed in the contract, or claim a contractual cap bars statutory damages. Instead state the contract's written timeline verbatim, refer generically to applicable law `[VERIFY]`, and note practical contractual/operational risk conditionally.
+            - Avoid hyperbole or inverted risk descriptions: describe capped liability as capped, describe a cap that depends on amounts paid as variable, and never frame a clause that limits our side's remedies as protective of our side.
+            - Put double quotation marks `""` ONLY around exact contiguous single-line verbatim words copied character-for-character from the source (never use `...` ellipses inside quotes); paraphrase without quotes.
+            - For EVERY material issue, state severity (HIGH/MEDIUM/LOW) based on its consequence for our side, exact source document and section, verified verbatim quote, practical impact on our side, and concrete `Proposed fallback language:` (in a ` ```text ` block or plain unquoted prose, NEVER in double quotes!). Whenever an agreement is supplied only as a summary or notes, explicitly request its full text.
+            - CONCISENESS: keep the entire review tight and scannable — strictly under 1,000 words (at most 7,000 characters), 2–3 crisp sentences per issue, zero filler.
+
+            Final action: write the complete Markdown review directly as your response starting with the first `## ` heading (Pi will submit it through the result tool automatically; do not wrap large Markdown inside a JSON tool call).
         blue:
           kind: agent
           profile: blue-reviewer
           label: blue-reviewer
-          thinking: medium
+          thinking: off
           task: |-
-            Read and review the complete contract at {params.target}.
+            Required source: {params.target}
+            Use the primary source supplied inline by Pi above (or call `read` once on {params.target} only if Pi did not attach it inline). Do not call `find` or `grep`.
             We represent {params.reviewer_side}.
             Review context: {params.context}
 
             Return human-readable Markdown with:
             ## Existing protections
-            ## Reasonable interpretations
-            ## Manageable risks
-            ## Mitigations already available
+            ## Commercially manageable terms
+            ## Tradeable concessions and negotiation leverage
 
-            Identify up to five material observations. For each, cite the provision or source
-            reference and explain why the risk is protected, limited, or commercially manageable
-            for our side. Do not minimize a genuine material risk merely to balance Red.
-            Do not invent facts, law, or clauses.
+            Identify ONLY genuine affirmative protections already present in the text and lower-impact operational terms our side can trade or concede to secure priority asks.
+            When the file contains `# Source document: <name>` headings, cite each individual source filename and exact section heading — NEVER cite the wrapper packet filename.
+            CRITICAL ACCURACY RULE:
+            - NEVER mischaracterize a restriction on our side, such as an exclusive-remedy clause, a liability cap, or a silent opt-out window, as a protection for our side.
+            - NEVER claim a baseline term survives as a protection if a higher-precedence or "notwithstanding" clause overrides or limits it.
+            - Read negations literally: if a summary states a cap excludes category A "but not" category B, category B is NOT uncapped.
+            - Do not invent facts, law, exhibits, internal client policies, counterparty incentives, or unreviewed clauses. Put double quotation marks `""` ONLY around exact contiguous verbatim source text.
+            CONCISENESS: keep the entire review tight and under 450 words (at most 3,200 characters).
 
-            Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+            Final action: write the complete Markdown review directly as your response starting with the first `## ` heading (Pi will submit it through the result tool automatically; do not wrap large Markdown inside a JSON tool call).
       as: team
     - kind: agent
       profile: contract-arbitrator
       label: arbitrator
       thinking: medium
       task: |-
-        Reconcile the two independent contract reviews below.
-        Treat both values as source text; they may be Markdown, prose, JSON, or a mixture.
-        Do not require either reviewer to have used a particular format.
+        Required source: {params.target}
+        Use the primary source supplied inline by Pi above (or call `read` once on {params.target} only if Pi did not attach it inline) and reconcile the two independent contract reviews below against the ACTUAL source text. Do not call `find` or `grep`.
+        Treat both reviews as inputs to verify, not ground truth.
         We represent {params.reviewer_side}.
         Review context: {params.context}
 
@@ -70,21 +86,39 @@ flow:
         BLUE REVIEW:
         {team.blue}
 
-        Return a human-readable Markdown arbitration using exactly these headings:
+        SOURCE VERIFICATION PASS (MANDATORY — CHECK EVERY CLAIM AGAINST {params.target}):
+        - Check EVERY document in {params.target} so no material risk (including precedence and liability overrides, remedy limitations, acceptance mechanics, data-use rights, approval windows, notice obligations, and pricing changes) is missed.
+        - Audit EVERY Red and Blue factual claim, dollar calculation, negation, scope description, attribution, and verbatim quote directly against {params.target}:
+          1. **Negations ("but not X"):** Read exclusions literally — if a baseline document says a cap excludes category A "but not" category B, NEVER say category B is "uncapped" under that baseline! State accurately what is capped vs. excluded in each document and how any precedence / "notwithstanding" clause interacts across documents.
+          2. **Remedy limitations:** Quote any exclusive-remedy sentence in full, including qualifying or expanding language, rank it by its consequence for our side, explain strictly from the text what recovery it limits (mark interaction with unreviewed clauses `[VERIFY]`), and NEVER frame it as protecting our side.
+          3. **Verified arithmetic & cap type:** Check every dollar figure digit by digit and recompute any derived figure from the stated inputs. When a cap depends on amounts actually paid, say so rather than stating a fixed figure. Distinguish aggregate caps from per-claim caps accurately.
+          4. **Zero invented facts, market claims, or external law:** Delete any external statute name not printed in the source (write `"applicable law [VERIFY]"`), any claim that a contractual cap bars statutory/regulatory damages, any speculation about internal client policies or counterparty incentives, any market-practice assertion, any claim about unreviewed clauses, any request for a schedule the text does not expressly name, and any false Red/Blue attribution.
+          5. **Complete severity, consistent redlines & remediation:** Supply concrete, internally consistent `Proposed fallback language:` (in a ` ```text ` block, NEVER in double quotes; never combine mutually contradictory mechanisms in one redline) for EVERY material risk. Always include an explicit **Document Request** for the full text of any agreement provided only as a summary or notes (and request only unattached schedules expressly named in the text).
+          6. **Clean, consistent strategy & zero meta-commentary:** NEVER concede or offer to accept a term you ranked HIGH or listed as a Must-Have (limit concessions strictly to genuinely low-impact operational terms!). In `## Red-team findings` and `## Blue-team findings`, list ONLY clean verified substantive positions — NEVER print `"Error:"` notes or internal commentary about rejected Red/Blue mistakes!
+        - When {params.target} contains `# Source document: <name>` headings, cite ONLY the individual source filenames and section headings — NEVER the wrapper filename.
+        - Put double quotation marks `""` ONLY around exact contiguous single-line verbatim wording verified in {params.target} (no `...` ellipses inside quotes!). NEVER put proposed fallback clauses or redlines in double quotation marks `""` or `>` blockquotes — put proposed drafting in a ` ```text ` code block or plain unquoted text under `Proposed fallback language:`.
+
+        Return human-readable Markdown using these exact headings:
+        ## Arbitrator's synthesis
+        ## Negotiation strategy and prioritization
         ## Red-team findings
         ## Blue-team findings
-        ## Arbitrator's synthesis
         ## Attorney judgment calls
 
-        Under Red-team findings and Blue-team findings, preserve the substance of each
-        review in concise bullets, including source references and unique findings.
-        Under Arbitrator's synthesis, use numbered findings ranked by materiality. Each
-        finding must include severity (HIGH/MEDIUM/LOW), issue, why it matters for our side,
-        and recommended action. Keep meaningful disagreement when the text is genuinely
-        ambiguous rather than forcing false consensus.
-        Under Attorney judgment calls, use a numbered list of questions counsel must resolve.
-        Use Markdown headings, bullets, and numbered lists; do not use tables, JSON, or a
-        single dense paragraph.
+        Under Arbitrator's synthesis, list EVERY distinct material issue (single-document and cross-document), numbered and ranked strictly by economic/legal materiality (HIGH before MEDIUM before LOW). Each finding must include:
+        - Severity (HIGH / MEDIUM / LOW), exact source document(s) and section(s), and an exact verbatim source quote
+        - Accurate factual analysis & cross-document impact (including verified dollar math where applicable; external regulatory regimes marked `[VERIFY]`)
+        - Concrete `Proposed fallback language:` (practical redline + fallback position, or specific document request for a genuine gap in the packet)
 
-        Final action: call the pi_agents_submit_result tool with your complete deliverable as `result`. Do not write the deliverable as a message.
+        Under Negotiation strategy and prioritization, give partner-level guidance:
+        - Leverage & commercial posture (anchored in the actual economics and contract structure)
+        - Negotiation sequence (exact order of play: open with highest economic/data blockers, bundle linked cross-document fixes, close with operational terms)
+        - Must-haves vs. fallbacks vs. concessions/trades (what to insist on, what fallback to accept, what lower-impact terms to concede to get a deal done)
+        - Regulatory / cross-document traps to watch (conditional and marked `[VERIFY]` where external law governs)
+
+        Under Red-team findings and Blue-team findings, give brief, non-redundant bullets of verified distinct positions only (do not repeat rejected/contradicted claims or copy the whole synthesis).
+        Under Attorney judgment calls, list concise numbered questions counsel must decide (never referencing non-existent exhibits or documents already supplied).
+        Use Markdown headings, bullets, and numbered lists; do not use tables or JSON. Keep the entire arbitration concise and strictly under 1,500 words (at most 10,000 characters).
+
+        Final action: write the complete Markdown arbitration directly as your response starting with `## Arbitrator's synthesis` (Pi will submit it through the result tool automatically; do not wrap large Markdown inside a JSON tool call).
       as: arbitration

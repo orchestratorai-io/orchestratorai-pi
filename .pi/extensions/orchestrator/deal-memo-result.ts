@@ -4,7 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
 const RESULT_TOOL = "pi_agents_submit_result";
-const SECTION_LIMIT = 4200;
+const SECTION_LIMIT = 7500;
 const HEADINGS = new Set([
   "Representations and Warranties",
   "Indemnification",

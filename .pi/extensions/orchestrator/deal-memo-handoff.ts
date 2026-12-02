@@ -85,7 +85,7 @@ export function registerDealMemoHandoff(pi: ExtensionAPI, openStore: (cwd: strin
       if (event.toolName !== RESULT_TOOL || typeof event.input.result !== "string" ||
           (task.stage !== "synthesis" && task.stage !== "report")) return;
       const result = attachPassages(event.input.result, sourcePassages(parent ? db.diligenceSourceContext(parent) : []));
-      if (result.length > (task.stage === "synthesis" ? 13000 : 15000)) {
+      if (result.length > (task.stage === "synthesis" ? 24000 : 26000)) {
         return { block: true, reason: "Shorten the report body to leave room for the source excerpts." };
       }
       event.input.result = result;

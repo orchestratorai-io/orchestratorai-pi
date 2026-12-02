@@ -88,7 +88,7 @@ export function registerSourcePassages(pi: ExtensionAPI, getStore: (cwd: string)
       // Legacy, unlinked and drifted records cannot establish source provenance.
     }
     const result = attachPassages(event.input.result, block);
-    if (result.length > 15000) {
+    if (result.length > 26000) {
       return { block: true, reason: "Shorten the report body to leave room for the source excerpts." };
     }
     event.input.result = result;
