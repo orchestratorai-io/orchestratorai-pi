@@ -24,14 +24,17 @@ Ollama on the Mac Studio.
 
 ## Configuration
 
-The extension reads these variables from the environment. The macOS app passes the project's `.env`
-to Pi. In a terminal, export them before you run `pi`.
+The extension reads these variables from the environment. The macOS app reads the decision
+settings below and `ORCHESTRATORAI_FOLLOW_UP_ENDPOINTS` from the project's `.env`. Put the
+endpoint and its bearer token together in `.env` or export both before launching the app.
+A connection setting in the launch environment takes precedence for the pair. In a terminal,
+export the settings before you run `pi`.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `DECISION_BASE_URL` | none (required) | The endpoint. Locally it is `http://127.0.0.1:11434`. From another machine on your private network it is `http://<ollama-host>:11434`. If it is not set, `jev_check` returns an error, never a decision. |
 | `DECISION_MODEL` | `clef` | `clef` or `clef-flash`. |
-| `DECISION_API_KEY` | empty | Sent as a Bearer token when set. Ollama ignores it. A hosted endpoint needs it. |
+| `DECISION_API_KEY` | empty | Sent as a Bearer token when set. Use HTTPS for an authenticated endpoint outside loopback. |
 | `DECISION_TIMEOUT_MS` | `120000` | Loading Clef cold takes tens of seconds. |
 | `DECISION_RUBRIC_DIR` | `.pi/rubrics` | Use a different rubric folder, for example one you are trying out. |
 
