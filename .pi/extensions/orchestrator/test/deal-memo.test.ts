@@ -175,6 +175,8 @@ test("Deal Memo binds the selected input to one completed export, including acro
   assert.match(audited, /Pinned original from independent\.md \(SHA-256 [a-f0-9]{64}\)\./);
   assert.ok(audited.endsWith("> Another parent’s excerpt.\n\n\nEnd of pinned original."));
   assert.doesNotMatch(audited, /First excerpt/);
+  assert.match(start("Deal Memo handoff: synthesis memo-b").message.content, /Pinned original from independent\.md/);
+  assert.match(start("Deal Memo handoff: report memo-b").message.content, /Pinned original from independent\.md/);
   assert.equal(start("Deal Memo handoff: section memo-b"), undefined);
 
   writeFileSync(path.join(cwd, "long.md"), "x".repeat(32 * 1024 + 1));
