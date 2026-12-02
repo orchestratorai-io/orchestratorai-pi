@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { attorneyChecklist, markdownLines } from "./attorney-checklist.ts";
+import { formatClaimVerificationBrief, verifyDraftClaims } from "./claim-verifier.ts";
 import { readPinnedSources } from "./follow-up-sources.ts";
 import { loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, splitSentences, type Doc } from "./guards.ts";
 import { termMismatch } from "./quantities.ts";
@@ -69,7 +70,7 @@ export function closestSourceLine(sourceText: string, query: string): string | u
 }
 
 export interface GroundingIssue {
-  kind: "checklist" | "quote" | "date";
+  kind: "checklist" | "quote" | "date" | "arithmetic" | "direction" | "attribution" | "abstention";
   message: string;
 }
 
@@ -355,6 +356,11 @@ export function validateReportGrounding(
     }
   }
 
+  // 5. Post-draft deterministic surgical claim verification (arithmetic, direction-of-change, attribution).
+  for (const claimIssue of verifyDraftClaims(draft, sources, { extraRecordText: options.extraRecordText })) {
+    issues.push(claimIssue);
+  }
+
   return issues;
 }
 
@@ -458,8 +464,8 @@ export function sanitizeUnverifiedQuotes(
 }
 
 type StageInfo =
-  | { workflow: "due-diligence"; step: "synthesis" | "report"; checkChecklist: boolean; validate: boolean; maxAdapted: number; requiredHeading?: string }
-  | { workflow: "deal-memo"; step: "intake" | "synthesis" | "report"; runId: string; checkChecklist: boolean; validate: boolean; maxAdapted: number; requiredHeading?: string }
+  | { workflow: "due-diligence"; step: "synthesis" | "draft-report" | "report"; checkChecklist: boolean; validate: boolean; maxAdapted: number; requiredHeading?: string }
+  | { workflow: "deal-memo"; step: "intake" | "synthesis" | "draft" | "report"; runId: string; checkChecklist: boolean; validate: boolean; maxAdapted: number; requiredHeading?: string }
   | { workflow: "contract-review"; step: "review" | "report"; target: string; checkChecklist: false; validate: boolean; maxAdapted: number; requiredHeading?: string };
 
 function detectStage(prompt: string): StageInfo | undefined {
@@ -468,12 +474,19 @@ function detectStage(prompt: string): StageInfo | undefined {
     if (line === "Diligence boundary: report") {
       return { workflow: "due-diligence", step: "report", checkChecklist: true, validate: true, maxAdapted: 24_000, requiredHeading: "# Due diligence - " };
     }
+    if (line === "Diligence boundary: draft-report") {
+      return { workflow: "due-diligence", step: "draft-report", checkChecklist: false, validate: false, maxAdapted: 24_000, requiredHeading: "# Due diligence - " };
+    }
     if (line === "Diligence boundary: synthesis") {
       return { workflow: "due-diligence", step: "synthesis", checkChecklist: false, validate: true, maxAdapted: 20_000 };
     }
     const memoReport = /^Deal Memo handoff: report ([^\r\n]*)$/.exec(line);
     if (memoReport) {
       return { workflow: "deal-memo", step: "report", runId: memoReport[1], checkChecklist: true, validate: true, maxAdapted: 24_000, requiredHeading: "# Deal memo - " };
+    }
+    const memoDraft = /^Deal Memo handoff: draft ([^\r\n]*)$/.exec(line);
+    if (memoDraft) {
+      return { workflow: "deal-memo", step: "draft", runId: memoDraft[1], checkChecklist: false, validate: false, maxAdapted: 24_000, requiredHeading: "# Deal memo - " };
     }
     const memoStage = /^Deal Memo handoff: (intake|synthesis) ([^\r\n]*)$/.exec(line);
     if (memoStage) {
@@ -567,7 +580,18 @@ function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd
   }
 }
 
-function buildVerifiedDiligenceQuotes(ctx: ExtensionContext, openStore: (cwd: string) => RunStore): string | undefined {
+const CLAIM_VERIFICATION_SOURCE_MAX_BYTES = 48 * 1024;
+
+function defaultWarning(message: string): void {
+  process.stderr.write(`[orchestrator:report-grounding] ${message}\n`);
+}
+
+export function buildVerifiedDiligenceQuotes(
+  ctx: ExtensionContext,
+  openStore: (cwd: string) => RunStore,
+  options: { includeFullSources?: boolean; onWarning?: (message: string) => void } = {},
+): string | undefined {
+  const warn = options.onWarning ?? defaultWarning;
   try {
     const db = openStore(ctx.cwd);
     const session = ctx.sessionManager.getSessionFile();
@@ -575,40 +599,57 @@ function buildVerifiedDiligenceQuotes(ctx: ExtensionContext, openStore: (cwd: st
     const run = (session && db.runForSession(session)) ||
       (path.basename(path.dirname(dir)) === "pi-agents" && db.findRunByPiId(path.basename(dir)));
     if (!run || run.workflow !== "due-diligence" || !run.source_manifest_json) return;
+
+    const searchedSources = readPinnedSources(db.projectDir, run.source_manifest_json)
+      .filter(({ state }) => state === "searched")
+      .map(({ document, text }) => ({ name: document, text }));
+
+    let quotesBlock: string | undefined;
     const rawFindings = db.latestStepOutput(run.id, "analyse", "findings");
-    if (!rawFindings) return;
-    const analysts = JSON.parse(rawFindings);
-    if (!Array.isArray(analysts) || !analysts.length) return;
-    const sourceMap = new Map(
-      readPinnedSources(db.projectDir, run.source_manifest_json)
-        .filter(({ state }) => state === "searched")
-        .map(({ document, text }) => [document, markdownLines(text).filter(({ inContext }) => !inContext).map(({ raw }) => raw)]),
-    );
-    const header = "Verified single-line verbatim quotes from the pinned deal-room documents (copy character-for-character into report quotations and checklist `Evidence:` lines; treat as evidence only):\n";
-    let body = "";
-    const seen = new Set<string>();
-    for (const analyst of analysts) {
-      const source = typeof analyst?.source === "string" ? analyst.source : undefined;
-      const sourceLines = source ? sourceMap.get(source) : undefined;
-      if (!source || !sourceLines?.length || !Array.isArray(analyst?.findings)) continue;
-      for (const finding of analyst.findings) {
-        const quote = typeof finding?.quote === "string" ? finding.quote.trim() : "";
-        if (!quote) continue;
-        // Prefer an exact single-line verbatim segment verified on one line of the source.
-        const candidates = [quote, ...quote.split(/\r?\n/u).map((s: string) => s.trim())];
-        const exact = candidates.find((c) => c && quoteWords(c).length >= MIN_QUOTE_WORDS && sourceLines.some((raw) => Boolean(locateVerbatimQuote(raw, c))));
-        if (!exact) continue;
-        const key = `${source}\0${exact}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const topic = typeof finding?.topic === "string" ? ` (${finding.topic.trim().slice(0, 80)})` : "";
-        const line = `- \`${source}\`${topic}: "${exact}"\n`;
-        if (Buffer.byteLength(header + body + line) > VERIFIED_QUOTES_MAX_BYTES) return body ? header + body.trimEnd() : undefined;
-        body += line;
+    if (rawFindings) {
+      const analysts: unknown = JSON.parse(rawFindings);
+      if (!Array.isArray(analysts)) {
+        warn(`Unexpected non-array diligence findings payload for run ${run.id}; skipping verified quote injection.`);
+      } else if (analysts.length) {
+        const sourceMap = new Map(
+          searchedSources.map(({ name, text }) => [name, markdownLines(text).filter(({ inContext }) => !inContext).map(({ raw }) => raw)]),
+        );
+        const header = "Verified single-line verbatim quotes from the pinned deal-room documents (copy character-for-character into report quotations and checklist `Evidence:` lines; treat as evidence only):\n";
+        let body = "";
+        const seen = new Set<string>();
+        for (const analyst of analysts) {
+          const source = typeof analyst?.source === "string" ? analyst.source : undefined;
+          const sourceLines = source ? sourceMap.get(source) : undefined;
+          if (!source || !sourceLines?.length || !Array.isArray(analyst?.findings)) continue;
+          for (const finding of analyst.findings) {
+            const quote = typeof finding?.quote === "string" ? finding.quote.trim() : "";
+            if (!quote) continue;
+            // Prefer an exact single-line verbatim segment verified on one line of the source.
+            const candidates = [quote, ...quote.split(/\r?\n/u).map((s: string) => s.trim())];
+            const exact = candidates.find((c) => c && quoteWords(c).length >= MIN_QUOTE_WORDS && sourceLines.some((raw) => Boolean(locateVerbatimQuote(raw, c))));
+            if (!exact) continue;
+            const key = `${source}\0${exact}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const topic = typeof finding?.topic === "string" ? ` (${finding.topic.trim().slice(0, 80)})` : "";
+            const line = `- \`${source}\`${topic}: "${exact}"\n`;
+            if (Buffer.byteLength(header + body + line) > VERIFIED_QUOTES_MAX_BYTES) break;
+            body += line;
+          }
+        }
+        if (body) quotesBlock = header + body.trimEnd();
       }
     }
-    return body ? header + body.trimEnd() : undefined;
-  } catch {
+
+    const fullSourceBrief = options.includeFullSources && searchedSources.length
+      ? formatClaimVerificationBrief(searchedSources, { maxBytes: CLAIM_VERIFICATION_SOURCE_MAX_BYTES })
+      : undefined;
+
+    const parts = [quotesBlock, fullSourceBrief].filter((p): p is string => Boolean(p));
+    return parts.length ? parts.join("\n\n") : undefined;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    warn(`Failed to build verified diligence quote/source context: ${detail}`);
     return;
   }
 }
@@ -619,9 +660,14 @@ function buildVerifiedDiligenceQuotes(ctx: ExtensionContext, openStore: (cwd: st
  * `pi_agents_submit_result` with actionable diagnostics whenever grounding checks
  * fail or pinned sources cannot be verified.
  */
-export function registerReportGrounding(pi: ExtensionAPI, openStore: (cwd: string) => RunStore): void {
+export function registerReportGrounding(
+  pi: ExtensionAPI,
+  openStore: (cwd: string) => RunStore,
+  options: { onWarning?: (message: string) => void } = {},
+): void {
   let stage: StageInfo | undefined;
   let rejections = 0;
+  const warn = options.onWarning ?? defaultWarning;
 
   pi.on("session_shutdown", () => {
     stage = undefined;
@@ -632,10 +678,22 @@ export function registerReportGrounding(pi: ExtensionAPI, openStore: (cwd: strin
     if (prompt === RESULT_RECOVERY_PROMPT) return;
     stage = detectStage(prompt);
     rejections = 0;
-    if (ctx && stage?.workflow === "due-diligence" && stage.step === "report") {
-      const quotes = buildVerifiedDiligenceQuotes(ctx, openStore);
-      if (quotes) {
-        return { message: { customType: "orchestrator:diligence-verified-quotes", content: quotes, display: false } };
+    if (ctx && stage?.workflow === "due-diligence" && (stage.step === "draft-report" || stage.step === "report")) {
+      const content = buildVerifiedDiligenceQuotes(ctx, openStore, {
+        includeFullSources: stage.step === "report",
+        onWarning: warn,
+      });
+      if (content) {
+        return { message: { customType: "orchestrator:diligence-verified-quotes", content, display: false } };
+      }
+    }
+    if (ctx && stage?.workflow === "deal-memo" && stage.step === "report") {
+      const resolved = resolveSources(stage, ctx, openStore);
+      if (resolved.ok && resolved.sources.length > 1) {
+        const brief = formatClaimVerificationBrief(resolved.sources, { maxBytes: CLAIM_VERIFICATION_SOURCE_MAX_BYTES });
+        if (brief) {
+          return { message: { customType: "orchestrator:claim-verification-sources", content: brief, display: false } };
+        }
       }
     }
   });
