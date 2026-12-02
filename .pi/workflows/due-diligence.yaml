@@ -235,8 +235,10 @@ flow:
         partner-level negotiation strategy (leverage, sequencing, must-haves vs. concessions).
         Reference risk IDs from the other sections instead of repeating the evidence. Preserve exact source
         facts and conditional language; prefix every inference with `Assessment:` and every proposed action
-        with `Recommendation:`. Copy exact verbatim quotes from the analyst handoff without altering a
-        single word; keep paraphrases unquoted.
+        with `Recommendation:`. Never attach internal severity labels like `(CRITICAL)` or `(HIGH)` to source
+        filenames or claim a source document contains severity ratings. Copy exact contiguous single-line
+        verbatim quotes from the analyst handoff without altering a single word or inserting `...` ellipses;
+        keep paraphrases unquoted.
         Carry forward only source locators actually supplied by the analysts. Never use a finding
         category or a report heading as a source locator.
         Carry forward missingMaterials with their quotes. Keep unsupported questions marked [VERIFY]
@@ -294,18 +296,20 @@ flow:
         Under ## Attorney review focus list unchecked tasks with the issue and concrete action, mapping
         CRITICAL and HIGH risks to HIGH. Prefer 5-10 items; lead with deal-breakers and cross-document blockers.
         If either gate requested changes, address the COMMENT explicitly in the affected sections.
-        Every checklist line MUST begin exactly with `- [ ] HIGH —`, `- [ ] MEDIUM —`, or `- [ ] LOW —`.
+        Every checklist line MUST begin exactly with `- [ ] HIGH —`, `- [ ] MEDIUM —`, or `- [ ] LOW —` (map CRITICAL risks to HIGH; never write `- [ ] CRITICAL —`).
         Directly below each item add two spaces then Evidence: `path` — "exact quotation".
         Use the project-relative path of the original room document and a single verbatim excerpt
-        that supports the finding: at least three whole words copied character for character from
+        from Pi's verified single-line analyst quotes that supports the finding: at least three whole words copied character for character from
         one line of that document (NEVER use "..." ellipses inside quotation marks!), starting and ending on whole words, never part of a longer word
         or number, and stating every period and rate the item states. If the original or a
         supporting quotation is unavailable, use
         `  Evidence: unavailable`. The mechanically attached room excerpts are context only.
         STRICT QUOTE DISCIPLINE: Never put your own summary sentences, paraphrases, approximate figures,
         computed ratios, labels, or proposed fallback clauses in double
-        quotation marks `""`. Use double quotes ONLY for exact contiguous verbatim text copied character-
-        for-character from the matrix's verified source quotes. Place proposed clause wording inside a
+        quotation marks `""`. Never use `...` ellipses inside `Source:` attributions or quotations, and never
+        attach internal severity tags like `(CRITICAL)` or `(HIGH)` to source filenames. Use double quotes ONLY
+        for exact contiguous single-line verbatim text copied character-for-character from the matrix's
+        verified source quotes or Pi's verified analyst quotes. Place proposed clause wording inside a
         ` ```text ` fenced block or plain unquoted text under `Proposed fallback language:` — NEVER in
         double quotes `""` or `>` blockquotes.
         Under ## Negotiation strategy and remediation: provide partner-ready guidance covering:

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { attorneyChecklist, markdownLines } from "./attorney-checklist.ts";
 import { readPinnedSources } from "./follow-up-sources.ts";
-import { loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, type Doc } from "./guards.ts";
+import { loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, splitSentences, type Doc } from "./guards.ts";
 import { termMismatch } from "./quantities.ts";
 import type { RunStore } from "./store.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
@@ -21,13 +21,20 @@ const EXTERNAL_STATUTES = /\b(GDPR|CCPA|CPRA|HIPAA|SOX)\b/g;
 /** Internal review meta-commentary or blanket accuracy self-assurances that do not belong in client-ready deliverables. */
 const INTERNAL_META = /\*\*Error:\*\*|\bCorrectly\s+(?:identified|flagged|highlighted|isolates|observes)\b/i;
 const BLANKET_ASSURANCE = /\b(?:All\s+figures,\s*(?:section\s+references,\s*|quotes,\s*)?(?:and\s+(?:verbatim\s+)?(?:quotes|citations)\s+)?are\s+derived\s+(?:directly|exclusively)\s+from|Quotes\s+are\s+drawn\s+verbatim\s+from\s+the\s+supplied)\b/i;
+/** Explicit numbered/lettered attachment labels that must exist in the pinned source(s) unless proposing a new attachment. */
+const ATTACHMENT_REF = /\b(Exhibit|Schedule|Annex|Appendix)\s+([A-Z](?![a-z])|[0-9]+(?:\.[0-9]+)*)\b/g;
+const PROPOSED_ATTACHMENT = /\b(?:add|attach|create|prepare|adopt|append|insert|establish|include)\s+(?:(?:a|an)\s+)?(?:new\s+)?(?:separate\s+)?(?:Exhibit|Schedule|Annex|Appendix)\b/i;
+/** Source filenames must never carry internal severity labels as if the source document rated itself. */
+const SOURCE_SEVERITY_TAG = /`?[\w./-]+\.(?:md|markdown|pdf|txt|docx?)`?\s*\(\s*(?:CRITICAL|HIGH|MEDIUM|LOW)\s*\)|\b(?:the\s+)?(?:CRITICAL|HIGH|MEDIUM|LOW)\s+severity\s+(?:in|of|from)\s+[`']?[\w./-]+\.(?:md|markdown|pdf|txt|docx?)\b`?/i;
+/** Ellipsed `Source:` attributions look like truncated quotations and fail verbatim checks. */
+const ELLIPSED_SOURCE_ATTRIBUTION = /(?:\*\*Source:?\*\*|Source:)\s*[^\n]*?(?:\.{3}|…)/i;
+const VERIFIED_QUOTES_MAX_BYTES = 12 * 1024;
 
 const foldWhitespace = (text: string) => text.replace(/\s+/gu, " ").trim();
 
 const SEARCH_WORDS = (text: string) => new Set((text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []));
 
-/** Find the single non-context line in `sourceText` with the highest token overlap to `query`. */
-export function closestSourceLine(sourceText: string, query: string): string | undefined {
+function bestSourceLineMatch(sourceText: string, query: string): { line: string; score: number } | undefined {
   const qWords = SEARCH_WORDS(query);
   if (!qWords.size) return;
   let bestLine: string | undefined;
@@ -35,16 +42,30 @@ export function closestSourceLine(sourceText: string, query: string): string | u
   for (const { raw, inContext } of markdownLines(sourceText)) {
     if (inContext) continue;
     const trimmed = raw.trim();
-    if (trimmed.length < 15 || trimmed.length > 350 || /^[-|=:\s#]+$/.test(trimmed)) continue;
-    const lineWords = SEARCH_WORDS(trimmed);
-    let hits = 0;
-    for (const w of qWords) if (lineWords.has(w)) hits += /\d/.test(w) ? 2 : 1;
-    if (hits > bestScore) {
-      bestScore = hits;
-      bestLine = trimmed;
+    if (trimmed.length < 15 || /^[-|=:\s#]+$/.test(trimmed)) continue;
+    const candidates = trimmed.length <= 350
+      ? [trimmed]
+      : splitSentences(trimmed)
+          .map((s) => s.trim())
+          .filter((s) => s.length >= 15 && s.length <= 350 && Boolean(locateVerbatimQuote(raw, s)));
+    for (const candidate of candidates) {
+      if (quoteWords(candidate).length < MIN_QUOTE_WORDS) continue;
+      const lineWords = SEARCH_WORDS(candidate);
+      let hits = 0;
+      for (const w of qWords) if (lineWords.has(w)) hits += /\d/.test(w) ? 2 : 1;
+      if (/^#{1,6}\s/.test(candidate)) hits = Math.max(0, hits - 1);
+      if (hits > bestScore) {
+        bestScore = hits;
+        bestLine = candidate;
+      }
     }
   }
-  return bestScore >= 2 ? bestLine : undefined;
+  return bestScore >= 2 && bestLine ? { line: bestLine, score: bestScore } : undefined;
+}
+
+/** Find the single non-context line in `sourceText` with the highest token overlap to `query`. */
+export function closestSourceLine(sourceText: string, query: string): string | undefined {
+  return bestSourceLineMatch(sourceText, query)?.line;
 }
 
 export interface GroundingIssue {
@@ -71,11 +92,19 @@ export function validateReportGrounding(
   const lines = markdownLines(draft);
   const foldedSources = sources.map(({ name, text }) => ({ name, folded: foldWhitespace(text) }));
 
-  // 1. Checklist Evidence lines
+  // 1. Checklist Evidence lines & severity contract
   const checklist = options.checkChecklist ? attorneyChecklist(lines) : [];
   const evidenceLineIndices = new Set<number>();
+  let verifiedEvidenceQuotes = 0;
+  const unavailableItems: Array<{ idx: number; text: string }> = [];
   for (const [idx, item] of checklist.entries()) {
     for (const ev of item.evidence) evidenceLineIndices.add(ev.line);
+    if (item.severity !== "HIGH" && item.severity !== "MEDIUM" && item.severity !== "LOW") {
+      issues.push({
+        kind: "checklist",
+        message: `Checklist item ${idx + 1} must begin with \`- [ ] HIGH —\`, \`- [ ] MEDIUM —\`, or \`- [ ] LOW —\` (map CRITICAL risks to HIGH).`,
+      });
+    }
     if (!item.evidence.length) continue;
     if (item.evidence.length > 1) {
       issues.push({
@@ -85,12 +114,15 @@ export function validateReportGrounding(
       continue;
     }
     const rawValue = item.evidence[0].value.trim();
-    if (/^unavailable\.?$/i.test(rawValue)) continue;
+    if (/^unavailable\.?$/i.test(rawValue)) {
+      unavailableItems.push({ idx, text: item.text });
+      continue;
+    }
     const match = /^`([^`]+)`[ \t]+—[ \t]+(?:"(.*)"|“(.*)”)$/.exec(rawValue);
     if (!match || !(match[2] ?? match[3]).trim()) {
       issues.push({
         kind: "checklist",
-        message: `Checklist item ${idx + 1} Evidence line must use exact format \`  Evidence: \\\`source-path\\\` — "exact quote"\` or \`  Evidence: unavailable\`.`,
+        message: `Checklist item ${idx + 1} Evidence line (${JSON.stringify(rawValue.slice(0, 100))}) must use exact format \`  Evidence: \\\`source-path\\\` — "exact quote"\` (wrap ONLY the pinned path in backticks with no §section, then space-emdash-space, then the verbatim quote in double quotes) or \`  Evidence: unavailable\`.`,
       });
       continue;
     }
@@ -108,8 +140,11 @@ export function validateReportGrounding(
     const eligible = markdownLines(named[0].text).filter(({ inContext }) => !inContext);
     if (!eligible.some(({ raw }) => locateVerbatimQuote(raw, quote))) {
       const suggestion = closestSourceLine(named[0].text, quote);
+      const innerQuoteNote = suggestion && /"/.test(suggestion)
+        ? ` Keep any inner double quotes verbatim without backslash escapes, or quote a contiguous substring without inner quotes.`
+        : "";
       const hint = suggestion
-        ? ` Closest exact line in \`${sourceName}\`: "${suggestion.slice(0, 260)}". Copy that exact wording (or a contiguous substring of it) or write \`  Evidence: unavailable\`.`
+        ? ` Closest exact wording in \`${sourceName}\`: "${suggestion}". Copy that exact wording (or a contiguous substring of it) or write \`  Evidence: unavailable\`.${innerQuoteNote}`
         : ` Never quote your own summary sentence; copy an exact contiguous line from \`${sourceName}\` or write \`  Evidence: unavailable\`.`;
       issues.push({
         kind: "checklist",
@@ -130,6 +165,30 @@ export function validateReportGrounding(
         kind: "checklist",
         message: `Checklist item ${idx + 1} states a period or rate that does not match its Evidence quote "${quote.slice(0, 80)}"; quote the exact clause stating that term or align the item's wording.`,
       });
+      continue;
+    }
+    verifiedEvidenceQuotes++;
+  }
+
+  if (options.checkChecklist && checklist.length >= 2 && unavailableItems.length > checklist.length / 2) {
+    const suggestions: string[] = [];
+    for (const { idx, text } of unavailableItems) {
+      let best: { name: string; line: string; score: number } | undefined;
+      for (const s of sources) {
+        const hit = bestSourceLineMatch(s.text, text);
+        if (hit && hit.score >= 3 && (!best || hit.score > best.score)) {
+          best = { name: s.name, line: hit.line, score: hit.score };
+        }
+      }
+      if (best) {
+        suggestions.push(`item ${idx + 1} -> \`${best.name}\` — "${best.line}"`);
+      }
+    }
+    if (suggestions.length >= Math.min(2, unavailableItems.length)) {
+      issues.push({
+        kind: "checklist",
+        message: `${unavailableItems.length} of ${checklist.length} checklist items use \`Evidence: unavailable\` even though matching verbatim source lines exist in the pinned record. Replace \`unavailable\` with exact single-line quotes from the pinned source(s), e.g.: ${suggestions.slice(0, 4).join("; ")}.`,
+      });
     }
   }
 
@@ -143,6 +202,7 @@ export function validateReportGrounding(
   const badQuotes: string[] = [];
   const badProposedQuotes: string[] = [];
   const seenBadQuotes = new Set<string>();
+  let verifiedInlineQuotes = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const { line, level, title, fenced, inContext } = lines[i];
@@ -167,7 +227,9 @@ export function validateReportGrounding(
       if (!hasDigit && words.length <= 2 && SHORT_DEFINED_TERM.test(rawQuote)) continue;
       const folded = foldWhitespace(rawQuote);
       const found = foldedSources.some(({ folded: hay }) => Boolean(locateVerbatimQuote(hay, folded)));
-      if (!found && !seenBadQuotes.has(folded)) {
+      if (found) {
+        if (words.length >= MIN_QUOTE_WORDS) verifiedInlineQuotes++;
+      } else if (!seenBadQuotes.has(folded)) {
         seenBadQuotes.add(folded);
         if (isProposedLine || words.length >= 12 && /\bshall\b/i.test(rawQuote)) {
           badProposedQuotes.push(rawQuote);
@@ -176,6 +238,13 @@ export function validateReportGrounding(
         }
       }
     }
+  }
+
+  if (options.checkChecklist && checklist.length >= 2 && verifiedEvidenceQuotes === 0 && verifiedInlineQuotes === 0) {
+    issues.push({
+      kind: "checklist",
+      message: `Report contains zero verified verbatim source quotations. Supply exact single-line verbatim quotations from the pinned source(s) in checklist \`Evidence:\` lines and key findings.`,
+    });
   }
 
   if (badProposedQuotes.length) {
@@ -211,18 +280,50 @@ export function validateReportGrounding(
 
   // 3b. Closed-record statutory discipline: do not assert external statutory regimes absent from the record without [VERIFY].
   const badStatutes = new Set<string>();
+  const missingAttachments = new Set<string>();
+  let hasSourceSeverityTag = false;
+  let hasEllipsedSource = false;
   for (const sLine of substantiveLines) {
-    if (/\[VERIFY\]/i.test(sLine)) continue;
-    for (const m of sLine.matchAll(EXTERNAL_STATUTES)) {
-      const code = m[1];
-      if (!new RegExp(`\\b${code}\\b`).test(fullRecord)) badStatutes.add(code);
+    if (!/\[VERIFY\]/i.test(sLine)) {
+      for (const m of sLine.matchAll(EXTERNAL_STATUTES)) {
+        const code = m[1];
+        if (!new RegExp(`\\b${code}\\b`).test(fullRecord)) badStatutes.add(code);
+      }
     }
+    if (!PROPOSED_LINE.test(sLine) && !PROPOSED_ATTACHMENT.test(sLine)) {
+      for (const m of sLine.matchAll(ATTACHMENT_REF)) {
+        const ref = `${m[1]} ${m[2]}`;
+        const pattern = new RegExp(`\\b${m[1]}\\s+${m[2].replace(/\./g, "\\.")}(?![0-9A-Za-z])`, "i");
+        if (!pattern.test(fullRecord)) missingAttachments.add(ref);
+      }
+    }
+    if (SOURCE_SEVERITY_TAG.test(sLine)) hasSourceSeverityTag = true;
+    if (ELLIPSED_SOURCE_ATTRIBUTION.test(sLine)) hasEllipsedSource = true;
   }
   if (badStatutes.size) {
     const names = [...badStatutes].join(", ");
     issues.push({
       kind: "quote",
       message: `Report asserts external statutory regime(s) absent from the pinned source(s) without [VERIFY]: ${names}. Replace with general conditional phrasing (e.g., "applicable data-protection law [VERIFY]") and do not assert statutory applicability or statutory damages bars.`,
+    });
+  }
+  if (missingAttachments.size) {
+    const refs = [...missingAttachments].slice(0, 5).join(", ");
+    issues.push({
+      kind: "quote",
+      message: `Report cites attachment/schedule identifier(s) absent from the pinned source(s): ${refs}. Cite only exhibit/schedule labels printed verbatim in the source, or request unattached materials generically without inventing a label.`,
+    });
+  }
+  if (hasSourceSeverityTag) {
+    issues.push({
+      kind: "quote",
+      message: `Report attaches internal severity labels (CRITICAL/HIGH/MEDIUM/LOW) directly to source filenames or attributes severity ratings to source documents. Cite source paths cleanly without severity tags in parentheses.`,
+    });
+  }
+  if (hasEllipsedSource) {
+    issues.push({
+      kind: "quote",
+      message: `Report uses \`...\` ellipses inside a \`Source:\` attribution line. Either copy one exact contiguous single-line verbatim quote in double quotation marks without ellipses, or paraphrase cleanly without presenting it as a truncated source quotation.`,
     });
   }
 
@@ -368,7 +469,7 @@ function detectStage(prompt: string): StageInfo | undefined {
       return { workflow: "due-diligence", step: "report", checkChecklist: true, validate: true, maxAdapted: 24_000, requiredHeading: "# Due diligence - " };
     }
     if (line === "Diligence boundary: synthesis") {
-      return { workflow: "due-diligence", step: "synthesis", checkChecklist: false, validate: false, maxAdapted: 20_000 };
+      return { workflow: "due-diligence", step: "synthesis", checkChecklist: false, validate: true, maxAdapted: 20_000 };
     }
     const memoReport = /^Deal Memo handoff: report ([^\r\n]*)$/.exec(line);
     if (memoReport) {
@@ -377,7 +478,7 @@ function detectStage(prompt: string): StageInfo | undefined {
     const memoStage = /^Deal Memo handoff: (intake|synthesis) ([^\r\n]*)$/.exec(line);
     if (memoStage) {
       const step = memoStage[1] as "intake" | "synthesis";
-      return { workflow: "deal-memo", step, runId: memoStage[2], checkChecklist: false, validate: false, maxAdapted: step === "intake" ? 16_000 : 22_000 };
+      return { workflow: "deal-memo", step, runId: memoStage[2], checkChecklist: false, validate: step === "synthesis", maxAdapted: step === "intake" ? 16_000 : 22_000 };
     }
     const cr = /^Contract review grounding: ([^\r\n]+)$/.exec(line);
     if (cr) {
@@ -466,6 +567,52 @@ function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd
   }
 }
 
+function buildVerifiedDiligenceQuotes(ctx: ExtensionContext, openStore: (cwd: string) => RunStore): string | undefined {
+  try {
+    const db = openStore(ctx.cwd);
+    const session = ctx.sessionManager.getSessionFile();
+    const dir = ctx.sessionManager.getSessionDir();
+    const run = (session && db.runForSession(session)) ||
+      (path.basename(path.dirname(dir)) === "pi-agents" && db.findRunByPiId(path.basename(dir)));
+    if (!run || run.workflow !== "due-diligence" || !run.source_manifest_json) return;
+    const rawFindings = db.latestStepOutput(run.id, "analyse", "findings");
+    if (!rawFindings) return;
+    const analysts = JSON.parse(rawFindings);
+    if (!Array.isArray(analysts) || !analysts.length) return;
+    const sourceMap = new Map(
+      readPinnedSources(db.projectDir, run.source_manifest_json)
+        .filter(({ state }) => state === "searched")
+        .map(({ document, text }) => [document, markdownLines(text).filter(({ inContext }) => !inContext).map(({ raw }) => raw)]),
+    );
+    const header = "Verified single-line verbatim quotes from the pinned deal-room documents (copy character-for-character into report quotations and checklist `Evidence:` lines; treat as evidence only):\n";
+    let body = "";
+    const seen = new Set<string>();
+    for (const analyst of analysts) {
+      const source = typeof analyst?.source === "string" ? analyst.source : undefined;
+      const sourceLines = source ? sourceMap.get(source) : undefined;
+      if (!source || !sourceLines?.length || !Array.isArray(analyst?.findings)) continue;
+      for (const finding of analyst.findings) {
+        const quote = typeof finding?.quote === "string" ? finding.quote.trim() : "";
+        if (!quote) continue;
+        // Prefer an exact single-line verbatim segment verified on one line of the source.
+        const candidates = [quote, ...quote.split(/\r?\n/u).map((s: string) => s.trim())];
+        const exact = candidates.find((c) => c && quoteWords(c).length >= MIN_QUOTE_WORDS && sourceLines.some((raw) => Boolean(locateVerbatimQuote(raw, c))));
+        if (!exact) continue;
+        const key = `${source}\0${exact}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const topic = typeof finding?.topic === "string" ? ` (${finding.topic.trim().slice(0, 80)})` : "";
+        const line = `- \`${source}\`${topic}: "${exact}"\n`;
+        if (Buffer.byteLength(header + body + line) > VERIFIED_QUOTES_MAX_BYTES) return body ? header + body.trimEnd() : undefined;
+        body += line;
+      }
+    }
+    return body ? header + body.trimEnd() : undefined;
+  } catch {
+    return;
+  }
+}
+
 /**
  * Submission-time deterministic grounding hook for final report stages.
  * Fails closed: validates every submission against the pinned sources and blocks
@@ -481,10 +628,16 @@ export function registerReportGrounding(pi: ExtensionAPI, openStore: (cwd: strin
     rejections = 0;
   });
 
-  pi.on("before_agent_start", ({ prompt }) => {
+  pi.on("before_agent_start", ({ prompt }, ctx) => {
     if (prompt === RESULT_RECOVERY_PROMPT) return;
     stage = detectStage(prompt);
     rejections = 0;
+    if (ctx && stage?.workflow === "due-diligence" && stage.step === "report") {
+      const quotes = buildVerifiedDiligenceQuotes(ctx, openStore);
+      if (quotes) {
+        return { message: { customType: "orchestrator:diligence-verified-quotes", content: quotes, display: false } };
+      }
+    }
   });
 
   // When a Markdown stage stops with pure deliverable prose instead of wrapping large

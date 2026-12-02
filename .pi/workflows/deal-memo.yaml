@@ -210,7 +210,7 @@ flow:
         all paraphrases, analytical prose, and proposed fallback clauses unquoted (NEVER put proposed
         clauses or your own summary sentences in double quotation marks `""` — put `Proposed fallback language:`
         in a ` ```text ` code block or plain unquoted prose).
-        MANDATORY BUYER-SIDE ACCURACY AUDIT (audit EVERY section draft against DRAFTING CONTEXT):
+        MANDATORY BUYER-SIDE ACCURACY AUDIT (audit EVERY section draft against DRAFTING CONTEXT and any pinned original supplied by Pi):
         1. **Contingent-consideration alignment:** Where payout depends on an open or contested metric, check that the recommended definition serves the represented party, pairing an opening position with realistic fallbacks.
         2. **Indemnity accuracy:** Confirm each indemnity bucket names the correct obligor and beneficiary, preserves documented triggers verbatim, and keeps quantified claims separate from unquantified exposure.
         3. **Closed-record precision:** Do not call a term absent when the drafting context states it. Distinguish closing conditions, covenants and expected consents; describe fee direction exactly as documented; distinguish what a party will represent from what it has delivered; attribute no motive or pressure the record does not state; and confirm every `[R-n]` citation supports the sentence that cites it.
@@ -279,25 +279,27 @@ flow:
         and the five core deal sections), then append: ## Attorney review focus, ## References, ## Change log,
         ## Limitations.
 
-        Under ## Attorney review focus start each task with `- [ ] HIGH —`, `- [ ] MEDIUM —`, or `- [ ] LOW —`. Every
-        unresolved deal-breaker is HIGH, every citation the synthesis could not validate is HIGH, open
+        Under ## Attorney review focus start each task with `- [ ] HIGH —`, `- [ ] MEDIUM —`, or `- [ ] LOW —`
+        (map CRITICAL risks to HIGH). Every unresolved deal-breaker is HIGH, every citation the synthesis could not validate is HIGH, open
         items are MEDIUM. Prefer 5-8 items; lead with HIGH deal-breakers.
-        Directly below each item add two spaces then Evidence: `path` — "exact quotation".
+        Directly below each item add two spaces then `Evidence: ` followed by the exact source path in backticks (no `§section` inside or after the backticks), then space-emdash-space (` — `), then a verbatim excerpt in double quotes:
+          Evidence: `path` — "exact quotation"
+        Keep any inner double quotes in the source line verbatim without backslash escapes, or choose a contiguous verbatim substring without inner quotes.
         Use the project-relative path of the original room document and a single verbatim excerpt
-        that supports the finding: at least three whole words copied character for character from
+        from the pinned original supplied by Pi (or MEMO's verified quotes) that supports the finding: at least three whole words copied character for character from
         one line of that document, starting and ending on whole words, never part of a longer word
         or number, and stating every period and rate the item states. If the original or a
         supporting quotation is unavailable, use
         `  Evidence: unavailable`. The mechanically attached room excerpts are context only.
         CRITICAL QUOTE RULE: NEVER quote your own analytical prose, summary sentences, or proposed fallback
         clauses in `Evidence:` lines or in double quotation marks `""` anywhere in the memo — copy ONLY
-        verbatim source lines from MEMO's verified quotes (or write `  Evidence: unavailable`), and put any
+        verbatim source lines from the pinned original or MEMO's verified quotes (or write `  Evidence: unavailable`), and put any
         `Proposed fallback language:` in a ` ```text ` code block or plain unquoted text. If submission is
         rejected by the grounding check, fix the exact flagged quote(s) and call pi_agents_submit_result again.
         Deduplicate ## References using clean short index entries (`[R-n] <source-path> §<section> — <short topic>`) — NEVER put long `...`-ellipsed pseudo-quotes in ## References, and verify every `[R-n]` matches the exact finding! Supply exact verbatim single-line `Evidence:` quotes copied character-for-character from MEMO's verified verbatim quotes for EVERY checklist item (avoid `Evidence: unavailable` whenever a verified source quote exists in MEMO). Under ## Change log, record only substantive partner revisions (or state "Approved without substantive revisions"). Do not write blanket assurances like "Quotes are drawn verbatim from the supplied MEMO".
         Keep the complete final memo concise (under 2,500 words and at most 23,000 characters so
         mechanically attached excerpts fit cleanly within 26,000 characters). Copy quoted excerpts verbatim
-        from MEMO. Do not add facts or deal terms absent from MEMO; proposals must be clearly labelled as
+        from the pinned original or MEMO. Do not add facts or deal terms absent from the pinned original or MEMO; proposals must be clearly labelled as
         `Recommendation:` or `Proposed fallback language:`.
         FINAL SELF-AUDIT: Verify that no recommendation is economically adverse to the represented party, every indemnity obligation names the correct obligor, no fact or motive appears that MEMO does not support, and every condition, covenant and fee is described as documented.
 

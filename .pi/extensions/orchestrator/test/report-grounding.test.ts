@@ -202,6 +202,16 @@ test("validateReportGrounding flags unverified external statutes and sanitizeUnv
   assert.equal(metaIssues.some((i) => /blanket self-assurance/.test(i.message)), true);
 });
 
+test("validateReportGrounding does not treat ordinary severity prose as a source severity tag", () => {
+  const severityIssue = (line: string) =>
+    validateReportGrounding(`# Contract review\n\n## Synthesis\n${line}\n`, [sampleDoc]).some((i) => /internal severity labels/.test(i.message));
+  assert.equal(severityIssue("Counsel should weigh the high severity of this exposure before signing."), false);
+  assert.equal(severityIssue("The low severity of the breach does not excuse late notice."), false);
+  assert.equal(severityIssue("The HIGH severity in room/01-agreement.md drives the cap analysis."), true);
+  assert.equal(severityIssue("See the critical severity from `room/01-agreement.md` for details."), true);
+  assert.equal(severityIssue("See `room/01-agreement.md` (HIGH) for the cap."), true);
+});
+
 test("diligence resultProblem names the exact mismatched verbatim fields", () => {
   const source = {
     document: "room/01-bs.md",
@@ -259,4 +269,91 @@ test("registerReportGrounding fails closed when a due-diligence manifest resolve
   );
   assert.equal(outcome?.block, true, "an empty pinned source set must never let the report pass unvalidated");
   assert.match(outcome?.reason ?? "", /fail-closed[\s\S]*no searched source documents/i);
+});
+
+test("validateReportGrounding enforces checklist severity, rejects lazy unavailable evidence, invented attachments, source severity tags, and ellipsed Source lines", () => {
+  const lazyDraft = [
+    "# Due diligence - Synthetic",
+    "## Attorney review focus",
+    "- [ ] CRITICAL — Liability is capped at three months of fees paid under the applicable order.",
+    "  Evidence: unavailable",
+    "- [ ] HIGH — Service credits are the sole and exclusive remedy for availability failures.",
+    "  Evidence: unavailable",
+    "## Risk matrix",
+    "**Source:** room/01-agreement.md (CRITICAL): Liability is capped at three months...",
+    "Request unattached Exhibit A rate schedule referenced by name in the agreement.",
+  ].join("\n");
+  const issues = validateReportGrounding(lazyDraft, [sampleDoc], { checkChecklist: true });
+  assert.equal(issues.some((i) => /HIGH —.*MEDIUM —.*LOW —/.test(i.message)), true, "rejects CRITICAL checklist severity");
+  assert.equal(issues.some((i) => /Evidence: unavailable/.test(i.message) && /room\/01-agreement\.md/.test(i.message)), true, "rejects lazy unavailable evidence with suggestions");
+  assert.equal(issues.some((i) => /zero verified verbatim/.test(i.message)), true, "rejects checklist report with zero verbatim quotes");
+  assert.equal(issues.some((i) => /Exhibit A/.test(i.message)), true, "rejects invented Exhibit A reference");
+  assert.equal(issues.some((i) => /internal severity labels/.test(i.message)), true, "rejects source-attributed severity tag");
+  assert.equal(issues.some((i) => /ellipses inside a `Source:`/.test(i.message)), true, "rejects ellipsed Source attribution");
+
+  // Proposing a NEW attachment is allowed without triggering the invented-attachment check.
+  const proposedNew = [
+    "# Contract review — Synthetic",
+    "## Recommended actions",
+    "Recommendation: attach a new Exhibit A rate schedule before signing.",
+    "Proposed fallback language:",
+    "```text",
+    "Vendor shall provide rates in Exhibit A.",
+    "```",
+  ].join("\n");
+  assert.deepEqual(validateReportGrounding(proposedNew, [sampleDoc], { checkChecklist: false }), []);
+});
+
+test("registerReportGrounding injects verified single-line analyst quotes on due-diligence report start", (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-report-quotes-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(path.join(cwd, "room"));
+  writeFileSync(path.join(cwd, "room", "01-agreement.md"), sampleDoc.text);
+  const db = new RunStore(cwd);
+  t.after(() => db.close());
+  db.createRun({ id: "dd-run", workflow: "due-diligence", title: "DD", params: { target: "room" } });
+  db.appendEvent({ runId: "dd-run", type: "node_session", summary: "Report", detail: "report-session" });
+  db.appendEvent({
+    runId: "dd-run",
+    type: "node_completed",
+    label: "analyse",
+    outputName: "findings",
+    summary: "Findings",
+    detail: JSON.stringify([{
+      source: "room/01-agreement.md",
+      status: "reviewed",
+      parties: [],
+      findings: [{
+        topic: "Liability cap",
+        severity: "HIGH",
+        quote: "Liability is capped at three months of fees paid under the applicable order.",
+      }],
+      missingMaterials: [],
+      unsupported: [],
+    }]),
+  });
+
+  const handlers = new Map<string, Function>();
+  registerReportGrounding({ on: (event: string, fn: Function) => handlers.set(event, fn) } as any, () => db);
+  const injected = handlers.get("before_agent_start")!(
+    { prompt: "Diligence boundary: report\nWrite report." },
+    { cwd, sessionManager: { getSessionFile: () => "report-session", getSessionDir: () => cwd } },
+  );
+  assert.equal(injected?.message?.customType, "orchestrator:diligence-verified-quotes");
+  assert.match(injected?.message?.content ?? "", /`room\/01-agreement\.md` \(Liability cap\): "Liability is capped at three months of fees paid under the applicable order\."/);
+});
+
+test("closestSourceLine extracts verbatim sentences from long paragraphs (>350 chars)", () => {
+  const longPara = [
+    "Section 8.1 sets out general procedural mechanics for closing deliveries across multiple jurisdictions and counterparties without altering purchase price adjustments.",
+    "Section 8.2 states that closing must occur before the date that is six months following execution of the definitive agreement (the \"Outside Date\").",
+    "Section 8.3 adds customary notice requirements, electronic counterpart execution rules, and administrative wire transfer coordination steps for closing.",
+  ].join(" ");
+  assert.ok(longPara.length > 350);
+  const longDoc = { name: "room/01-long.md", text: longPara };
+  const matched = closestSourceLine(longDoc.text, "six months following execution Outside Date");
+  assert.equal(
+    matched,
+    "Section 8.2 states that closing must occur before the date that is six months following execution of the definitive agreement (the \"Outside Date\").",
+  );
 });
