@@ -75,7 +75,15 @@ export function withDiligenceFindings(draft: string, findings: Finding[]): strin
       (AVAILABILITY.test(line) && /%|\b(?:monthly|termination|threshold)\b/i.test(line)) ||
       /\bconsecutive months?\b.*\bterminat/i.test(line))) || (valuation && VALUATION.test(line));
 
-  const retained = draft.split(/\r?\n/).map((line) => {
+  let inSourceChecked = false;
+  const withoutPrior = draft.split(/\r?\n/).filter((line) => {
+    if (/^#{1,2}\s/.test(line)) {
+      inSourceChecked = /^##\s+Source-checked findings\s*$/i.test(line.trim());
+    }
+    return !inSourceChecked;
+  });
+
+  const retained = withoutPrior.map((line) => {
     if (!reserved(line)) return line;
     if (/^\s*(?:[-*+|#>]|\d+[.)])/.test(line)) return "";
     return splitSentences(line).filter((sentence) => !reserved(sentence)).join(" ");
@@ -99,7 +107,7 @@ export function withDiligenceFindings(draft: string, findings: Finding[]): strin
 export function registerDiligenceEvidence(pi: ExtensionAPI, pinnedRecord?: (ctx: ExtensionContext) => Doc[] | undefined): void {
   let findings: Finding[] = [];
   pi.on("before_agent_start", ({ prompt }, ctx) => {
-    const source = /^(?:(?:Required source: [^\r\n]+|Diligence boundary: (?:synthesis|report))\r?\n)?Diligence evidence: ([^\r\n]+)/.exec(prompt)?.[1];
+    const source = /^(?:(?:Required source: [^\r\n]+|Diligence boundary: (?:synthesis|draft-report|report))\r?\n)?Diligence evidence: ([^\r\n]+)/.exec(prompt)?.[1];
     // A result-recovery turn has no declaration and keeps the facts captured for this task.
     if (prompt !== RESULT_RECOVERY_PROMPT) {
       findings = [];

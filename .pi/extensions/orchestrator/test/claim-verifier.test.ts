@@ -154,3 +154,130 @@ test("formatClaimVerificationBrief orders sources deterministically and respects
   assert.match(bounded, /room\/01-msa\.md/);
   assert.match(bounded, /omitted by byte budget: room\/03-huge\.md/);
 });
+
+test("verifyDraftClaims P2 fixes: cross-doc prose reference, verified verbatim quotes, Source-checked findings skip, Article V, and direction verb edge cases", () => {
+  const docEscrow = {
+    name: "room/03-spa.md",
+    text: [
+      "# Stock Purchase Agreement",
+      "Article V Indemnification governs post-closing claims.",
+      "Section 9.1 Escrow: Buyer holds $2,000,000 in escrow for twelve months.",
+      "Historical note: fees grew from $10M to $8M due to a stated clerical table inversion.",
+      "Formula note: 10% of $50,000,000 ($8,000,000) appears in the unadjusted appendix.",
+    ].join("\n"),
+  };
+
+  // P2 #1: referencing a second document by acronym/title or separate structural ref must NOT false-flag,
+  // and prose-only acronym mentions or separate sentences in a multi-sentence paragraph must NOT false-flag.
+  const proseCrossDoc = [
+    "# Due diligence — Synthetic",
+    "## Cross-document findings",
+    "- `room/01-msa.md` Section 4.2 caps fees while the SPA Section 9.1 holds $2,000,000 in escrow.",
+    "- `room/01-msa.md` Section 4.2 interacts with Section 9.1 escrow holdback.",
+    "- `room/01-msa.md` Section 4.2 caps liability while the Data Processing Addendum sets a $1,500,000 threshold.",
+    "Annual covered volume is $1,500,000 across transactions. The MSA adds no separate processing protections.",
+    "Annual covered volume is $1,500,000 across transactions. See `room/01-msa.md` for general service terms.",
+  ].join("\n");
+  assert.deepEqual(verifyDraftClaims(proseCrossDoc, [docAlpha, docBeta, docEscrow]), []);
+
+  // Still catches direct conjoined misattribution ("`01-msa.md` Section 4.2 and Section 6.3").
+  const conjoinedBad = "# Due diligence — Synthetic\n## Risk matrix\n- `room/01-msa.md` Section 4.2 and Section 6.3 govern breach notice.\n";
+  assert.ok(verifyDraftClaims(conjoinedBad, [docAlpha, docBeta]).some((i) => i.kind === "attribution" && /Section 6\.3/.test(i.message)));
+
+  // P2 #2: verbatim source quotes containing contradictory arithmetic or direction must NOT be flagged.
+  const quotedSourceError = [
+    "# Due diligence — Synthetic",
+    "## Cross-document findings",
+    "The record literally states \"fees grew from $10M to $8M\" and \"10% of $50,000,000 ($8,000,000)\".",
+    "> fees grew from $10M to $8M due to a stated clerical table inversion.",
+  ].join("\n");
+  assert.deepEqual(verifyDraftClaims(quotedSourceError, [docEscrow]), []);
+
+  // Unverified prose with the same error IS still flagged.
+  const unquotedError = "# Due diligence — Synthetic\n## Findings\nOur analysis shows fees grew from $10M to $8M.\n";
+  assert.ok(verifyDraftClaims(unquotedError, [docEscrow]).some((i) => i.kind === "direction"));
+
+  // P2 #3: mechanically appended `## Source-checked findings` section is skipped cleanly.
+  const sourceChecked = [
+    "# Due diligence — Synthetic",
+    "## Source-checked findings",
+    "### Service level condition",
+    "Source: `room/01-msa.md`",
+    "Unverified note: 10% of $50,000,000 ($8,000,000) and fees grew from $10M to $8M.",
+  ].join("\n");
+  assert.deepEqual(verifyDraftClaims(sourceChecked, [docAlpha]), []);
+
+  // P2 #4: Article V (and Article X/XX) are matched and verified against the pinned record.
+  const validArticleV = "# Contract review — Synthetic\n## Synthesis\nUnder Article V of `room/03-spa.md`, post-closing claims apply.\n";
+  assert.deepEqual(verifyDraftClaims(validArticleV, [docEscrow]), []);
+  const missingArticleV = "# Contract review — Synthetic\n## Synthesis\nUnder Article V of `room/01-msa.md`, indemnity applies.\n";
+  assert.ok(verifyDraftClaims(missingArticleV, [docAlpha]).some((i) => i.kind === "attribution" && /Article V/.test(i.message)));
+
+  // P2 #5: direction verb picker handles participles ("falling"), neutral transitions ("moving"),
+  // unlisted participles ("drifting"), and multiple from/to spans in the same clause.
+  const directionEdgeValid = [
+    "# Due diligence — Synthetic",
+    "## Cross-document findings",
+    "Revenue increased sharply, falling from $10M to $8M in Q4.",
+    "Revenue increased in Q1, moving from $10M to $8M after reclassifying rebates.",
+    "Revenue increased in Q1, drifting from $10M to $8M on seasonal timing.",
+    "Revenue increased from $8M to $10M, and expenses shifted from $5M to $3M.",
+  ].join("\n");
+  assert.deepEqual(verifyDraftClaims(directionEdgeValid, [docAlpha]), []);
+
+  const directionEdgeInvalid = [
+    "# Due diligence — Synthetic",
+    "## Cross-document findings",
+    "Revenue increased sharply, falling from $8M to $10M in Q4.",
+    "Revenue increased for hosting from $12M to $9M.",
+  ].join("\n");
+  const dirIssues = verifyDraftClaims(directionEdgeInvalid, [docAlpha]).filter((i) => i.kind === "direction");
+  assert.equal(dirIssues.length, 2);
+  assert.ok(dirIssues.some((i) => /falling from \$8M to \$10M/.test(i.message)));
+  assert.ok(dirIssues.some((i) => /increased from \$12M to \$9M/.test(i.message)));
+});
+
+test("verifyDraftClaims enforces general semantic abstention: market-standard, unstated intent/motive, and cross-record silence claims", () => {
+  const docTerms = {
+    name: "room/01-terms.md",
+    text: [
+      "# Commercial Agreement",
+      "## Governing Law",
+      "This Agreement is governed by the laws of the State of New York.",
+      "## Escrow",
+      "Escrow: TBD (to be agreed prior to closing).",
+      "## Confidentiality",
+      "Confidential information shall be protected for thirty-six months.",
+    ].join("\n"),
+  };
+
+  // Rejects unstated market-standard, counterparty motive, and false silence claims across read docs.
+  const bad = [
+    "# Contract review — Synthetic",
+    "## Arbitrator's synthesis",
+    "- The liability cap is below market standard and deviates from industry practice.",
+    "- Seller deliberately structured the schedule to evade liability and appears desperate to close.",
+    "- The agreement is silent on governing law.",
+    "- The deal room does not address breach notification.",
+  ].join("\n");
+  const issues = verifyDraftClaims(bad, [docTerms, docBeta]);
+  const abstentions = issues.filter((i) => i.kind === "abstention");
+  assert.ok(abstentions.some((i) => /below market standard/i.test(i.message)));
+  assert.ok(abstentions.some((i) => /deliberately structured/i.test(i.message)));
+  assert.ok(abstentions.some((i) => /governing law/i.test(i.message) && /room\/01-terms\.md/.test(i.message)));
+  assert.ok(abstentions.some((i) => /breach notification/i.test(i.message) && /room\/02-dpa\.md/.test(i.message)));
+
+  // Allows valid legal terms, [VERIFY]-marked external context, proposed clauses, TBD silence, single-doc scoped silence, and sub-detail silence.
+  const valid = [
+    "# Contract review — Synthetic",
+    "## Arbitrator's synthesis",
+    "- Carve out fraud, willful misconduct, and intentional breach from the liability cap.",
+    "- Assess whether this cap aligns with market standard [VERIFY].",
+    "- The agreement is silent on escrow.",
+    "- `room/01-terms.md` is silent on breach notification.",
+    "- The agreement is silent on whether governing law overrides local privacy rules.",
+    "- The agreement is silent on force majeure.",
+    "- Proposed fallback language: Vendor shall maintain industry-standard security controls.",
+  ].join("\n");
+  assert.deepEqual(verifyDraftClaims(valid, [docTerms, docBeta]), []);
+});

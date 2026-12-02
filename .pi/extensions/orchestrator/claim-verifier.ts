@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { markdownLines } from "./attorney-checklist.ts";
-import { splitSentences, type Doc } from "./guards.ts";
+import { locateVerbatimQuote, splitSentences, type Doc } from "./guards.ts";
 import { readQuantities } from "./quantities.ts";
 
 export interface ClaimIssue {
@@ -8,7 +8,7 @@ export interface ClaimIssue {
   message: string;
 }
 
-const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages)\b/i;
+const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages|Source-checked findings)\b/i;
 const MISSING_MATERIALS_HEADING = /^Missing materials\b/i;
 const PROPOSED_LINE = /\b(?:proposed\s+(?:fallback\s+)?(?:language|redline|clause|wording|revision|text)|fallback\s+(?:language|clause|wording|redline)|suggested\s+(?:redline|language|wording|clause)|draft\s+(?:clause|language|redline)|replace\s+with|revise\s+to|amend\s+to\s+read)/i;
 const RECOMMENDATION_LINE = /\b(?:Recommendation:|Proposed\s+fallback|proposed\s+(?:escrow|holdback|cap|basket|indemnity|adjustment|re-?basing)|recommended\s+(?:escrow|holdback|cap|adjustment))\b/i;
@@ -250,9 +250,11 @@ function checkArithmeticLine(line: string, out: ClaimIssue[]): void {
 // 2. Direction-of-Change & Polarity Consistency
 // ---------------------------------------------------------------------------
 
-const UPWARD_VERB = /\b(increased|grew|rose|expanded|climbed|jumped|surged|raised|escalated|accelerated|went\s+up)\b/i;
-const DOWNWARD_VERB = /\b(decreased|declined|dropped|fell|shrank|contracted|reduced|lowered|compressed|slowed|went\s+down)\b/i;
-const CLAUSE_BREAK_WORDS = /\b(?:while|whereas|but|however|compared|versus|vs\.?|though|although)\b/i;
+const UPWARD_VERB = /\b(increased|increasing|grew|growing|rose|rising|expanded|expanding|climbed|climbing|jumped|jumping|surged|surging|raised|raising|escalated|escalating|accelerated|accelerating|widened|widening|spiked|spiking|soared|soaring|rebounded|rebounding|went\s+up)\b/i;
+const DOWNWARD_VERB = /\b(decreased|decreasing|declined|declining|dropped|dropping|fell|falling|shrank|shrinking|contracted|reduced|reducing|lowered|lowering|compressed|compressing|slowed|slowing|dipped|dipping|slipped|slipping|eroded|eroding|narrowed|narrowing|slid|sliding|plunged|plunging|tumbled|tumbling|slumped|slumping|went\s+down)\b/i;
+const NEUTRAL_CHANGE_VERB = /\b(moved|moving|shifted|shifting|changed|changing|ranged|ranging|varied|varying|spanned|spanning|extended|extending|adjusted|adjusting|revised|revising|amended|amending|reset|resetting|transitioned|transitioning|moderated|moderating|softened|softening|normalized|normalizing|tapered|tapering|eased|easing|stepped|stepping|went|going|ran|running)\b/i;
+const CLAUSE_BREAK_RE = /\b(?:while|whereas|but|however|compared|versus|vs\.?|though|although|yet)\b|,\s*(?:and|with|as|where|which)\b/i;
+const TRAILING_PARTICIPLE_RE = /(?:^|\s)(?:(\b(?:of|for|in|on|at|to|by|after|before|during|through|without|upon|under|over|from)\s+))?([a-z]{4,}ing)\s*$/i;
 
 const FROM_TO_RE = new RegExp(
   `\\bfrom\\s+(?:approximately\\s+|approx\\.?\\s*|~|≈)?(${NUMBER_ATOM})\\s+to\\s+(?:approximately\\s+|approx\\.?\\s*|~|≈)?(${NUMBER_ATOM})`,
@@ -286,11 +288,16 @@ function checkDirectionLine(line: string, out: ClaimIssue[]): void {
   // 2b. Directional verb + "from A to B" (+ optional percentage change)
   for (const sentence of splitSentences(plain)) {
     for (const clause of sentence.split(/[;—]/)) {
+      let prevMatchEnd = 0;
       for (const m of clause.matchAll(FROM_TO_RE)) {
+        const matchStart = m.index!;
+        const matchEnd = matchStart + m[0].length;
         const rawA = m[1].trim();
         const rawB = m[2].trim();
         let a = parseScaledAmount(rawA);
         const b = parseScaledAmount(rawB);
+        const prefixStart = Math.max(prevMatchEnd, matchStart - 70);
+        prevMatchEnd = matchEnd;
         if (!a || !b) continue;
 
         // Inherit trailing unit when written only on B (e.g., "from 60 to 116 days", "from 10 to 15%").
@@ -301,21 +308,42 @@ function checkDirectionLine(line: string, out: ClaimIssue[]): void {
         // Skip calendar year ranges ("declined from 2024 to 2025").
         if (a.isInteger4DigitYear && b.isInteger4DigitYear) continue;
 
-        const prefix = clause.slice(Math.max(0, m.index! - 70), m.index!);
-        // Only inspect text after any contrast conjunction so "revenue grew while cash fell from X to Y" binds to "fell".
-        const contrastSplit = prefix.split(CLAUSE_BREAK_WORDS);
+        const prefix = clause.slice(prefixStart, matchStart);
+        // Only inspect text after any contrast conjunction or coordinate clause starter so
+        // "revenue grew while cash fell from X to Y" or "grew, and costs moved from X to Y" binds locally.
+        const contrastSplit = prefix.split(CLAUSE_BREAK_RE);
         const localPrefix = contrastSplit[contrastSplit.length - 1];
 
         const upMatch = [...localPrefix.matchAll(new RegExp(UPWARD_VERB.source, "gi"))].at(-1);
         const downMatch = [...localPrefix.matchAll(new RegExp(DOWNWARD_VERB.source, "gi"))].at(-1);
+        const neutralMatch = [...localPrefix.matchAll(new RegExp(NEUTRAL_CHANGE_VERB.source, "gi"))].at(-1);
+
         let direction: "up" | "down" | undefined;
         let verb = "";
+        let verbEnd = -1;
         if (upMatch && (!downMatch || (upMatch.index ?? 0) > (downMatch.index ?? 0))) {
           direction = "up";
           verb = upMatch[1];
+          verbEnd = (upMatch.index ?? 0) + upMatch[0].length;
         } else if (downMatch) {
           direction = "down";
           verb = downMatch[1];
+          verbEnd = (downMatch.index ?? 0) + downMatch[0].length;
+        }
+
+        // If a neutral transition verb sits closer to "from A to B" than the matched directional verb,
+        // do not bind the earlier directional verb across it.
+        if (direction && neutralMatch && (neutralMatch.index ?? -1) >= verbEnd) {
+          direction = undefined;
+        }
+        // Similarly, if an unlisted bare participle (e.g. "drifting from X to Y", not preceded by a
+        // preposition like "for hosting") sits immediately before "from" after the matched verb, unbind.
+        if (direction && verbEnd >= 0) {
+          const tail = localPrefix.slice(verbEnd);
+          const trailingPart = TRAILING_PARTICIPLE_RE.exec(tail);
+          if (trailingPart && !trailingPart[1]) {
+            direction = undefined;
+          }
         }
 
         let directionValid = true;
@@ -365,10 +393,12 @@ interface StructuralRef {
   kind: "section" | "note" | "attachment";
   label: string;
   token: string;
+  index: number;
+  end: number;
 }
 
 const DOTTED_STRUCT_RE = /\b(Section|Sec\.?|Clause|Article)\s+(\d+(?:\.\d+)+(?:\([a-z0-9]+\))?)|§\s*(\d+(?:\.\d+)+(?:\([a-z0-9]+\))?)/gi;
-const SINGLE_STRUCT_RE = /\b(Section|Clause)\s+(\d+)(?![0-9.A-Za-z])|\b(Article)\s+(\d+|X(?:IX|IV|V?I{0,3})|IX|IV|V?I{1,3})(?![0-9.A-Za-z])|§\s*(\d+)(?![0-9.A-Za-z])/g;
+const SINGLE_STRUCT_RE = /\b(Section|Clause)\s+(\d+)(?![0-9.A-Za-z])|\b(Article)\s+(\d+|X{1,3}(?:IX|IV|V?I{0,3})|IX|IV|VI{0,3}|I{1,3})(?![0-9.A-Za-z])|§\s*(\d+)(?![0-9.A-Za-z])/g;
 const NOTE_STRUCT_RE = /\bNote\s+(\d+)(?![0-9.])/g;
 const ATTACHMENT_STRUCT_RE = /\b(Exhibit|Schedule|Annex|Appendix)\s+([A-Z](?![a-z])|[0-9]+(?:\.[0-9]+)*)\b/g;
 const PROPOSED_STRUCT_PREFIX = /\b(?:new|proposed|add|insert|create|adopt|append|establish)\s+(?:a\s+|an\s+)?$/i;
@@ -376,32 +406,33 @@ const PROPOSED_STRUCT_PREFIX = /\b(?:new|proposed|add|insert|create|adopt|append
 function extractStructuralRefs(line: string): StructuralRef[] {
   const refs: StructuralRef[] = [];
   const seen = new Set<string>();
-  const add = (kind: StructuralRef["kind"], label: string, token: string, index: number) => {
+  const add = (kind: StructuralRef["kind"], label: string, token: string, index: number, length: number) => {
     const before = line.slice(Math.max(0, index - 25), index);
     if (PROPOSED_STRUCT_PREFIX.test(before)) return;
     const key = `${kind}:${token.toLowerCase()}`;
     if (seen.has(key)) return;
     seen.add(key);
-    refs.push({ kind, label, token });
+    refs.push({ kind, label, token, index, end: index + length });
   };
 
   for (const m of line.matchAll(DOTTED_STRUCT_RE)) {
     const num = m[2] ?? m[3];
     const label = m[1] ? `${m[1]} ${num}` : `§${num}`;
-    add("section", label, num, m.index!);
+    add("section", label, num, m.index!, m[0].length);
   }
   for (const m of line.matchAll(SINGLE_STRUCT_RE)) {
     const kw = m[1] ?? m[3];
     const num = m[2] ?? m[4] ?? m[5];
     const label = kw ? `${kw} ${num}` : `§${num}`;
-    add("section", label, num, m.index!);
+    add("section", label, num, m.index!, m[0].length);
   }
   for (const m of line.matchAll(NOTE_STRUCT_RE)) {
-    add("note", `Note ${m[1]}`, m[1], m.index!);
+    add("note", `Note ${m[1]}`, m[1], m.index!, m[0].length);
   }
   for (const m of line.matchAll(ATTACHMENT_STRUCT_RE)) {
-    add("attachment", `${m[1]} ${m[2]}`, `${m[1]} ${m[2]}`, m.index!);
+    add("attachment", `${m[1]} ${m[2]}`, `${m[1]} ${m[2]}`, m.index!, m[0].length);
   }
+  refs.sort((a, b) => a.index - b.index);
   return refs;
 }
 
@@ -427,27 +458,131 @@ function hasStructuralRef(text: string, ref: StructuralRef): boolean {
 
 const DISTINCTIVE_DOLLAR_RE = /\$[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?\b|\$[0-9]+(?:\.[0-9]+)?\s*(?:thousand|million|billion|MM|M|B|bn|k|K)(?![A-Za-z])/gi;
 const BACKTICK_DOC_RE = /`([A-Za-z0-9_./-]+\.(?:md|markdown|pdf|txt|docx?))`/gi;
+const COMMON_SHORT_WORDS = new Set([
+  "IN", "AT", "AS", "OR", "IF", "NO", "TO", "OF", "IS", "IT", "BE", "BY", "DO", "ON", "UP", "US", "WE", "SO",
+  "AN", "AM", "HE", "ME", "MY", "GO", "ALL", "AND", "ARE", "BUT", "FOR", "HAS", "NOT", "THE", "WAS", "ITS",
+  "MAY", "CAN", "NEW", "NOW", "OLD", "ONE", "OUR", "OUT", "OWN", "PER", "SET", "TWO", "USE", "WAY", "WHO",
+  "WHY", "YES", "YET", "END", "FEE", "LAW", "NET", "PAY", "SUM", "TAX", "CAP", "DOC", "FILE", "PART", "TERM",
+  "DATA", "RISK", "DEAL", "LIST", "NOTE", "PLAN", "RATE", "TIME", "YEAR", "DATE", "FORM", "ITEM", "LINE",
+]);
+const TITLE_STOP_WORDS = new Set(["of", "the", "and", "for", "to", "in", "on", "as", "by", "at", "or", "a", "an"]);
 
-function findMentionedDocs(line: string, docs: readonly Doc[]): Doc[] {
-  const matched: Doc[] = [];
+interface DocAliasIndex {
+  doc: Doc;
+  base: string;
+  titles: string[];
+  acronyms: string[];
+}
+
+function buildDocAliasIndex(docs: readonly Doc[]): DocAliasIndex[] {
   const baseCounts = new Map<string, number>();
-  for (const d of docs) {
-    const base = path.basename(d.name).toLowerCase();
-    baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
-  }
-  for (const doc of docs) {
+  const titleCounts = new Map<string, number>();
+  const acronymCounts = new Map<string, number>();
+
+  const rawEntries = docs.map((doc) => {
+    const base = path.basename(doc.name);
+    const stem = base.replace(/\.(?:md|markdown|pdf|txt|docx?)$/i, "").replace(/^\d+[-_\s]+/, "");
+    const titles: string[] = [];
+    const acronyms: string[] = [];
+
+    // First H1 heading (e.g., "# Data Processing Addendum")
+    const h1 = /^#\s+([^\r\n]+)/m.exec(doc.text)?.[1]?.replace(/[*_`]/g, "").trim();
+    if (h1 && h1.length >= 5) {
+      titles.push(h1);
+      const words = h1.split(/[\s/&—–-]+/).filter((w) => /^[A-Za-z]+$/.test(w) && !TITLE_STOP_WORDS.has(w.toLowerCase()));
+      if (words.length >= 2 && words.length <= 5) {
+        const init = words.map((w) => w[0].toUpperCase()).join("");
+        if (init.length >= 2 && init.length <= 5 && !COMMON_SHORT_WORDS.has(init)) acronyms.push(init);
+      }
+    }
+
+    // Human-readable multi-word stem (e.g., "balance-sheet" -> "balance sheet")
+    const stemWords = stem.split(/[-_\s]+/).filter((w) => /^[A-Za-z]{2,}$/.test(w));
+    if (stemWords.length >= 2) {
+      const phrase = stemWords.join(" ");
+      if (phrase.length >= 6) titles.push(phrase);
+    }
+    for (const token of stemWords) {
+      if (token.length >= 2 && token.length <= 5) {
+        const upper = token.toUpperCase();
+        if (!COMMON_SHORT_WORDS.has(upper)) acronyms.push(upper);
+      }
+    }
+
+    const uniqTitles = [...new Set(titles.map((t) => t.toLowerCase()))];
+    const uniqAcronyms = [...new Set(acronyms)];
+    baseCounts.set(base.toLowerCase(), (baseCounts.get(base.toLowerCase()) ?? 0) + 1);
+    for (const t of uniqTitles) titleCounts.set(t, (titleCounts.get(t) ?? 0) + 1);
+    for (const a of uniqAcronyms) acronymCounts.set(a, (acronymCounts.get(a) ?? 0) + 1);
+
+    return { doc, base, uniqTitles, uniqAcronyms };
+  });
+
+  return rawEntries.map(({ doc, base, uniqTitles, uniqAcronyms }) => ({
+    doc,
+    base: baseCounts.get(base.toLowerCase()) === 1 ? base : "",
+    titles: uniqTitles.filter((t) => titleCounts.get(t) === 1),
+    acronyms: uniqAcronyms.filter((a) => acronymCounts.get(a) === 1),
+  }));
+}
+
+function findExplicitlyCitedDocs(text: string, index: readonly DocAliasIndex[]): Doc[] {
+  const matched: Doc[] = [];
+  for (const { doc, base } of index) {
     const fullRe = new RegExp(`(?<![A-Za-z0-9_./-])${escapeRegex(doc.name)}(?![A-Za-z0-9_.-])`, "i");
-    if (fullRe.test(line)) {
+    if (fullRe.test(text)) {
       matched.push(doc);
       continue;
     }
-    const base = path.basename(doc.name);
-    if (baseCounts.get(base.toLowerCase()) === 1) {
+    if (base) {
       const baseRe = new RegExp(`(?<![A-Za-z0-9_./-])${escapeRegex(base)}(?![A-Za-z0-9_.-])`, "i");
-      if (baseRe.test(line)) matched.push(doc);
+      if (baseRe.test(text)) {
+        matched.push(doc);
+      }
     }
   }
   return matched;
+}
+
+function findProseMentionedDocs(text: string, index: readonly DocAliasIndex[]): Doc[] {
+  const matched: Doc[] = [];
+  for (const entry of index) {
+    const { doc, base, titles, acronyms } = entry;
+    const fullRe = new RegExp(`(?<![A-Za-z0-9_./-])${escapeRegex(doc.name)}(?![A-Za-z0-9_.-])`, "i");
+    if (fullRe.test(text)) {
+      matched.push(doc);
+      continue;
+    }
+    if (base) {
+      const baseRe = new RegExp(`(?<![A-Za-z0-9_./-])${escapeRegex(base)}(?![A-Za-z0-9_.-])`, "i");
+      if (baseRe.test(text)) {
+        matched.push(doc);
+        continue;
+      }
+    }
+    if (titles.some((t) => new RegExp(`\\b${escapeRegex(t)}\\b`, "i").test(text))) {
+      matched.push(doc);
+      continue;
+    }
+    if (acronyms.some((a) => new RegExp(`(?<![A-Za-z])${escapeRegex(a)}(?![A-Za-z])`).test(text))) {
+      matched.push(doc);
+    }
+  }
+  return matched;
+}
+
+const DIRECT_CONJUNCTION_RE = /^\s*(?:,|and|&|\/|or)\s*$/i;
+
+function isConjoinedToCitedRef(line: string, ref: StructuralRef, citedRefs: readonly StructuralRef[]): boolean {
+  for (const prev of citedRefs) {
+    if (prev.end <= ref.index && ref.index - prev.end <= 12) {
+      if (DIRECT_CONJUNCTION_RE.test(line.slice(prev.end, ref.index))) return true;
+    }
+    if (ref.end <= prev.index && prev.index - ref.end <= 12) {
+      if (DIRECT_CONJUNCTION_RE.test(line.slice(ref.end, prev.index))) return true;
+    }
+  }
+  return false;
 }
 
 function dollarMatchesText(dollar: string, text: string): boolean {
@@ -465,12 +600,216 @@ function dollarMatchesText(dollar: string, text: string): boolean {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// 4. General Semantic Abstention & Cross-Record Silence Verification
+// ---------------------------------------------------------------------------
+
+const foldWhitespace = (text: string) => text.replace(/\s+/gu, " ").trim();
+
+/** Strip double-quoted spans and blockquotes verified verbatim in a pinned source so quoted source prose is never flagged. */
+function stripVerifiedVerbatimQuotes(line: string, foldedSources: readonly string[]): string {
+  const bq = /^\s*>\s+(.+)$/.exec(line);
+  if (bq) {
+    const folded = foldWhitespace(bq[1]);
+    if (folded && foldedSources.some((hay) => Boolean(locateVerbatimQuote(hay, folded)))) {
+      return "";
+    }
+  }
+  return line.replace(/"([^"\n]+)"|“([^”\n]+)”/g, (whole, straight?: string, curly?: string) => {
+    const inner = (straight ?? curly ?? "").trim();
+    if (!inner) return whole;
+    const folded = foldWhitespace(inner);
+    return foldedSources.some((hay) => Boolean(locateVerbatimQuote(hay, folded))) ? " " : whole;
+  });
+}
+
+const MARKET_STANDARD_RE = /\b(?:(?:below|above|off|non)[- ]market(?:[- ]standard)?|market[- ]standard|industry[- ]standard|market\s+(?:practice|norms?|benchmarks?|expectations?|convention)|industry\s+(?:practice|norms?|benchmarks?)|commercially\s+standard)\b/i;
+
+const UNSTATED_MOTIVE_RE = new RegExp(
+  [
+    "\\b(?:deliberately|intentionally|knowingly|purposefully|strategically)\\s+(?:structured|drafted|designed|engineered|omitted|concealed|hidden|hid|masked|obscured|inflated|timed|framed|crafted|inserted|carved\\s+out|sought\\s+to|aimed\\s+to|intended\\s+to)\\b",
+    "\\b(?:designed|engineered|structured|crafted|intended)\\s+to\\s+(?:conceal|mask|obscure|hide|evade|inflate|mislead|disguise|circumvent)\\b",
+    "\\b(?:seller(?:'s|s')?|vendor(?:'s|s')?|supplier(?:'s|s')?|counterparty(?:'s)?|management(?:'s)?|target(?:'s)?|company(?:'s)?|founder(?:'s|s')?|licensor(?:'s)?)\\s+(?:motive|motives|motivation|ulterior\\s+motive|desperation|hidden\\s+agenda|true\\s+intent|underlying\\s+intent)\\b",
+    "\\b(?:motivated\\s+by|acting\\s+in\\s+bad\\s+faith|under\\s+(?:financial|liquidity|time|closing|investor|board|market)\\s+pressure|desperate\\s+to\\s+close|eager\\s+to\\s+close|anxious\\s+to\\s+close)\\b",
+  ].join("|"),
+  "i",
+);
+
+interface CanonicalTopic {
+  label: string;
+  draftMatch: RegExp;
+  sourceMatch: RegExp;
+}
+
+const CANONICAL_LEGAL_TOPICS: readonly CanonicalTopic[] = [
+  { label: "governing law", draftMatch: /^(?:governing\s+law|choice\s+of\s+law)$/, sourceMatch: /\b(?:governing\s+law|choice\s+of\s+law|governed\s+by\s+the\s+laws?)\b/i },
+  { label: "dispute resolution", draftMatch: /^(?:dispute\s+resolution|arbitration)$/, sourceMatch: /\b(?:dispute\s+resolution|arbitration|arbitrated|exclusive\s+jurisdiction)\b/i },
+  { label: "confidentiality", draftMatch: /^(?:confidentiality|non-?disclosure)$/, sourceMatch: /\b(?:confidentiality|confidential\s+information|non-?disclosure)\b/i },
+  { label: "indemnification", draftMatch: /^(?:indemnification|indemnity)$/, sourceMatch: /\b(?:indemnification|indemnify|indemnifies|indemnity)\b/i },
+  { label: "limitation of liability", draftMatch: /^(?:limitation\s+of\s+liability|liability\s+cap)$/, sourceMatch: /\b(?:limitation\s+of\s+liability|liability\s+cap|aggregate\s+liability)\b/i },
+  { label: "survival", draftMatch: /^survival$/, sourceMatch: /(?:^#{1,6}\s+[^\n]*\bsurvival\b|\bsurvival\s+period\b|\bsurvive(?:s|d)?\s+(?:closing|termination|for\s+\d+|for\s+(?:one|two|three|four|five|six|twelve|eighteen|twenty|thirty)))/im },
+  { label: "non-compete", draftMatch: /^non-?compet(?:e|ition)$/, sourceMatch: /\b(?:non-?compet(?:e|ition)|shall\s+not\s+compete|covenant\s+not\s+to\s+compete)\b/i },
+  { label: "non-solicitation", draftMatch: /^non-?solicit(?:ation)?$/, sourceMatch: /\b(?:non-?solicit(?:ation)?|shall\s+not\s+solicit)\b/i },
+  { label: "force majeure", draftMatch: /^force\s+majeure$/, sourceMatch: /\bforce\s+majeure\b/i },
+  { label: "assignment", draftMatch: /^assignment$/, sourceMatch: /(?:^#{1,6}\s+[^\n]*\bassignment\b|\b(?:assign(?:ment)?\s+(?:clause|provision|right|restriction)|may\s+not\s+assign|shall\s+not\s+assign|prior\s+written\s+consent[^\n.]{0,50}\bassign))/im },
+  { label: "change of control", draftMatch: /^change[- ]of[- ]control$/, sourceMatch: /\bchange[- ]of[- ]control\b/i },
+  { label: "breach notification", draftMatch: /^(?:(?:data|security)\s+)?breach\s+notif(?:ication|y|ying|ies|ice)$|^(?:data|security)\s+breach\s+notice$/, sourceMatch: /\b(?:breach\s+notif(?:ication|y)|notify[^\n.]{0,60}\bbreach|notifies[^\n.]{0,60}\bbreach|security\s+notice)\b/i },
+  { label: "sub-processors", draftMatch: /^sub-?processors?$/, sourceMatch: /\bsub-?processors?\b/i },
+  { label: "audit rights", draftMatch: /^audit(?:\s+rights?)?$/, sourceMatch: /\baudit\s+rights?\b|\bright\s+to\s+audit\b/i },
+  { label: "escrow", draftMatch: /^escrow$/, sourceMatch: /\bescrow\b/i },
+  { label: "interim covenants", draftMatch: /^interim(?:\s+operating)?\s+covenants?$/, sourceMatch: /\b(?:interim(?:\s+operating)?\s+covenants?|ordinary\s+course\s+of\s+business)\b/i },
+  { label: "restrictive covenants", draftMatch: /^restrictive\s+covenants?$/, sourceMatch: /\b(?:restrictive\s+covenants?|non-?compet(?:e|ition)|non-?solicit(?:ation)?)\b/i },
+  { label: "outside date", draftMatch: /^(?:outside\s+date|drop-?dead\s+date|termination\s+date)$/, sourceMatch: /\b(?:outside\s+date|drop-?dead\s+date|end\s+date)\b/i },
+  { label: "termination", draftMatch: /^termination$/, sourceMatch: /(?:^#{1,6}\s+[^\n]*\btermination\b|\b(?:may\s+terminate|right\s+to\s+terminate|termination\s+(?:for\s+cause|for\s+convenience|upon|by\s+either|rights?)))/im },
+  { label: "insurance", draftMatch: /^insurance$/, sourceMatch: /\b(?:insurance\s+(?:policy|coverage|limit|retention|requirement)|r&w\s+insurance|rwi\s+policy)\b/i },
+];
+
+const SILENCE_AFTER_RE = /\b(?:is|are|remains?)\s+silent\s+(?:on|as\s+to|regarding|about|with\s+respect\s+to)\s+([^.,;:\n)]+?)(?=[.,;:\n)]|\s+\b(?:but|however|while|whereas|though|although|except|unless)\b|$)/gi;
+const SILENCE_DOES_NOT_RE = /\b(?:does\s+not|do\s+not|fails?\s+to)\s+(?:address|mention|specify|state|include|contain\s+any\s+(?:provision|clause|term)\s+(?:on|for|regarding))\s+([^.,;:\n)]+?)(?=[.,;:\n)]|\s+\b(?:but|however|while|whereas|though|although|except|unless)\b|$)/gi;
+const SILENCE_BEFORE_RE = /(?:^|[.,;:\n]\s*)([A-Za-z][A-Za-z\s-]{2,40}?)\s+(?:is|are)\s+(?:not\s+(?:addressed|mentioned|stated|specified)|omitted|absent)\s+(?:in|from)\s+(?:the\s+)?(?:agreement|contract|record|document|documents|term\s+sheet|deal\s+room|sources?|packet)\b/gi;
+
+const NON_SUBSTANTIVE_SOURCE_LINE = /\b(?:tbd|to\s+be\s+(?:determined|agreed|confirmed|negotiated|supplied|provided)|not\s+(?:applicable|stated|specified|addressed|provided|supplied|included|available)|n\/a|none\b|missing|unattached|omitted|absent|no\s+(?:provision|clause|term|agreement|escrow|non-?compete|non-?solicit|termination\s+fee|audit\s+rights?|breach\s+notification|governing\s+law|arbitration|insurance)|silent\s+(?:on|as\s+to|regarding))\b/i;
+
+function normalizeSilenceCandidate(raw: string): string {
+  return raw
+    .replace(/[*_`]/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:any|a|an|the)\s+/, "")
+    .replace(/\s+(?:provisions?|clauses?|terms?|obligations?|requirements?|rights?|language|mechanics|rules?|procedures?)$/, "")
+    .trim();
+}
+
+function extractSilenceTopics(plain: string): CanonicalTopic[] {
+  const candidates: string[] = [];
+  for (const re of [SILENCE_AFTER_RE, SILENCE_DOES_NOT_RE, SILENCE_BEFORE_RE]) {
+    for (const m of plain.matchAll(re)) {
+      const phrase = (m[1] ?? "").trim();
+      if (!phrase) continue;
+      // Split simple coordinated lists ("governing law and arbitration") only when there is no preposition qualifying a sub-detail.
+      if (!/\b(?:of|for|on|in|to|under|regarding|concerning|with|whether|how|when|where|who|what)\b/i.test(phrase)) {
+        for (const part of phrase.split(/\s+(?:and|or)\s+|,\s*/i)) {
+          const norm = normalizeSilenceCandidate(part);
+          if (norm) candidates.push(norm);
+        }
+      } else {
+        const norm = normalizeSilenceCandidate(phrase);
+        if (norm) candidates.push(norm);
+      }
+    }
+  }
+  const matched: CanonicalTopic[] = [];
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    for (const topic of CANONICAL_LEGAL_TOPICS) {
+      if (!seen.has(topic.label) && topic.draftMatch.test(cand)) {
+        seen.add(topic.label);
+        matched.push(topic);
+      }
+    }
+  }
+  return matched;
+}
+
+function docSubstantivelyCoversTopic(doc: Doc, topic: CanonicalTopic): boolean {
+  let matchedHeadingLevel: number | undefined;
+  for (const { raw, level, title, inContext } of markdownLines(doc.text)) {
+    if (inContext) continue;
+    if (level !== undefined) {
+      if (matchedHeadingLevel !== undefined && level <= matchedHeadingLevel) {
+        matchedHeadingLevel = undefined;
+      }
+      if (topic.sourceMatch.test(title) && !NON_SUBSTANTIVE_SOURCE_LINE.test(title)) {
+        matchedHeadingLevel = level;
+      }
+      continue;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (NON_SUBSTANTIVE_SOURCE_LINE.test(trimmed)) continue;
+    if (matchedHeadingLevel !== undefined || topic.sourceMatch.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkSemanticAbstentionLine(
+  proseLine: string,
+  mentionedDocs: readonly Doc[],
+  recordDocs: readonly Doc[],
+  fullRecord: string,
+  isProposed: boolean,
+  hasVerify: boolean,
+  inMissingSection: boolean,
+  seenAbstention: Set<string>,
+  out: ClaimIssue[],
+): void {
+  if (isProposed || hasVerify || inMissingSection) return;
+  const plain = proseLine.replace(/[*_`]/g, "");
+
+  // 4a. Unstated market-standard / industry-practice claims not printed in the record.
+  const marketMatch = MARKET_STANDARD_RE.exec(plain);
+  if (marketMatch) {
+    const phrase = marketMatch[0].trim();
+    const inRecord = new RegExp(`\\b${escapeRegex(phrase).replace(/\\ |-/g, "[-\\s]+")}\\b`, "i").test(fullRecord);
+    if (!inRecord) {
+      const key = `market:${phrase.toLowerCase()}`;
+      if (!seenAbstention.has(key)) {
+        seenAbstention.add(key);
+        out.push({
+          kind: "abstention",
+          message: `Unsupported market-standard assertion: "${phrase}" does not appear in the pinned source(s). Remove external market-practice claims, anchor strictly to the written contract terms, or mark external context [VERIFY].`,
+        });
+      }
+    }
+  }
+
+  // 4b. Unstated counterparty intent, motive, or commercial-pressure claims not printed in the record.
+  const motiveMatch = UNSTATED_MOTIVE_RE.exec(plain);
+  if (motiveMatch) {
+    const phrase = motiveMatch[0].trim();
+    const inRecord = new RegExp(escapeRegex(phrase).replace(/\\ /g, "\\s+"), "i").test(fullRecord);
+    if (!inRecord) {
+      const key = `motive:${phrase.toLowerCase()}`;
+      if (!seenAbstention.has(key)) {
+        seenAbstention.add(key);
+        out.push({
+          kind: "abstention",
+          message: `Unsupported intent/motive attribution: "${phrase}" asserts party motive or pressure not stated in the pinned source(s). Describe only the documented terms and their objective effect, or abstain as "not stated in the record".`,
+        });
+      }
+    }
+  }
+
+  // 4c. Verify unqualified "silent / omitted / not addressed" claims against all read documents
+  // (or against the single named document when the line explicitly scopes silence to one document).
+  const silenceTopics = extractSilenceTopics(plain);
+  if (silenceTopics.length) {
+    const scopeDocs = mentionedDocs.length === 1 ? mentionedDocs : recordDocs;
+    for (const topic of silenceTopics) {
+      const covering = scopeDocs.filter((d) => docSubstantivelyCoversTopic(d, topic)).map((d) => `\`${d.name}\``);
+      if (covering.length) {
+        const key = `silence:${topic.label}:${covering.join(",")}`;
+        if (!seenAbstention.has(key)) {
+          seenAbstention.add(key);
+          out.push({
+            kind: "abstention",
+            message: `Unverified silence claim: line asserts the record is silent on "${topic.label}", but pinned source(s) ${covering.slice(0, 3).join(", ")} contain substantive text addressing ${topic.label}. Verify against all read documents and state the documented term, or narrow the claim to the exact sub-detail that is absent.`,
+          });
+        }
+      }
+    }
+  }
+}
+
 /**
  * Deterministic post-draft surgical claim verification (100% domain-agnostic):
  * 1. Arithmetic & percentage consistency (inline equations, % of base, numeric restatements).
  * 2. Direction-of-change & sign/polarity consistency (increase/decrease vs endpoints & % change).
  * 3. Exact source attribution (cited sections/clauses/articles/notes exist in the record,
  *    single-document citations match the named document, and cited filenames exist).
+ * 4. Semantic abstention discipline (no unstated market-standard/motive claims; verify silence claims against read docs).
  */
 export function verifyDraftClaims(
   draft: string,
@@ -481,6 +820,8 @@ export function verifyDraftClaims(
 
   const issues: ClaimIssue[] = [];
   const recordDocs = parseRecordDocuments(sources);
+  const docAliasIndex = buildDocAliasIndex(recordDocs);
+  const foldedSources = sources.map(({ text }) => foldWhitespace(text));
   const fullRecord = [
     ...sources.map(({ text }) => text),
     ...(options.extraRecordText ? [options.extraRecordText] : []),
@@ -499,6 +840,7 @@ export function verifyDraftClaims(
   const missingRefs = new Set<string>();
   const unknownFiles = new Set<string>();
   const seenCrossDoc = new Set<string>();
+  const seenAbstention = new Set<string>();
 
   for (const { line, level, title, fenced, inContext } of lines) {
     if (level !== undefined) {
@@ -511,15 +853,20 @@ export function verifyDraftClaims(
     }
     if (inContext || fenced || skipLevel !== undefined || !line.trim()) continue;
 
+    // Strip verified verbatim quotes before running prose arithmetic, direction, and abstention checks
+    // so faithful quotations of source text are never flagged.
+    const proseLine = stripVerifiedVerbatimQuotes(line, foldedSources);
+
     // 1. Arithmetic consistency (applies everywhere in substantive prose, including escrow/cap sizing).
-    checkArithmeticLine(line, issues);
+    checkArithmeticLine(proseLine, issues);
 
     // 2. Direction-of-change & polarity consistency.
-    checkDirectionLine(line, issues);
+    checkDirectionLine(proseLine, issues);
 
     // 3. Source attribution checks (skip proposed fallback/redline language).
     const isProposed = PROPOSED_LINE.test(line);
     const hasVerify = /\[VERIFY\]/i.test(line);
+    const proseMentionedLine = findProseMentionedDocs(line, docAliasIndex);
 
     if (!isProposed) {
       // 3a. Cited structural references must exist in the pinned record (unless marked [VERIFY]).
@@ -532,15 +879,29 @@ export function verifyDraftClaims(
         }
       }
 
-      // 3b. Cross-document attribution check when a line names exactly ONE pinned document.
+      // 3b. Cross-document attribution check, scoped per sentence (or full Evidence line) and triggered
+      // ONLY when a sentence explicitly cites exactly ONE pinned document by filename. Prose references
+      // to a second document (by H1 title, acronym, or separate structural ref) suppress false positives.
       if (recordDocs.length >= 2 && !RECOMMENDATION_LINE.test(line)) {
-        const mentioned = findMentionedDocs(line, recordDocs);
-        if (mentioned.length === 1) {
-          const cited = mentioned[0];
-          const others = recordDocs.filter((d) => d !== cited);
+        const units = /^\s*Evidence:/i.test(line) ? [line] : splitSentences(line);
+        for (const unit of units) {
+          const explicitCited = findExplicitlyCitedDocs(unit, docAliasIndex);
+          if (explicitCited.length !== 1) continue;
+          const proseMentioned = findProseMentionedDocs(unit, docAliasIndex);
+          if (proseMentioned.length !== 1) continue;
 
-          for (const ref of refs) {
-            if (!hasStructuralRef(cited.text, ref)) {
+          const cited = explicitCited[0];
+          const others = recordDocs.filter((d) => d !== cited);
+          const unitRefs = extractStructuralRefs(unit);
+          const citedRefs = unitRefs.filter((r) => hasStructuralRef(cited.text, r));
+          const otherOnlyRefs = unitRefs.filter((r) => !hasStructuralRef(cited.text, r) && others.some((d) => hasStructuralRef(d.text, r)));
+          // Skip the cross-document check when the cited document already has a verified structural reference
+          // in the sentence AND the sentence also contains a separate (non-conjoined) structural reference found
+          // only in another document (e.g., "`a.md` Section 4.2 ... the SPA Section 9.1 escrow").
+          const referencesSecondDocStructurally = citedRefs.length > 0 && otherOnlyRefs.some((r) => !isConjoinedToCitedRef(unit, r, citedRefs));
+
+          if (!referencesSecondDocStructurally) {
+            for (const ref of otherOnlyRefs) {
               const foundIn = others.filter((d) => hasStructuralRef(d.text, ref)).map((d) => `\`${d.name}\``);
               if (foundIn.length) {
                 const key = `${cited.name}\0${ref.label}`;
@@ -553,23 +914,23 @@ export function verifyDraftClaims(
                 }
               }
             }
-          }
 
-          // Distinctive dollar figures attributed to a single document (only when NONE on the line match that doc).
-          const dollars = [...line.matchAll(DISTINCTIVE_DOLLAR_RE)].map((m) => m[0].trim());
-          if (dollars.length && !dollars.some((d) => dollarMatchesText(d, cited.text))) {
-            for (const dollar of dollars) {
-              const foundIn = others.filter((d) => dollarMatchesText(dollar, d.text)).map((d) => `\`${d.name}\``);
-              if (foundIn.length) {
-                const key = `${cited.name}\0${dollar}`;
-                if (!seenCrossDoc.has(key)) {
-                  seenCrossDoc.add(key);
-                  issues.push({
-                    kind: "attribution",
-                    message: `Cross-document attribution mismatch: line cites only \`${cited.name}\` alongside ${dollar}, which does not appear in \`${cited.name}\` (found in ${foundIn.slice(0, 3).join(", ")}). Cite the source document that actually states ${dollar}.`,
-                  });
+            // Distinctive dollar figures attributed to a single document (only when NONE in the sentence match that doc).
+            const dollars = [...unit.matchAll(DISTINCTIVE_DOLLAR_RE)].map((m) => m[0].trim());
+            if (dollars.length && !dollars.some((d) => dollarMatchesText(d, cited.text))) {
+              for (const dollar of dollars) {
+                const foundIn = others.filter((d) => dollarMatchesText(dollar, d.text)).map((d) => `\`${d.name}\``);
+                if (foundIn.length) {
+                  const key = `${cited.name}\0${dollar}`;
+                  if (!seenCrossDoc.has(key)) {
+                    seenCrossDoc.add(key);
+                    issues.push({
+                      kind: "attribution",
+                      message: `Cross-document attribution mismatch: line cites only \`${cited.name}\` alongside ${dollar}, which does not appear in \`${cited.name}\` (found in ${foundIn.slice(0, 3).join(", ")}). Cite the source document that actually states ${dollar}.`,
+                    });
+                  }
+                  break;
                 }
-                break;
               }
             }
           }
@@ -588,6 +949,19 @@ export function verifyDraftClaims(
         }
       }
     }
+
+    // 4. General semantic abstention (unstated market-standard/motive claims & false silence claims).
+    checkSemanticAbstentionLine(
+      proseLine,
+      proseMentionedLine,
+      recordDocs,
+      fullRecord,
+      isProposed,
+      hasVerify,
+      missingSectionLevel !== undefined,
+      seenAbstention,
+      issues,
+    );
   }
 
   if (missingRefs.size) {

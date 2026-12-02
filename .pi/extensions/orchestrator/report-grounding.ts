@@ -13,7 +13,7 @@ const RESULT_TOOL = "pi_agents_submit_result";
 const MAX_CORRECTION_ATTEMPTS = 2;
 const INLINE_QUOTE_MIN_WORDS = 2;
 
-const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages)\b/i;
+const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages|Source-checked findings)\b/i;
 const PROPOSED_LINE = /\b(?:proposed\s+(?:fallback\s+)?(?:language|redline|clause|wording|revision|text)|fallback\s+(?:language|clause|wording|redline)|suggested\s+(?:redline|language|wording|clause)|draft\s+(?:clause|language|redline)|replace\s+with|revise\s+to|amend\s+to\s+read)/i;
 /** Short capitalized party/defined-term labels (1–2 words, no digits) are ordinary legal prose, not source quotations. */
 const SHORT_DEFINED_TERM = /^[A-Z][A-Za-z&/-]*(?:\s+[A-Z][A-Za-z&/-]*)?$/;
@@ -582,8 +582,25 @@ function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd
 
 const CLAIM_VERIFICATION_SOURCE_MAX_BYTES = 48 * 1024;
 
-function defaultWarning(message: string): void {
-  process.stderr.write(`[orchestrator:report-grounding] ${message}\n`);
+function emitWarning(
+  ctx: ExtensionContext | undefined,
+  message: string,
+  onWarning?: (message: string) => void,
+): void {
+  if (onWarning) {
+    onWarning(message);
+    return;
+  }
+  const uiCtx = ctx as { hasUI?: boolean; ui?: { notify?: (msg: string, level?: "info" | "warning" | "error") => void } } | undefined;
+  if (uiCtx?.hasUI && typeof uiCtx.ui?.notify === "function") {
+    uiCtx.ui.notify(message, "warning");
+    return;
+  }
+  // Never write raw stderr to an interactive TTY where it can garble the Pi TUI;
+  // only emit to stderr when non-interactive (e.g. piped headless/RPC logs).
+  if (!process.stderr.isTTY) {
+    process.stderr.write(`[orchestrator:report-grounding] ${message}\n`);
+  }
 }
 
 export function buildVerifiedDiligenceQuotes(
@@ -591,7 +608,7 @@ export function buildVerifiedDiligenceQuotes(
   openStore: (cwd: string) => RunStore,
   options: { includeFullSources?: boolean; onWarning?: (message: string) => void } = {},
 ): string | undefined {
-  const warn = options.onWarning ?? defaultWarning;
+  const warn = (message: string) => emitWarning(ctx, message, options.onWarning);
   try {
     const db = openStore(ctx.cwd);
     const session = ctx.sessionManager.getSessionFile();
@@ -667,7 +684,6 @@ export function registerReportGrounding(
 ): void {
   let stage: StageInfo | undefined;
   let rejections = 0;
-  const warn = options.onWarning ?? defaultWarning;
 
   pi.on("session_shutdown", () => {
     stage = undefined;
@@ -681,7 +697,7 @@ export function registerReportGrounding(
     if (ctx && stage?.workflow === "due-diligence" && (stage.step === "draft-report" || stage.step === "report")) {
       const content = buildVerifiedDiligenceQuotes(ctx, openStore, {
         includeFullSources: stage.step === "report",
-        onWarning: warn,
+        onWarning: options.onWarning,
       });
       if (content) {
         return { message: { customType: "orchestrator:diligence-verified-quotes", content, display: false } };

@@ -410,4 +410,27 @@ test("buildVerifiedDiligenceQuotes surfaces unexpected errors cleanly instead of
   assert.equal(injected?.message?.customType, "orchestrator:diligence-verified-quotes");
   assert.match(injected?.message?.content ?? "", /Pinned source document text for surgical claim verification/);
   assert.match(injected?.message?.content ?? "", /Liability is capped at three months of fees paid under the applicable order\./);
+
+  // P2 #6: When ctx.hasUI is true and no custom onWarning sink is supplied, route warnings through ctx.ui.notify without raw stderr writes.
+  const uiNotices: Array<{ msg: string; level?: string }> = [];
+  const origStderrWrite = process.stderr.write.bind(process.stderr);
+  let stderrCalls = 0;
+  process.stderr.write = ((() => { stderrCalls++; return true; }) as unknown as typeof process.stderr.write);
+  try {
+    buildVerifiedDiligenceQuotes(
+      {
+        cwd,
+        hasUI: true,
+        ui: { notify: (msg: string, level?: string) => uiNotices.push({ msg, level }) },
+        sessionManager: { getSessionFile: () => "corrupt-session", getSessionDir: () => cwd },
+      } as any,
+      () => { throw new Error("UI_NOTIFY_TEST_ERR"); },
+    );
+  } finally {
+    process.stderr.write = origStderrWrite;
+  }
+  assert.equal(stderrCalls, 0, "must not write raw stderr when ctx.ui.notify is available");
+  assert.equal(uiNotices.length, 1);
+  assert.equal(uiNotices[0].level, "warning");
+  assert.match(uiNotices[0].msg, /UI_NOTIFY_TEST_ERR/);
 });

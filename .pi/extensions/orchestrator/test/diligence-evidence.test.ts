@@ -69,3 +69,36 @@ test("the delegated result hook keeps source evidence through Pi's result recove
   assert.match(result.input.result, /Only 2 of the 3/);
   assert.doesNotMatch(result.input.result, /409A/);
 });
+
+test("diligence-evidence header is preserved through draft-report and attachment is idempotent across draft-report -> report", () => {
+  const handlers = new Map<string, (event: any, ctx?: any) => any>();
+  const pinned = loadDocs(["fixtures/dealroom/01-msa-northwind.md"], root);
+  registerDiligenceEvidence(
+    { on: (name: string, handler: (event: any, ctx?: any) => any) => handlers.set(name, handler) } as any,
+    () => pinned,
+  );
+  const start = handlers.get("before_agent_start")!;
+  const submit = handlers.get("tool_call")!;
+
+  const draftHint = start(
+    { prompt: "Diligence boundary: draft-report\nDiligence evidence: fixtures/dealroom\nWrite draft." },
+    { cwd: root },
+  );
+  assert.equal(draftHint?.message?.customType, "orchestrator:diligence-evidence");
+  assert.match(draftHint?.message?.content ?? "", /Leave these topics to the attachment/);
+
+  const draftSubmission = { toolName: "pi_agents_submit_result", input: { result: "# Due diligence - Synthetic\n\nSummary body." } };
+  submit(draftSubmission);
+  assert.equal((draftSubmission.input.result.match(/^## Source-checked findings$/gm) ?? []).length, 1);
+
+  // Downstream report verifier sees the draft's attached section and re-attaches idempotently with zero duplicates.
+  const reportHint = start(
+    { prompt: "Diligence boundary: report\nDiligence evidence: fixtures/dealroom\nPreserve source passages.\nVerify draft." },
+    { cwd: root },
+  );
+  assert.equal(reportHint?.message?.customType, "orchestrator:diligence-evidence");
+  const finalSubmission = { toolName: "pi_agents_submit_result", input: { result: draftSubmission.input.result } };
+  submit(finalSubmission);
+  assert.equal((finalSubmission.input.result.match(/^## Source-checked findings$/gm) ?? []).length, 1);
+  assert.equal(finalSubmission.input.result, draftSubmission.input.result);
+});
