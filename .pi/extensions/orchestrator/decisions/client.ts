@@ -16,12 +16,10 @@ export interface DecisionClientOptions {
 export class DecisionError extends Error {
   // Plain fields, not parameter properties: Node's type stripping (the case runner) rejects those.
   readonly status?: number;
-  readonly body?: unknown;
-  constructor(message: string, status?: number, body?: unknown) {
+  constructor(message: string, status?: number) {
     super(message);
     this.name = "DecisionError";
     this.status = status;
-    this.body = body;
   }
 }
 
@@ -49,9 +47,19 @@ export class DecisionClient {
     const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {};
     const baseUrl = options.baseUrl ?? env.DECISION_BASE_URL;
     if (!baseUrl) throw new DecisionError("DECISION_BASE_URL is not set: point it at local Ollama, e.g. http://127.0.0.1:11434");
-    this.baseUrl = baseUrl.replace(/\/$/, "");
+    const url = URL.parse(baseUrl);
+    if (!url || !["http:", "https:"].includes(url.protocol) ||
+        url.username || url.password || url.href.includes("?") || url.href.includes("#")) {
+      throw new DecisionError("DECISION_BASE_URL must be an HTTP(S) base URL without credentials, a query, or a fragment.");
+    }
+    this.apiKey = options.apiKey ?? (options.baseUrl === undefined ? env.DECISION_API_KEY ?? "" : "");
+    const loopback = url.hostname === "localhost" || url.hostname === "[::1]" ||
+      /^127\.(?:[0-9]+\.){2}[0-9]+$/.test(url.hostname);
+    if (this.apiKey && url.protocol !== "https:" && !loopback) {
+      throw new DecisionError("A decision service outside loopback requires HTTPS when using a bearer token.");
+    }
+    this.baseUrl = url.href.replace(/\/+$/, "");
     this.model = options.model || env.DECISION_MODEL || DEFAULT_DECISION_MODEL;
-    this.apiKey = options.apiKey ?? env.DECISION_API_KEY ?? "";
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? (Number(env.DECISION_TIMEOUT_MS) || 120_000);
   }
@@ -75,16 +83,18 @@ export class DecisionClient {
   private async request(path: string, init: RequestInit, timeoutMs = this.timeoutMs): Promise<unknown> {
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       ...init,
+      redirect: "error",
       headers: { "Content-Type": "application/json", ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}) },
       signal: AbortSignal.timeout(timeoutMs),
     });
-    const text = await res.text();
-    let body: unknown = text;
-    try { body = JSON.parse(text); } catch { /* keep text */ }
     if (!res.ok) {
-      const detail = typeof body === "object" && body && "error" in body ? String((body as { error: unknown }).error) : text;
-      throw new DecisionError(`decision model ${res.status}: ${detail}`, res.status, body);
+      void res.body?.cancel().catch(() => {});
+      throw new DecisionError(`Decision service returned HTTP ${res.status}.`, res.status);
     }
-    return body;
+    try {
+      return await res.json();
+    } catch {
+      throw new DecisionError("The decision service returned an invalid JSON response.", res.status);
+    }
   }
 }

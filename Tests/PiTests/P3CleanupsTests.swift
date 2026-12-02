@@ -288,6 +288,33 @@ final class P3CleanupsTests: XCTestCase {
         XCTAssertEqual(env.count, 9)
     }
 
+    func testProjectEnvironmentKeepsConnectionSettingsTogether() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let settings = """
+        DECISION_BASE_URL=https://project.example
+        DECISION_API_KEY=project-test-value
+        DECISION_MODEL=project-model
+        UNRELATED_WORKSPACE_SETTING=ignored
+        """
+        try settings.write(to: directory.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        let executable = directory.appendingPathComponent("pi").path
+
+        let project = PiEnvironment.processEnvironment(piExecutable: executable, projectDirectory: directory, inherited: [:])
+        XCTAssertEqual(project["DECISION_BASE_URL"], "https://project.example")
+        XCTAssertEqual(project["DECISION_API_KEY"], "project-test-value")
+        XCTAssertNil(project["UNRELATED_WORKSPACE_SETTING"])
+
+        let inherited = PiEnvironment.processEnvironment(
+            piExecutable: executable, projectDirectory: directory,
+            inherited: ["DECISION_BASE_URL": "https://launch.example", "DECISION_MODEL": "launch-model"]
+        )
+        XCTAssertEqual(inherited["DECISION_BASE_URL"], "https://launch.example")
+        XCTAssertEqual(inherited["DECISION_MODEL"], "launch-model")
+        XCTAssertNil(inherited["DECISION_API_KEY"])
+    }
+
     // MARK: 23. Folder preview
 
     func testFolderSourcePreviewListsTheFolder() throws {

@@ -29,13 +29,7 @@ enum PiEnvironment {
         "Run .pi/runtime/install in this workspace with Node 22.19.0 or newer to install Pi CLI 1.7.0."
     static let runtimePreflightExit: Int32 = 78
 
-    /// PATH for the Pi process: pi-agents spawns delegated `pi` children by
-    /// name, and pi's own launcher needs `node`, so both directories must be
-    /// on PATH even when the app was opened from Finder.
-    /// Simple KEY=VALUE parser for the project's gitignored `.env`, so a Finder-launched
-    /// app still hands the decision-model settings (DECISION_BASE_URL, DECISION_API_KEY for a hosted
-    /// endpoint) to the Pi process.
-    /// Existing process environment wins over the file.
+    /// Read the project’s gitignored settings for Finder-launched processes.
     static func dotEnv(projectDirectory: URL) -> [String: String] {
         guard let text = try? String(contentsOf: projectDirectory.appendingPathComponent(".env"), encoding: .utf8) else { return [:] }
         return parseDotEnv(text)
@@ -83,10 +77,23 @@ enum PiEnvironment {
     /// Same name as `CONSOLE_ENV` in `.pi/extensions/orchestrator/gate.ts`.
     static let consoleEnvironmentKey = "ORCHESTRATORAI_CONSOLE"
 
-    static func processEnvironment(piExecutable: String, projectDirectory: URL? = nil) -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
+    static func processEnvironment(
+        piExecutable: String,
+        projectDirectory: URL? = nil,
+        inherited: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var env = inherited
         if let projectDirectory {
-            for (k, v) in dotEnv(projectDirectory: projectDirectory) where env[k] == nil { env[k] = v }
+            let settings = dotEnv(projectDirectory: projectDirectory)
+            let connectionKeys = ["DECISION_BASE_URL", "DECISION_API_KEY"]
+            var keys = ["DECISION_MODEL", "DECISION_TIMEOUT_MS", "DECISION_RUBRIC_DIR", "ORCHESTRATORAI_FOLLOW_UP_ENDPOINTS"]
+            // Keep the endpoint and its credential together when choosing a configuration source.
+            if !connectionKeys.contains(where: { inherited[$0] != nil }) {
+                keys += connectionKeys
+            }
+            for key in keys where env[key] == nil {
+                env[key] = settings[key]
+            }
         }
         let fileManager = FileManager.default
         let resolvedPi = URL(fileURLWithPath: piExecutable).resolvingSymlinksInPath().deletingLastPathComponent().path
