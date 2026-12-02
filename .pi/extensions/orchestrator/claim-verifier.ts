@@ -11,8 +11,22 @@ export interface ClaimIssue {
 const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages|Source-checked findings)\b/i;
 const MISSING_MATERIALS_HEADING = /^Missing materials\b/i;
 const PROPOSED_LINE = /\b(?:proposed\s+(?:fallback\s+)?(?:language|redline|clause|wording|revision|text)|fallback\s+(?:language|clause|wording|redline)|suggested\s+(?:redline|language|wording|clause)|draft\s+(?:clause|language|redline)|replace\s+with|revise\s+to|amend\s+to\s+read)/i;
+const PROPOSED_BLOCK_HEADER = /(?:^|\*\*|\s)(?:proposed\s+fallback(?:\s+(?:language|redline|clause|wording|revision|text|term|provision))?|proposed\s+(?:language|redline|clause|wording|revision|text|term|provision)|fallback\s+(?:language|clause|wording|redline|provision)|suggested\s+(?:redline|language|wording|clause|revision|provision)|recommended\s+(?:fallback\s+)?(?:language|wording|clause|redline|revision|provision)|draft\s+(?:clause|language|redline|wording|text)|sample\s+(?:clause|language|redline|wording|text)|redline(?:\s+(?:language|clause|wording|text|revision))?)\s*\*{0,2}\s*:\s*\*{0,2}\s*$/i;
+/** Factual assertions about existing contract/record provisions or attributed sources must never be exempted by a proposal block header. */
+const EXISTING_RECORD_ASSERTION_RE = /\b(?:existing|current(?:ly)?|original|under\s+the\s+(?:existing|current))\s+(?:Section|Sec\.?|Clause|Article|Note|Exhibit|Schedule|Annex|Appendix|agreement|contract|provision|language|cap|term)\b|\b(?:the\s+)?(?:agreement|contract|deal\s+room|record|document|term\s+sheet|addendum|policy)\s+(?:is\s+silent|does\s+not|fails?\s+to|currently|expressly|states?|provides?|reads?|contains?|includes?|requires?|caps?|limits?)\b|\b(?:Source|Evidence)\s*:|`[A-Za-z0-9_./-]+\.(?:md|markdown|pdf|txt|docx?)`/i;
+/** Evaluative external market-benchmark assertions are commentary, never operative proposed clause wording. */
+const EVALUATIVE_MARKET_RE = /\b(?:below|above|off|non)[- ]market(?:[- ]standard)?|\bmarket\s+(?:practice|norms?|benchmarks?|expectations?|convention)|\bindustry\s+(?:practice|norms?|benchmarks?)|\b(?:is|are|appears?|seems?)\s+(?:not\s+)?(?:market|industry|commercially)[- ]standard\b/i;
+/** Standalone quoted clause or operative contractual drafting line under a proposal block header. */
+const OPERATIVE_PROPOSED_BULLET_RE = /^\s*(?:(?:[-*+]|\d+[.)]|>)\s*)*(?:["“][^"”\n]{10,}["”]\s*\.?\s*$|(?:(?:the\s+)?(?:vendor|seller|buyer|supplier|licensor|licensee|processor|controller|customer|client|company|party|parties|contractor|provider|target)\b[^.\n]{0,60}\b(?:shall|must|will|agrees?\s+to|covenants?\s+to|warrants?\s+that|indemnif(?:y|ies))\b|(?:aggregate\s+liability|indemnification|confidentiality|termination|survival|escrow|service\s+credits?|notices?|governing\s+law|dispute\s+resolution|notwithstanding|subject\s+to|in\s+no\s+event|upon\s+(?:termination|closing|breach))\b[^.\n]{0,80}\b(?:shall|must|will)\b))/i;
 const RECOMMENDATION_LINE = /\b(?:Recommendation:|Proposed\s+fallback|proposed\s+(?:escrow|holdback|cap|basket|indemnity|adjustment|re-?basing)|recommended\s+(?:escrow|holdback|cap|adjustment))\b/i;
 const MISSING_REQUEST_LINE = /\b(?:missing|absent|not\s+provided|not\s+supplied|unavailable|request(?:ed|ing)?|obtain|provide\s+the\s+full)\b/i;
+
+function isProposedDraftingSentence(line: string, inProposedBlock: boolean): boolean {
+  if (EXISTING_RECORD_ASSERTION_RE.test(line)) return false;
+  if (PROPOSED_LINE.test(line)) return true;
+  if (inProposedBlock && OPERATIVE_PROPOSED_BULLET_RE.test(line)) return true;
+  return false;
+}
 
 const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -251,10 +265,13 @@ function checkArithmeticLine(line: string, out: ClaimIssue[]): void {
 // ---------------------------------------------------------------------------
 
 const UPWARD_VERB = /\b(increased|increasing|grew|growing|rose|rising|expanded|expanding|climbed|climbing|jumped|jumping|surged|surging|raised|raising|escalated|escalating|accelerated|accelerating|widened|widening|spiked|spiking|soared|soaring|rebounded|rebounding|went\s+up)\b/i;
-const DOWNWARD_VERB = /\b(decreased|decreasing|declined|declining|dropped|dropping|fell|falling|shrank|shrinking|contracted|reduced|reducing|lowered|lowering|compressed|compressing|slowed|slowing|dipped|dipping|slipped|slipping|eroded|eroding|narrowed|narrowing|slid|sliding|plunged|plunging|tumbled|tumbling|slumped|slumping|went\s+down)\b/i;
-const NEUTRAL_CHANGE_VERB = /\b(moved|moving|shifted|shifting|changed|changing|ranged|ranging|varied|varying|spanned|spanning|extended|extending|adjusted|adjusting|revised|revising|amended|amending|reset|resetting|transitioned|transitioning|moderated|moderating|softened|softening|normalized|normalizing|tapered|tapering|eased|easing|stepped|stepping|went|going|ran|running)\b/i;
+const DOWNWARD_VERB = /\b(decreased|decreasing|declined|declining|dropped|dropping|fell|falling|shrank|shrinking|contracted|reduced|reducing|lowered|lowering|compressed|compressing|slowed|slowing|dipped|dipping|slipped|slipping|eroded|eroding|narrowed|narrowing|slid|sliding|plunged|plunging|tumbled|tumbling|slumped|slumping|retreated|retreating|receded|receding|ebbed|ebbing|dwindled|dwindling|plummeted|plummeting|sank|sinking|went\s+down)\b/i;
+const NEUTRAL_CHANGE_VERB = /\b(moved|moving|shifted|shifting|changed|changing|ranged|ranging|varied|varying|spanned|spanning|extended|extending|adjusted|adjusting|revised|revising|amended|amending|reset|resetting|transitioned|transitioning|moderated|moderating|softened|softening|normalized|normalizing|tapered|tapering|eased|easing|stepped|stepping|drifted|drifting|fluctuated|fluctuating|swung|swinging|oscillated|oscillating|hovered|hovering|trended|trending|settled|settling|cycled|cycling|bounced|bouncing|migrated|migrating|rotated|rotating|rebalanced|rebalancing|reallocated|reallocating|went|going|ran|running)\b/i;
+/** Present/base neutral transition verbs only unbind an earlier directional verb when immediately governing `from`. */
+const TRAILING_NEUTRAL_BASE_VERB_RE = /\b(?:ranges?|shifts?|moves?|changes?|varies|spans?|drifts?|fluctuates?|swings?|oscillates?|hovers?|trends?|settles?|cycles?|bounces?|migrates?|rotates?|moderates?|softens?|normalizes?|tapers?|eases?)\s*$/i;
 const CLAUSE_BREAK_RE = /\b(?:while|whereas|but|however|compared|versus|vs\.?|though|although|yet)\b|,\s*(?:and|with|as|where|which)\b/i;
-const TRAILING_PARTICIPLE_RE = /(?:^|\s)(?:(\b(?:of|for|in|on|at|to|by|after|before|during|through|without|upon|under|over|from)\s+))?([a-z]{4,}ing)\s*$/i;
+/** Unbind an unlisted participle when introduced as a participial/temporal/aspectual predicate (e.g. `, gradually retreating from`, `then retreating from`, `began retracing from`), while keeping direct-object gerunds/nouns (e.g. `increased average billing from`, `increased its billing/pricing from`) bound to the directional verb. */
+const TRAILING_PARTICIPLE_CLAUSE_RE = /(?:,\s*(?:(?:and|then|before|after|later|subsequently|still|now|[a-z]+ly)\s+)*|\b(?:then|later|subsequently|eventually|ultimately|gradually|steadily|sharply|rapidly|slowly|began|begins?|beginning|started|starts?|starting|continued|continues?|continuing|kept|keeps?|keeping|resumed|resumes?|resuming|was|were|is|are|been)\s+(?:(?:and|then|later|to|still|now|already|just|not|been|[a-z]+ly)\s+)*)([a-z]{4,}ing)\s*$/i;
 
 const FROM_TO_RE = new RegExp(
   `\\bfrom\\s+(?:approximately\\s+|approx\\.?\\s*|~|≈)?(${NUMBER_ATOM})\\s+to\\s+(?:approximately\\s+|approx\\.?\\s*|~|≈)?(${NUMBER_ATOM})`,
@@ -336,12 +353,13 @@ function checkDirectionLine(line: string, out: ClaimIssue[]): void {
         if (direction && neutralMatch && (neutralMatch.index ?? -1) >= verbEnd) {
           direction = undefined;
         }
-        // Similarly, if an unlisted bare participle (e.g. "drifting from X to Y", not preceded by a
-        // preposition like "for hosting") sits immediately before "from" after the matched verb, unbind.
+        // Similarly, if an unlisted participial/temporal predicate or a trailing present/base
+        // neutral transition verb sits immediately before "from" after the matched verb, unbind;
+        // keep direct-object gerunds/nouns such as "increased average billing from" or
+        // "increased its billing/pricing from" bound to the directional verb.
         if (direction && verbEnd >= 0) {
           const tail = localPrefix.slice(verbEnd);
-          const trailingPart = TRAILING_PARTICIPLE_RE.exec(tail);
-          if (trailingPart && !trailingPart[1]) {
+          if (TRAILING_PARTICIPLE_CLAUSE_RE.test(tail) || TRAILING_NEUTRAL_BASE_VERB_RE.test(tail)) {
             direction = undefined;
           }
         }
@@ -606,7 +624,7 @@ function dollarMatchesText(dollar: string, text: string): boolean {
 
 const foldWhitespace = (text: string) => text.replace(/\s+/gu, " ").trim();
 
-/** Strip double-quoted spans and blockquotes verified verbatim in a pinned source so quoted source prose is never flagged. */
+/** Strip double-quoted spans and blockquotes verified verbatim in a pinned source so quoted source prose is never flagged, while keeping standalone quoted numeric/amount endpoints intact for prose arithmetic and direction checks. */
 function stripVerifiedVerbatimQuotes(line: string, foldedSources: readonly string[]): string {
   const bq = /^\s*>\s+(.+)$/.exec(line);
   if (bq) {
@@ -618,6 +636,7 @@ function stripVerifiedVerbatimQuotes(line: string, foldedSources: readonly strin
   return line.replace(/"([^"\n]+)"|“([^”\n]+)”/g, (whole, straight?: string, curly?: string) => {
     const inner = (straight ?? curly ?? "").trim();
     if (!inner) return whole;
+    if (parseScaledAmount(inner)) return inner;
     const folded = foldWhitespace(inner);
     return foldedSources.some((hay) => Boolean(locateVerbatimQuote(hay, folded))) ? " " : whole;
   });
@@ -745,12 +764,15 @@ function checkSemanticAbstentionLine(
   seenAbstention: Set<string>,
   out: ClaimIssue[],
 ): void {
-  if (isProposed || hasVerify || inMissingSection) return;
+  if (hasVerify || inMissingSection) return;
   const plain = proseLine.replace(/[*_`]/g, "");
 
   // 4a. Unstated market-standard / industry-practice claims not printed in the record.
+  //     Only exempt operative contractual standard wording (e.g. "Vendor shall maintain industry-standard
+  //     security controls") on genuinely proposed drafting lines — never evaluative market-benchmark claims
+  //     (e.g. "The cap is below market standard").
   const marketMatch = MARKET_STANDARD_RE.exec(plain);
-  if (marketMatch) {
+  if (marketMatch && (!isProposed || EVALUATIVE_MARKET_RE.test(plain))) {
     const phrase = marketMatch[0].trim();
     const inRecord = new RegExp(`\\b${escapeRegex(phrase).replace(/\\ |-/g, "[-\\s]+")}\\b`, "i").test(fullRecord);
     if (!inRecord) {
@@ -836,6 +858,7 @@ export function verifyDraftClaims(
   const lines = markdownLines(draft);
   let skipLevel: number | undefined;
   let missingSectionLevel: number | undefined;
+  let inProposedBlock = false;
 
   const missingRefs = new Set<string>();
   const unknownFiles = new Set<string>();
@@ -849,9 +872,18 @@ export function verifyDraftClaims(
       const cleanTitle = title.replace(/[*_`]/g, "").trim();
       if (skipLevel === undefined && SKIP_HEADING.test(cleanTitle)) skipLevel = level;
       if (missingSectionLevel === undefined && MISSING_MATERIALS_HEADING.test(cleanTitle)) missingSectionLevel = level;
+      inProposedBlock = false;
       continue;
     }
-    if (inContext || fenced || skipLevel !== undefined || !line.trim()) continue;
+    if (inContext || fenced || skipLevel !== undefined) continue;
+    if (!line.trim()) {
+      inProposedBlock = false;
+      continue;
+    }
+    const lineOpensProposed = PROPOSED_BLOCK_HEADER.test(line);
+    if (!lineOpensProposed && inProposedBlock && !/^\s*(?:>|[-*+]|\d+[.)]|\s{2,}|["“])/.test(line)) {
+      inProposedBlock = false;
+    }
 
     // Strip verified verbatim quotes before running prose arithmetic, direction, and abstention checks
     // so faithful quotations of source text are never flagged.
@@ -863,105 +895,111 @@ export function verifyDraftClaims(
     // 2. Direction-of-change & polarity consistency.
     checkDirectionLine(proseLine, issues);
 
-    // 3. Source attribution checks (skip proposed fallback/redline language).
-    const isProposed = PROPOSED_LINE.test(line);
-    const hasVerify = /\[VERIFY\]/i.test(line);
-    const proseMentionedLine = findProseMentionedDocs(line, docAliasIndex);
+    // 3. Source attribution checks (skip only genuinely proposed drafting clauses, never factual bullets).
+    const proposalUnits = inProposedBlock || PROPOSED_LINE.test(line)
+      ? splitSentences(line, true)
+      : [line];
+    for (const unit of proposalUnits) {
+      const isProposed = isProposedDraftingSentence(unit, inProposedBlock);
+      const hasVerify = /\[VERIFY\]/i.test(unit);
+      const proseMentionedLine = findProseMentionedDocs(unit, docAliasIndex);
 
-    if (!isProposed) {
-      // 3a. Cited structural references must exist in the pinned record (unless marked [VERIFY]).
-      const refs = extractStructuralRefs(line);
-      for (const ref of refs) {
-        // Attachment refs (Exhibit/Schedule/Annex/Appendix) are already validated by validateReportGrounding,
-        // so only run record-existence here for sections/clauses/articles/notes (and use attachments for cross-doc below).
-        if (ref.kind !== "attachment" && !hasVerify && !hasStructuralRef(fullRecord, ref)) {
-          missingRefs.add(ref.label);
+      if (!isProposed) {
+        // 3a. Cited structural references must exist in the pinned record (unless marked [VERIFY]).
+        const refs = extractStructuralRefs(unit);
+        for (const ref of refs) {
+          // Attachment refs (Exhibit/Schedule/Annex/Appendix) are already validated by validateReportGrounding,
+          // so only run record-existence here for sections/clauses/articles/notes (and use attachments for cross-doc below).
+          if (ref.kind !== "attachment" && !hasVerify && !hasStructuralRef(fullRecord, ref)) {
+            missingRefs.add(ref.label);
+          }
         }
-      }
 
-      // 3b. Cross-document attribution check, scoped per sentence (or full Evidence line) and triggered
-      // ONLY when a sentence explicitly cites exactly ONE pinned document by filename. Prose references
-      // to a second document (by H1 title, acronym, or separate structural ref) suppress false positives.
-      if (recordDocs.length >= 2 && !RECOMMENDATION_LINE.test(line)) {
-        const units = /^\s*Evidence:/i.test(line) ? [line] : splitSentences(line);
-        for (const unit of units) {
-          const explicitCited = findExplicitlyCitedDocs(unit, docAliasIndex);
-          if (explicitCited.length !== 1) continue;
-          const proseMentioned = findProseMentionedDocs(unit, docAliasIndex);
-          if (proseMentioned.length !== 1) continue;
+        // 3b. Cross-document attribution check, scoped per sentence (or full Evidence line) and triggered
+        // ONLY when a sentence explicitly cites exactly ONE pinned document by filename. Prose references
+        // to a second document (by H1 title, acronym, or separate structural ref) suppress false positives.
+        if (recordDocs.length >= 2 && !RECOMMENDATION_LINE.test(unit)) {
+          const units = unit !== line || /^\s*Evidence:/i.test(unit) ? [unit] : splitSentences(unit);
+          for (const citation of units) {
+            const explicitCited = findExplicitlyCitedDocs(citation, docAliasIndex);
+            if (explicitCited.length !== 1) continue;
+            const proseMentioned = findProseMentionedDocs(citation, docAliasIndex);
+            if (proseMentioned.length !== 1) continue;
 
-          const cited = explicitCited[0];
-          const others = recordDocs.filter((d) => d !== cited);
-          const unitRefs = extractStructuralRefs(unit);
-          const citedRefs = unitRefs.filter((r) => hasStructuralRef(cited.text, r));
-          const otherOnlyRefs = unitRefs.filter((r) => !hasStructuralRef(cited.text, r) && others.some((d) => hasStructuralRef(d.text, r)));
-          // Skip the cross-document check when the cited document already has a verified structural reference
-          // in the sentence AND the sentence also contains a separate (non-conjoined) structural reference found
-          // only in another document (e.g., "`a.md` Section 4.2 ... the SPA Section 9.1 escrow").
-          const referencesSecondDocStructurally = citedRefs.length > 0 && otherOnlyRefs.some((r) => !isConjoinedToCitedRef(unit, r, citedRefs));
+            const cited = explicitCited[0];
+            const others = recordDocs.filter((d) => d !== cited);
+            const unitRefs = extractStructuralRefs(citation);
+            const citedRefs = unitRefs.filter((r) => hasStructuralRef(cited.text, r));
+            const otherOnlyRefs = unitRefs.filter((r) => !hasStructuralRef(cited.text, r) && others.some((d) => hasStructuralRef(d.text, r)));
+            // Skip the cross-document check when the cited document already has a verified structural reference
+            // in the sentence AND the sentence also contains a separate (non-conjoined) structural reference found
+            // only in another document (e.g., "`a.md` Section 4.2 ... the SPA Section 9.1 escrow").
+            const referencesSecondDocStructurally = citedRefs.length > 0 && otherOnlyRefs.some((r) => !isConjoinedToCitedRef(citation, r, citedRefs));
 
-          if (!referencesSecondDocStructurally) {
-            for (const ref of otherOnlyRefs) {
-              const foundIn = others.filter((d) => hasStructuralRef(d.text, ref)).map((d) => `\`${d.name}\``);
-              if (foundIn.length) {
-                const key = `${cited.name}\0${ref.label}`;
-                if (!seenCrossDoc.has(key)) {
-                  seenCrossDoc.add(key);
-                  issues.push({
-                    kind: "attribution",
-                    message: `Cross-document attribution mismatch: line cites \`${cited.name}\` for ${ref.label}, which does not appear in \`${cited.name}\` (found in ${foundIn.slice(0, 3).join(", ")}). Cite the document that actually contains ${ref.label}.`,
-                  });
-                }
-              }
-            }
-
-            // Distinctive dollar figures attributed to a single document (only when NONE in the sentence match that doc).
-            const dollars = [...unit.matchAll(DISTINCTIVE_DOLLAR_RE)].map((m) => m[0].trim());
-            if (dollars.length && !dollars.some((d) => dollarMatchesText(d, cited.text))) {
-              for (const dollar of dollars) {
-                const foundIn = others.filter((d) => dollarMatchesText(dollar, d.text)).map((d) => `\`${d.name}\``);
+            if (!referencesSecondDocStructurally) {
+              for (const ref of otherOnlyRefs) {
+                const foundIn = others.filter((d) => hasStructuralRef(d.text, ref)).map((d) => `\`${d.name}\``);
                 if (foundIn.length) {
-                  const key = `${cited.name}\0${dollar}`;
+                  const key = `${cited.name}\0${ref.label}`;
                   if (!seenCrossDoc.has(key)) {
                     seenCrossDoc.add(key);
                     issues.push({
                       kind: "attribution",
-                      message: `Cross-document attribution mismatch: line cites only \`${cited.name}\` alongside ${dollar}, which does not appear in \`${cited.name}\` (found in ${foundIn.slice(0, 3).join(", ")}). Cite the source document that actually states ${dollar}.`,
+                      message: `Cross-document attribution mismatch: line cites \`${cited.name}\` for ${ref.label}, which does not appear in \`${cited.name}\` (found in ${foundIn.slice(0, 3).join(", ")}). Cite the document that actually contains ${ref.label}.`,
                     });
                   }
-                  break;
+                }
+              }
+
+              // Distinctive dollar figures attributed to a single document (only when NONE in the sentence match that doc).
+              const dollars = [...citation.matchAll(DISTINCTIVE_DOLLAR_RE)].map((m) => m[0].trim());
+              if (dollars.length && !dollars.some((d) => dollarMatchesText(d, cited.text))) {
+                for (const dollar of dollars) {
+                  const foundIn = others.filter((d) => dollarMatchesText(dollar, d.text)).map((d) => `\`${d.name}\``);
+                  if (foundIn.length) {
+                    const key = `${cited.name}\0${dollar}`;
+                    if (!seenCrossDoc.has(key)) {
+                      seenCrossDoc.add(key);
+                      issues.push({
+                        kind: "attribution",
+                        message: `Cross-document attribution mismatch: line cites only \`${cited.name}\` alongside ${dollar}, which does not appear in \`${cited.name}\` (found in ${foundIn.slice(0, 3).join(", ")}). Cite the source document that actually states ${dollar}.`,
+                      });
+                    }
+                    break;
+                  }
                 }
               }
             }
           }
         }
-      }
 
-      // 3c. Backticked document filenames must exist in the pinned record (outside Missing materials / requests).
-      if (missingSectionLevel === undefined && !RECOMMENDATION_LINE.test(line) && !MISSING_REQUEST_LINE.test(line)) {
-        for (const m of line.matchAll(BACKTICK_DOC_RE)) {
-          const citedFile = m[1].trim();
-          const lower = citedFile.toLowerCase();
-          const base = path.basename(citedFile).toLowerCase();
-          if (knownDocNames.has(lower) || knownDocNames.has(base)) continue;
-          if (new RegExp(`(?<![A-Za-z0-9_./-])${escapeRegex(citedFile)}(?![A-Za-z0-9_.-])`, "i").test(fullRecord)) continue;
-          unknownFiles.add(citedFile);
+        // 3c. Backticked document filenames must exist in the pinned record (outside Missing materials / requests).
+        if (missingSectionLevel === undefined && !RECOMMENDATION_LINE.test(unit) && !MISSING_REQUEST_LINE.test(unit)) {
+          for (const m of unit.matchAll(BACKTICK_DOC_RE)) {
+            const citedFile = m[1].trim();
+            const lower = citedFile.toLowerCase();
+            const base = path.basename(citedFile).toLowerCase();
+            if (knownDocNames.has(lower) || knownDocNames.has(base)) continue;
+            if (new RegExp(`(?<![A-Za-z0-9_./-])${escapeRegex(citedFile)}(?![A-Za-z0-9_.-])`, "i").test(fullRecord)) continue;
+            unknownFiles.add(citedFile);
+          }
         }
       }
-    }
 
-    // 4. General semantic abstention (unstated market-standard/motive claims & false silence claims).
-    checkSemanticAbstentionLine(
-      proseLine,
-      proseMentionedLine,
-      recordDocs,
-      fullRecord,
-      isProposed,
-      hasVerify,
-      missingSectionLevel !== undefined,
-      seenAbstention,
-      issues,
-    );
+      // 4. General semantic abstention (unstated market-standard/motive claims & false silence claims).
+      checkSemanticAbstentionLine(
+        unit === line ? proseLine : stripVerifiedVerbatimQuotes(unit, foldedSources),
+        proseMentionedLine,
+        recordDocs,
+        fullRecord,
+        isProposed,
+        hasVerify,
+        missingSectionLevel !== undefined,
+        seenAbstention,
+        issues,
+      );
+    }
+    if (lineOpensProposed) inProposedBlock = true;
   }
 
   if (missingRefs.size) {

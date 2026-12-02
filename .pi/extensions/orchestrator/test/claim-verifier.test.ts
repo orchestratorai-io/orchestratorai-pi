@@ -237,6 +237,52 @@ test("verifyDraftClaims P2 fixes: cross-doc prose reference, verified verbatim q
   assert.ok(dirIssues.some((i) => /increased from \$12M to \$9M/.test(i.message)));
 });
 
+test("verifyDraftClaims restores direction-check coverage for gerund objects and verified quoted endpoints without false positives", () => {
+  const docMetrics = {
+    name: "room/04-metrics.md",
+    text: [
+      "# Commercial Metrics",
+      "Annual billing was $10M in 2024 and $8M in 2025.",
+      "Operating cash flow was -$2.4M and gross margin was 60% and 65%.",
+      "Historical table note: fees grew from $10M to $8M due to a clerical reversal.",
+    ].join("\n"),
+  };
+
+  // False negatives restored: direct-object gerunds (`billing`, `pricing`, `billing/pricing`, `spending`)
+  // and verified quoted numeric endpoints (`"$10M"`, `"$8M"`, `"60%"`, `"-2.4M"`).
+  const bad = [
+    "# Due diligence — Synthetic",
+    "## Cross-document findings",
+    "The company increased its billing from $12M to $9M.",
+    "The vendor increased its pricing from $12M to $9M.",
+    "The vendor increased its billing/pricing from $12M to $9M.",
+    "The company increased annual spending from $12M to $9M.",
+    "Revenue grew from \"$10M\" to $8M over the year.",
+    "Revenue grew from \"$10M\" to \"$8M\" over the year.",
+    "Gross margin fell from \"60%\" to \"65%\".",
+    "The company reported positive operating cash flow of \"-$2.4M\".",
+  ].join("\n");
+  const dirIssues = verifyDraftClaims(bad, [docMetrics]).filter((i) => i.kind === "direction");
+  assert.equal(dirIssues.length, 8);
+  assert.ok(dirIssues.some((i) => /increased from \$12M to \$9M/.test(i.message)));
+  assert.ok(dirIssues.some((i) => /grew from \$10M to \$8M/.test(i.message)));
+  assert.ok(dirIssues.some((i) => /fell from 60% to 65%/.test(i.message)));
+  assert.ok(dirIssues.some((i) => /positive.*-\$2\.4M/.test(i.message)));
+
+  // Zero false positives on legitimate ranges, calendar years, comma-separated participial clauses, and verbatim source quotes.
+  const valid = [
+    "# Due diligence — Synthetic",
+    "## Cross-document findings",
+    "The fee schedule ranges from \"$10M\" to \"$8M\" across tiers.",
+    "Revenue declined from \"2024\" to \"2025\".",
+    "Revenue increased in Q1, gradually retreating from $10M to $8M.",
+    "The source literally states \"fees grew from $10M to $8M\".",
+    "Proposed fallback language:",
+    "- \"Vendor shall maintain industry-standard security controls under Section 12.9.\"",
+  ].join("\n");
+  assert.deepEqual(verifyDraftClaims(valid, [docMetrics]), []);
+});
+
 test("verifyDraftClaims enforces general semantic abstention: market-standard, unstated intent/motive, and cross-record silence claims", () => {
   const docTerms = {
     name: "room/01-terms.md",
@@ -280,4 +326,91 @@ test("verifyDraftClaims enforces general semantic abstention: market-standard, u
     "- Proposed fallback language: Vendor shall maintain industry-standard security controls.",
   ].join("\n");
   assert.deepEqual(verifyDraftClaims(valid, [docTerms, docBeta]), []);
+});
+
+test("verifyDraftClaims does not suppress attribution or abstention on factual bullets under a proposal header", () => {
+  // Exact regression pattern: factual bullet under `Proposed fallback language:` must still flag both attribution and abstention.
+  const factualUnderProposal = [
+    "# Contract review — Synthetic",
+    "## Arbitrator's synthesis",
+    "Proposed fallback language:",
+    "- Existing Section 91 provides for retention of records. The cap is below market standard.",
+  ].join("\n");
+  const issues = verifyDraftClaims(factualUnderProposal, [docAlpha]);
+  assert.deepEqual(issues.map((i) => i.kind).sort(), ["abstention", "attribution"]);
+  assert.ok(issues.some((i) => i.kind === "attribution" && /Section 91/.test(i.message)));
+  assert.ok(issues.some((i) => i.kind === "abstention" && /below market standard/i.test(i.message)));
+
+  // Variant without "Existing" and mixed with a genuine proposed drafting bullet.
+  const mixedBlock = [
+    "# Contract review — Synthetic",
+    "## Arbitrator's synthesis",
+    "Proposed fallback language:",
+    '- "Vendor shall maintain industry-standard security controls under Section 12.9."',
+    "- Section 91 provides for retention of records. The cap is below market standard.",
+    'Recommendation: Revise Section 92 to read "Buyer may terminate for convenience."',
+  ].join("\n");
+  const mixedIssues = verifyDraftClaims(mixedBlock, [docAlpha]);
+  assert.ok(mixedIssues.some((i) => i.kind === "attribution" && /Section 91/.test(i.message) && /Section 92/.test(i.message)));
+  assert.ok(!mixedIssues.some((i) => /Section 12\.9/.test(i.message)));
+  assert.ok(mixedIssues.some((i) => i.kind === "abstention" && /below market standard/i.test(i.message)));
+  assert.ok(!mixedIssues.some((i) => /industry-standard/i.test(i.message)));
+});
+
+test("verifyDraftClaims direction checks flag average-modified metrics and avoid retreating/retracing false positives", () => {
+  const docRev = {
+    name: "room/05-revenue.md",
+    text: [
+      "# Operating Summary",
+      "Average revenue and billing figures are reported in millions.",
+      "Payment volume fluctuated across quarters.",
+    ].join("\n"),
+  };
+
+  // False negatives restored: adjective "average" and coordinated gerunds must NOT unbind directional verbs.
+  const bad = [
+    "# Due diligence — Synthetic",
+    "## Cross-document findings",
+    "The company increased average revenue from $10M to $8M.",
+    "The company increased average billing from $10M to $8M.",
+    "The company increased billing and marketing from $12M to $9M.",
+  ].join("\n");
+  const dirIssues = verifyDraftClaims(bad, [docRev]).filter((i) => i.kind === "direction");
+  assert.equal(dirIssues.length, 3);
+  assert.ok(dirIssues.some((i) => /increased from \$10M to \$8M/.test(i.message)));
+  assert.ok(dirIssues.some((i) => /increased from \$12M to \$9M/.test(i.message)));
+
+  // False positives eliminated: retreating/retracing/ranging predicates after an earlier upward verb.
+  const valid = [
+    "# Due diligence — Synthetic",
+    "## Cross-document findings",
+    "Payment volume increased and later began retreating from $10M to $8M.",
+    "Payment volume increased then retreating from $10M to $8M.",
+    "Payment volume increased and later began retracing from $10M to $8M.",
+    "Payment volume increased then retracing from $10M to $8M.",
+    "Revenue increased and now ranges from $10M to $8M.",
+  ].join("\n");
+  assert.deepEqual(verifyDraftClaims(valid, [docRev]), []);
+});
+
+test("verifyDraftClaims grounds factual sentences after an operative sentence in the same proposal bullet", () => {
+  const draft = [
+    "Proposed fallback language:",
+    "- Vendor shall maintain records. Section 91 provides for retention of records. The cap is regularly set to industry standard.",
+  ].join("\n");
+  const issues = verifyDraftClaims(draft, [docAlpha]);
+  assert.deepEqual(issues.map(({ kind }) => kind).sort(), ["abstention", "attribution"]);
+  assert.ok(issues.some(({ message }) => /Section 91/.test(message)));
+  assert.ok(issues.some(({ message }) => /industry standard/.test(message)));
+
+  const quotedDraft = [
+    "Proposed fallback language:",
+    '- "Vendor shall maintain records. Section 91 shall govern retention." The cap is regularly set to industry standard.',
+  ].join("\n");
+  assert.deepEqual(verifyDraftClaims(quotedDraft, [docAlpha]).map(({ kind }) => kind), ["abstention"]);
+});
+
+test("verifyDraftClaims does not bind a change range across an auxiliary and adverb chain", () => {
+  const draft = "Payment volume increased and is now retracing from $10M to $8M.";
+  assert.deepEqual(verifyDraftClaims(draft, [docAlpha]), []);
 });

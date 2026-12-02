@@ -1,11 +1,11 @@
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readPinnedSources, type Source } from "./follow-up-sources.ts";
+import { pinnedSourceRoots, readPinnedSources, type Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
 import {
-  allowsShortQuoteIds, bindInventory, canonicalInventoryPath, completeHandoff, deliveredQuoteSpans, deliveredRead, deliveredWholeWords, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
-  PIN_ERROR, projectDiligenceReferenceChoices, rememberDelivery, resultProblem, selectExactText, shortQuoteId, validReadRange,
+  allowsShortQuoteIds, bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, deliveredWholeWords, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
+  PIN_ERROR, projectDiligenceReferenceChoices, rememberDelivery, resolvePinnedSourcePath, resultProblem, selectExactText, shortQuoteId, validReadRange,
   type AnalystResult, type ExactSelection,
 } from "./diligence-boundary.ts";
 
@@ -69,6 +69,7 @@ function runContext(ctx: ExtensionContext, db: RunStore) {
   return {
     id,
     project: db.projectDir,
+    roots: pinnedSourceRoots(manifest),
     pinnedInventory,
     flowJson: run.flow_json,
     sources,
@@ -106,7 +107,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
     if (!current || !pin || current.document !== pin.document || current.state !== pin.state || current.sha256 !== pin.sha256) {
       throw new Error(PIN_ERROR);
     }
-    return { source: current, budget: inventory.perDocumentBytes };
+    return { source: current, budget: inventory.perDocumentBytes, project: run.project, roots: run.roots };
   }
 
   function offerQuotes(source: Source, page: { start: number; end: number }) {
@@ -255,21 +256,21 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
       if (stage === "invalid") throw new Error(HEADER_ERROR);
       if (stage === "inventory v2" && event.toolName === "read") {
         const run = runContext(ctx, openStore(ctx.cwd));
-        const file = canonicalInventoryPath(event.input.path, ctx.cwd);
-        if (!file || !run.sources().some(source => inventorySourcePath(source, run.project) === file)) {
+        const file = resolvePinnedSourcePath(event.input.path, ctx.cwd, run.project, run.sources(), run.roots);
+        if (!file) {
           throw new Error("Read only a pinned readable inventory document.");
         }
         event.input.path = file;
         return;
       }
       if (stage === "analyst" && event.toolName === "read") {
-        const db = openStore(ctx.cwd);
-        const { source } = samePin(ctx);
-        const file = path.resolve(db.projectDir, source.document);
-        if (canonicalInventoryPath(event.input.path, ctx.cwd) !== file) {
-          throw new Error("Read only the requested pinned source.");
-        }
+        const { source, project, roots } = samePin(ctx);
+        const file = path.resolve(project, source.document);
         if (source.state !== "searched") throw new Error("No verified readable source is available.");
+        const resolved = resolvePinnedSourcePath(event.input.path, ctx.cwd, project, [source], roots);
+        if (resolved !== file) {
+          throw new Error(`Read only the requested pinned source "${source.document}" (${file}).`);
+        }
         if (!validReadRange(event.input)) throw new Error("Use a positive integer offset and limit when paging.");
         event.input.path = file;
         pendingReads.add(event.toolCallId);

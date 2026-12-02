@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import type { Source } from "./follow-up-sources.ts";
@@ -86,6 +87,120 @@ export function inventorySourcePath(source: Source, project: string): string | u
   }
 }
 
+function isWithinRoot(target: string, root: string): boolean {
+  const rel = path.relative(root, target);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function commonParentDir(dirs: readonly string[]): string | undefined {
+  if (!dirs.length) return;
+  let common = dirs[0];
+  for (let i = 1; i < dirs.length; i++) {
+    while (!isWithinRoot(dirs[i], common)) {
+      const parent = path.dirname(common);
+      if (parent === common) return;
+      common = parent;
+    }
+  }
+  return common === path.parse(common).root ? undefined : common;
+}
+
+function verifyOnDiskContainment(file: string, matterRoot: string): boolean {
+  try {
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
+    const realFile = fs.realpathSync.native(file);
+    const realRoot = fs.realpathSync.native(matterRoot);
+    return isWithinRoot(realFile, realRoot);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === "ENOENT";
+  }
+}
+
+/**
+ * Resolve a read path strictly to one of the pinned readable sources (whether the pinned matter
+ * room sits inside `projectDir` or in an external folder outside the project):
+ * 1. Exact canonical absolute or cwd/project-relative paths (e.g. `room/01-doc.md`,
+ *    `./room/01-doc.md`, `../external-room/01-doc.md`, or `/path/to/external-room/01-doc.md`).
+ * 2. Safe unprefixed relative paths inside the pinned matter root (e.g. `01-doc.md` or
+ *    `sub/01-doc.md`), only when strictly relative without traversal segments, staying within
+ *    the pinned matter root (with on-disk symlink/realpath containment checks when present), and
+ *    uniquely matching exactly one pinned readable source (ambiguous names fail closed).
+ */
+export function resolvePinnedSourcePath(
+  input: unknown,
+  cwd: string,
+  projectDir: string,
+  allowedSources: readonly Source[],
+  pinnedRoots?: readonly string[],
+): string | undefined {
+  if (!unambiguousPath(input)) return;
+  const projectRoot = path.resolve(projectDir);
+  const explicitRoots = (pinnedRoots ?? [])
+    .filter((root): root is string => unambiguousPath(root))
+    .map((root) => path.resolve(projectRoot, root));
+
+  const resolvedCandidates: string[] = [];
+  for (const source of allowedSources) {
+    const file = inventorySourcePath(source, projectRoot);
+    if (file) resolvedCandidates.push(file);
+  }
+  if (!resolvedCandidates.length) return;
+
+  const inferredRoot = explicitRoots.length
+    ? undefined
+    : commonParentDir(resolvedCandidates.map((file) => path.dirname(file)));
+
+  const pinnedEntries = new Map<string, string>();
+  for (const file of resolvedCandidates) {
+    let containmentRoot: string;
+    let walkRoot: string;
+    if (explicitRoots.length) {
+      const matchedRoot = explicitRoots.find((root) => isWithinRoot(file, root));
+      if (!matchedRoot) continue;
+      containmentRoot = matchedRoot;
+      walkRoot = file === matchedRoot ? path.dirname(matchedRoot) : matchedRoot;
+    } else {
+      walkRoot = inferredRoot && isWithinRoot(file, inferredRoot) ? inferredRoot : path.dirname(file);
+      containmentRoot = walkRoot;
+    }
+    if (!verifyOnDiskContainment(file, containmentRoot)) continue;
+    pinnedEntries.set(file, walkRoot);
+  }
+  if (!pinnedEntries.size) return;
+
+  // 1. Exact canonical match relative to cwd or projectDir (or exact absolute path).
+  for (const base of cwd === projectRoot ? [cwd] : [cwd, projectRoot]) {
+    const direct = canonicalInventoryPath(input, base);
+    if (direct && pinnedEntries.has(direct)) return direct;
+  }
+
+  // 2. Safe unprefixed relative match inside a pinned matter root (never escaping matter root).
+  if (path.isAbsolute(input) || input.includes("\\")) return;
+  const stripped = input.startsWith("./") ? input.slice(2) : input;
+  if (!stripped) return;
+  const segments = stripped.split("/");
+  if (segments.some((seg) => !seg || seg === "." || seg === "..")) return;
+
+  const matches = new Set<string>();
+  for (const [file, matterRoot] of pinnedEntries) {
+    let dir = path.dirname(file);
+    while (isWithinRoot(dir, matterRoot)) {
+      const candidate = path.resolve(dir, stripped);
+      const rel = path.relative(dir, candidate);
+      if (candidate === file && rel === stripped && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        matches.add(file);
+        break;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return matches.size === 1 ? [...matches][0] : undefined;
+}
+
 export function bindInventory(value: unknown, cwd: string, project: string, pins: Source[], verifyCoverage = false) {
   const documents = record(value)?.documents;
   if (!Array.isArray(documents) || (!verifyCoverage && !documents.length) || documents.length > 200) throw new Error(INVENTORY_ERROR);
@@ -129,7 +244,9 @@ export function bindInventory(value: unknown, cwd: string, project: string, pins
 }
 
 export function resultProblem(result: AnalystResult, source: Source, budget: number, witnessed: (value: string) => boolean): string | undefined {
-  if (result.source !== source.document) return "Use the exact pinned source path.";
+  if (result.source !== source.document) {
+    return `Use the exact pinned source path "${source.document}" (received "${result.source}"). Call pi_agents_submit_result again immediately with source set to "${source.document}".`;
+  }
   if (result.sourceSha256 !== undefined && result.sourceSha256 !== source.sha256) return "Use the supplied source digest.";
   if (jsonBytes({ ...result, sourceSha256: source.sha256 }) > budget) {
     return `The result exceeds this document's ${budget}-byte budget. Shorten it while preserving every material issue, or submit an error if the room needs to be split.`;

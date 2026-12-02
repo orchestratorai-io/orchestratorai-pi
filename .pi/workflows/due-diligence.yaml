@@ -237,8 +237,8 @@ flow:
         facts and conditional language; prefix every inference with `Assessment:` and every proposed action
         with `Recommendation:`. Never attach internal severity labels like `(CRITICAL)` or `(HIGH)` to source
         filenames or claim a source document contains severity ratings. Copy exact contiguous single-line
-        verbatim quotes from the analyst handoff without altering a single word or inserting `...` ellipses;
-        keep paraphrases unquoted.
+        verbatim quotes ONLY from Pi's verified quotes or the analyst handoff's `quote` fields without altering a single word or inserting `...` ellipses;
+        NEVER wrap paraphrases, analyst `assessment` summaries, or `unsupported` questions in double quotation marks, and place proposed fallback language in plain unquoted prose or a ` ```text ` code block.
         Carry forward only source locators actually supplied by the analysts. Never use a finding
         category or a report heading as a source locator.
         Carry forward missingMaterials with their quotes. Keep unsupported questions marked [VERIFY]

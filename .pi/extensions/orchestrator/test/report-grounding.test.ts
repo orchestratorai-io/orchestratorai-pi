@@ -433,4 +433,330 @@ test("buildVerifiedDiligenceQuotes surfaces unexpected errors cleanly instead of
   assert.equal(uiNotices.length, 1);
   assert.equal(uiNotices[0].level, "warning");
   assert.match(uiNotices[0].msg, /UI_NOTIFY_TEST_ERR/);
+
+  // Non-silent warnings on TTY stderr when NO custom sink and NO UI notifier are attached.
+  const stderrOut: string[] = [];
+  const origIsTTY = Object.getOwnPropertyDescriptor(process.stderr, "isTTY");
+  Object.defineProperty(process.stderr, "isTTY", { value: true, configurable: true });
+  process.stderr.write = (((chunk: string | Uint8Array) => {
+    stderrOut.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return true;
+  }) as unknown as typeof process.stderr.write);
+  try {
+    buildVerifiedDiligenceQuotes(
+      {
+        cwd,
+        hasUI: false,
+        sessionManager: { getSessionFile: () => "corrupt-session", getSessionDir: () => cwd },
+      } as any,
+      () => { throw new Error("TTY_NO_UI_TEST_ERR"); },
+    );
+  } finally {
+    process.stderr.write = origStderrWrite;
+    if (origIsTTY) Object.defineProperty(process.stderr, "isTTY", origIsTTY);
+    else delete (process.stderr as { isTTY?: boolean }).isTTY;
+  }
+  assert.equal(stderrOut.length, 1, "must write warning to TTY stderr when no UI sink is attached");
+  assert.match(stderrOut[0], /\[orchestrator:report-grounding\][\s\S]*TTY_NO_UI_TEST_ERR/);
+});
+
+test("validateReportGrounding distinguishes explicitly framed proposed/redline quotes from fabricated source quotes", () => {
+  const synthesisDraft = [
+    "## Risk matrix",
+    "Liability is capped: \"Liability is capped at three months of fees paid under the applicable order.\"",
+    "Recommendation: Revise the liability clause to read \"Aggregate liability shall be capped at twelve months of fees paid or payable.\"",
+    "Recommendation: Replace \"three months of fees\" with \"twelve months of fees\".",
+    "Proposed fallback language:",
+    "- \"Service credits shall be non-exclusive and without prejudice to termination rights.\"",
+  ].join("\n");
+
+  // Allowed in intermediate synthesis (`allowQuotedProposals: true`), while still flagged in final reports.
+  assert.deepEqual(validateReportGrounding(synthesisDraft, [sampleDoc], { allowQuotedProposals: true }), []);
+  const finalIssues = validateReportGrounding(synthesisDraft, [sampleDoc], { allowQuotedProposals: false });
+  assert.ok(finalIssues.some((i) => /NEVER wrap proposed fallback language/.test(i.message)));
+
+  // Fabricated source-record quotes MUST stay strictly rejected even in intermediate synthesis,
+  // including on Recommendation lines, Replace-target positions, and unframed quotes containing "shall".
+  const fabricatedInSynthesis = [
+    "## Risk matrix",
+    "Recommendation: Because the agreement states \"completely unlimited liability coverage for every customer claim\", add a cap.",
+    "Recommendation: Replace \"two months of fees paid\" with \"twelve months of fees\".",
+    "The contract states \"Seller shall pay Buyer ten million dollars upon any delay in delivery whatsoever.\"",
+  ].join("\n");
+  const fabIssues = validateReportGrounding(fabricatedInSynthesis, [sampleDoc], { allowQuotedProposals: true });
+  assert.equal(fabIssues.length, 1);
+  assert.match(fabIssues[0].message, /completely unlimited liability/);
+  assert.match(fabIssues[0].message, /two months of fees paid/);
+  assert.match(fabIssues[0].message, /Seller shall pay Buyer ten million dollars/);
+});
+
+test("registerReportGrounding isolates grounding and abstention retry budgets at intermediate synthesis stages while staying fail-closed", (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-synthesis-isolation-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(path.join(cwd, "room"));
+  writeFileSync(path.join(cwd, "room", "01-agreement.md"), sampleDoc.text);
+  const db = new RunStore(cwd);
+  t.after(() => db.close());
+  db.createRun({ id: "dd-synth", workflow: "due-diligence", title: "DD Synth", params: { target: "room" } });
+  db.appendEvent({ runId: "dd-synth", type: "node_session", summary: "Synth", detail: "synth-session" });
+
+  const handlers = new Map<string, Function>();
+  registerReportGrounding({ on: (event: string, fn: Function) => handlers.set(event, fn) } as any, () => db);
+  const ctx = { cwd, sessionManager: { getSessionFile: () => "synth-session", getSessionDir: () => cwd } };
+  const submit = (result: string) => handlers.get("tool_call")!({ toolName: "pi_agents_submit_result", input: { result } }, ctx);
+
+  handlers.get("before_agent_start")!({ prompt: "Diligence boundary: synthesis\nSynthesize." }, ctx);
+
+  // Legitimate double-quoted proposed fallback language passes intermediate synthesis cleanly.
+  const validWithProposal = [
+    "## Risk matrix",
+    "The agreement states \"Service credits are the sole and exclusive remedy for availability failures.\"",
+    "Proposed fallback language: \"Aggregate liability shall be capped at twelve months of fees paid or payable.\"",
+  ].join("\n");
+  assert.equal(submit(validWithProposal), undefined);
+
+  // Reset stage to test retry-budget isolation between quote grounding and semantic abstention.
+  handlers.get("before_agent_start")!({ prompt: "Diligence boundary: synthesis\nSynthesize." }, ctx);
+
+  // Attempt 1 & 2: grounding failures (attempt 1 also includes an abstention issue, both surfaced in feedback).
+  const bothIssues = "## Risk matrix\nThe agreement states \"fabricated clause text here\".\nThis cap is below market standard.\n";
+  const r1 = submit(bothIssues);
+  assert.equal(r1?.block, true);
+  assert.match(r1?.reason ?? "", /grounding attempt 1\/2/);
+  assert.match(r1?.reason ?? "", /fabricated clause text here/);
+  assert.match(r1?.reason ?? "", /below market standard/);
+
+  const onlyQuote = "## Risk matrix\nThe agreement states \"another fabricated quote here\".\n";
+  const r2 = submit(onlyQuote);
+  assert.equal(r2?.block, true);
+  assert.match(r2?.reason ?? "", /grounding attempt 2\/2/);
+
+  // Attempt 3: quote grounding is now clean, only semantic abstention remains -> gets its OWN isolated 1/2 budget (not starved!).
+  const onlyAbstention = "## Risk matrix\nThis cap is below market standard.\n";
+  const r3 = submit(onlyAbstention);
+  assert.equal(r3?.block, true);
+  assert.match(r3?.reason ?? "", /semantic abstention attempt 1\/2/);
+  assert.doesNotMatch(r3?.reason ?? "", /fail-closed/i);
+
+  // Attempt 4 & 5: abstention retries 2/2, then fails closed on 3rd abstention violation.
+  const r4 = submit(onlyAbstention);
+  assert.equal(r4?.block, true);
+  assert.match(r4?.reason ?? "", /semantic abstention attempt 2\/2/);
+
+  const r5 = submit(onlyAbstention);
+  assert.equal(r5?.block, true);
+  assert.match(r5?.reason ?? "", /fail-closed after 2 semantic abstention retries/i);
+});
+
+test("validateReportGrounding verifies verbatim quotes containing inner double quotes, avoids mid-word hint truncation, and lists all bad quotes up to 20", () => {
+  const longLine = "Section 8.2 states that closing must occur before the date that is six months following execution of the definitive agreement (the \"Outside Date\") subject to customary closing conditions.";
+  assert.ok(longLine.length > 140);
+  const docWithInnerQuotes = { name: "room/01-long.md", text: `# Agreement\n${longLine}\n` };
+
+  // Verbatim quote with inner double quotes `(the "Outside Date")` passes as one verified quote.
+  const validOuter = `# Deal memo - Synthetic\n## Analysis\nThe clause provides "${longLine}".\n`;
+  assert.deepEqual(validateReportGrounding(validOuter, [docWithInnerQuotes]), []);
+
+  // Hint for a bad quote against a >140-char source line must NEVER truncate the suggested quote mid-word,
+  // and all 6 bad quotes must be surfaced on the first diagnostic instead of hiding #5 and #6.
+  const sixBad = [
+    "# Deal memo - Synthetic",
+    "## Analysis",
+    'Paraphrase one: "closing must occur within six months of definitive agreement execution".',
+    'Paraphrase two: "second fabricated inline quote here".',
+    'Paraphrase three: "third fabricated inline quote here".',
+    'Paraphrase four: "fourth fabricated inline quote here".',
+    'Paraphrase five: "fifth fabricated inline quote here".',
+    'Paraphrase six: "sixth fabricated inline quote here".',
+  ].join("\n");
+  const issues = validateReportGrounding(sixBad, [docWithInnerQuotes]);
+  assert.equal(issues.length, 1);
+  assert.ok(issues[0].message.includes(longLine), "suggested closest source line must be complete and untruncated");
+  assert.match(issues[0].message, /fifth fabricated inline quote here/);
+  assert.match(issues[0].message, /sixth fabricated inline quote here/);
+});
+
+test("validateReportGrounding nested quote matcher never swallows an opening delimiter across adjacent quotes", () => {
+  const doc = {
+    name: "room/01-terms.md",
+    text: [
+      "# Master Agreement",
+      'Section 1 defines "Term" as the initial twelve-month period.',
+      'Section 2 defines "Term" and "Fees" under the Master Agreement.',
+      '"Outside Date" means six months after execution.',
+      'Closing must occur before the "Outside Date"',
+      'Section 8.2 states that closing must occur before the date that is six months following execution (the "Outside Date") subject to conditions.',
+    ].join("\n"),
+  };
+
+  // Valid adjacent + nested outer quotes on the same line pass cleanly.
+  const valid = [
+    "# Deal memo - Synthetic",
+    "## Analysis",
+    'The memo notes "Term" and cites "Section 8.2 states that closing must occur before the date that is six months following execution (the "Outside Date") subject to conditions.".',
+    'The contract reads "Section 2 defines "Term" and "Fees" under the Master Agreement."',
+    'The definition states ""Outside Date" means six months after execution."',
+    'The deadline reads "Closing must occur before the "Outside Date"".',
+    'The deadline reads **"Closing must occur before the "Outside Date""**.',
+  ].join("\n");
+  assert.deepEqual(validateReportGrounding(valid, [doc]), []);
+
+  // Even-offset swallowing attack: `Term" as` appears in the source, so an outer match must NEVER
+  // swallow the opening quote of `"completely fabricated obligation here"`.
+  const evenSwallow = [
+    "# Deal memo - Synthetic",
+    "## Analysis",
+    'The memo notes "Term" as "completely fabricated obligation here".',
+  ].join("\n");
+  const evenIssues = validateReportGrounding(evenSwallow, [doc]);
+  assert.equal(evenIssues.length, 1);
+  assert.match(evenIssues[0].message, /completely fabricated obligation here/);
+
+  // Odd-offset swallowing attack on a 6-quote line: `Section 2 defines "Term" and ` appears in source,
+  // but the quote before `fabricated` is an opening delimiter and must NEVER be swallowed.
+  const oddSwallow = [
+    "# Deal memo - Synthetic",
+    "## Analysis",
+    'It says "Section 2 defines "Term" and "fabricated claim here" under the Master Agreement".',
+  ].join("\n");
+  const oddIssues = validateReportGrounding(oddSwallow, [doc]);
+  assert.equal(oddIssues.length, 1);
+  assert.match(oddIssues[0].message, /fabricated claim here/);
+
+  // Adjacent fabricated quote either before or after a valid nested outer quote MUST still be rejected.
+  const adjacentFab = [
+    "# Deal memo - Synthetic",
+    "## Analysis",
+    'The memo claims "fabricated opening statement" and notes "Section 8.2 states that closing must occur before the date that is six months following execution (the "Outside Date") subject to conditions." and adds "fabricated trailing statement".',
+    'The deadline reads **"Closing must occur before the "Outside Date""**. "$5 million is due".',
+  ].join("\n");
+  const adjIssues = validateReportGrounding(adjacentFab, [doc]);
+  assert.equal(adjIssues.length, 1);
+  assert.match(adjIssues[0].message, /fabricated opening statement/);
+  assert.match(adjIssues[0].message, /fabricated trailing statement/);
+  assert.match(adjIssues[0].message, /"\$5 million is due"/);
+});
+
+test("validateReportGrounding proposal exemptions never hide repeated, companion, or attributed fabricated quotes", () => {
+  const repeatedAndAttributed = [
+    "## Risk matrix",
+    'Proposed fallback language: "Aggregate liability shall be capped at twelve months of fees."',
+    'The agreement currently states "Aggregate liability shall be capped at twelve months of fees."',
+    'Proposed fallback language: "fabricated trailing source quote" (Source: room/01-agreement.md).',
+    'Proposed fallback language:',
+    '- "fabricated block trailing quote" (Source: room/01-agreement.md)',
+    'Recommendation: "fabricated dash attributed quote" — room/01-agreement.md',
+    'Proposed fallback language: Source: room/01-agreement.md — "fabricated leading source quote".',
+    'The agreement does not include "fabricated negated include quote".',
+    'Proposed fallback language: "Buyer may terminate upon thirty days notice." Also see "fabricated companion quote here".',
+  ].join("\n");
+
+  // Even in intermediate synthesis (`allowQuotedProposals: true`), every repeated, attributed, or companion fabricated quote MUST be rejected.
+  const synthIssues = validateReportGrounding(repeatedAndAttributed, [sampleDoc], { allowQuotedProposals: true });
+  assert.equal(synthIssues.length, 1);
+  assert.match(synthIssues[0].message, /Aggregate liability shall be capped at twelve months of fees/);
+  assert.match(synthIssues[0].message, /fabricated trailing source quote/);
+  assert.match(synthIssues[0].message, /fabricated block trailing quote/);
+  assert.match(synthIssues[0].message, /fabricated dash attributed quote/);
+  assert.match(synthIssues[0].message, /fabricated leading source quote/);
+  assert.match(synthIssues[0].message, /fabricated negated include quote/);
+  assert.match(synthIssues[0].message, /fabricated companion quote here/);
+  assert.doesNotMatch(synthIssues[0].message, /Buyer may terminate upon thirty days notice/);
+
+  // In final reports (`allowQuotedProposals: false`), repeated quote must STILL surface as a fabricated source quote too.
+  const finalIssues = validateReportGrounding(repeatedAndAttributed, [sampleDoc], { allowQuotedProposals: false });
+  assert.ok(finalIssues.some((i) => /do not appear verbatim[\s\S]*Aggregate liability shall be capped at twelve months of fees/.test(i.message)));
+  assert.ok(finalIssues.some((i) => /NEVER wrap proposed fallback language/.test(i.message)));
+});
+
+test("validateReportGrounding scans 400 inline quote pairs on one line without quadratic slowdown", () => {
+  const sourceBody = Array.from({ length: 200 }, (_, i) =>
+    `Section ${i + 1} defines ("Term${i + 1}") and states that fee tier ${i + 1} applies to scheduled deliverables.`,
+  ).join("\n");
+  const bigDoc = { name: "room/01-large.md", text: `# Agreement\n${sourceBody}\n` };
+  const manyQuotesLine = Array.from({ length: 400 }, (_, i) =>
+    `"fee tier ${(i % 200) + 1} applies to scheduled deliverables"`,
+  ).join(" ");
+  const draft = `# Deal memo - Synthetic\n## Analysis\n${manyQuotesLine}\n`;
+
+  const startMs = performance.now();
+  const issues = validateReportGrounding(draft, [bigDoc]);
+  const elapsedMs = performance.now() - startMs;
+
+  assert.deepEqual(issues, []);
+  assert.ok(elapsedMs < 250, `expected 400 quote pairs to scan cleanly in <250ms, took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test("validateReportGrounding checks a currency-led quote after a verified nested prefix", () => {
+  const doc = {
+    name: "room/terms.md",
+    text: 'The term is "Effective Date" and separately alleges: it was supplied on request.',
+  };
+  for (const draft of [
+    'The agreement states "The term is "Effective Date" and separately alleges:""$5 million is due".',
+    'The agreement states "The term is "Effective Date" and separately alleges:"$5 million is due".',
+  ]) {
+    const issues = validateReportGrounding(draft, [doc], { allowQuotedProposals: true });
+    assert.deepEqual(issues.map(({ kind }) => kind), ["quote"], draft);
+    assert.match(issues[0].message, /"\$5 million is due"/, draft);
+  }
+});
+
+test("validateReportGrounding rejects proposal-looking quotes introduced by negated record statements", () => {
+  for (const draft of [
+    'The agreement does not currently include a clause "fabricated quote"',
+    'The agreement does not yet expressly contain a clause "fabricated quote"',
+    'The agreement doesn’t currently include a clause "fabricated quote"',
+  ]) {
+    const issues = validateReportGrounding(draft, [sampleDoc], { allowQuotedProposals: true });
+    assert.deepEqual(issues.map(({ kind }) => kind), ["quote"], draft);
+    assert.match(issues[0].message, /do not appear verbatim.*"fabricated quote"/, draft);
+  }
+});
+
+test("validateReportGrounding does not exempt proposed wording with ordinary trailing source attribution", () => {
+  for (const draft of [
+    'Proposed fallback language: "fabricated quote" (Section 4.1)',
+    'Proposed fallback language: "fabricated quote" (per agreement)',
+    'Proposed fallback language: "fabricated quote" Section 4.1',
+    'Proposed fallback language: "fabricated quote" as stated in the agreement',
+    'Proposed fallback language: "fabricated quote" in `room/material_terms.md`',
+  ]) {
+    const issue = validateReportGrounding(draft, [sampleDoc], { allowQuotedProposals: true })
+      .find(({ kind }) => kind === "quote");
+    assert.ok(issue, draft);
+    assert.match(issue.message, /do not appear verbatim.*"fabricated quote"/, draft);
+  }
+});
+
+test("validateReportGrounding scales across 400 and 800 verified nested quote pairs", () => {
+  const clauses = Array.from({ length: 800 }, (_, i) =>
+    `The agreement defines "Term ${i + 1}" and sets out the applicable obligations.`,
+  );
+  for (const form of ["outer span", "abutting spans"]) {
+    function fixture(count: number) {
+      const selected = clauses.slice(0, count);
+      const text = selected.join(" ");
+      const draft = form === "outer span"
+        ? `The agreement reads "${text}".`
+        : selected.map((clause) => `"${clause}"`).join("");
+      return { draft, source: { name: "room/terms.md", text } };
+    }
+    const smaller = fixture(400);
+    const larger = fixture(800);
+    function time({ draft, source }: ReturnType<typeof fixture>) {
+      const start = performance.now();
+      const issues = validateReportGrounding(draft, [source]);
+      const elapsed = performance.now() - start;
+      assert.deepEqual(issues, []);
+      return elapsed;
+    }
+    time(smaller);
+    time(larger);
+    const samples = Array.from({ length: 7 }, () => [time(smaller), time(larger)]);
+    const smallMedian = samples.map(([small]) => small).sort((a, b) => a - b)[3];
+    const largeMedian = samples.map(([, large]) => large).sort((a, b) => a - b)[3];
+    assert.ok(largeMedian < 3 * smallMedian + 5,
+      `${form} took ${smallMedian.toFixed(2)}ms at 400 pairs and ${largeMedian.toFixed(2)}ms at 800 pairs`);
+  }
 });

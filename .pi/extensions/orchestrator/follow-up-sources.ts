@@ -157,6 +157,13 @@ export function createSourceManifest(project: string, input: Parameters<typeof s
   return JSON.stringify(capture(project, roots).manifest);
 }
 
+export function pinnedSourceRoots(saved: string | null): string[] {
+  if (!saved) return [];
+  const manifest = JSON.parse(saved) as Partial<SourceManifest>;
+  if (manifest.version !== 1 || !Array.isArray(manifest.roots)) return [];
+  return manifest.roots.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+}
+
 export function readPinnedSources(project: string, saved: string | null): Source[] {
   if (!saved) throw new Error("This earlier run has no pinned source manifest. Start a new run with the matter documents.");
   const manifest = JSON.parse(saved) as SourceManifest;
