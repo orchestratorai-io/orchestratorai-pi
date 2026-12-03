@@ -760,3 +760,27 @@ test("validateReportGrounding scales across 400 and 800 verified nested quote pa
       `${form} took ${smallMedian.toFixed(2)}ms at 400 pairs and ${largeMedian.toFixed(2)}ms at 800 pairs`);
   }
 });
+
+test("claim audits receive pinned originals and block if the pin changes", t => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-claim-audit-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const packet = path.join(cwd, "packet.md");
+  writeFileSync(packet, "# Source document: lease.md\nWritten consent is required.\n# Source document: rider.md\nNotice must be prompt.\n");
+  const manifest = createSourceManifest(cwd, { workflow: "contract-review", params: { target: "packet.md" } });
+  const run = { workflow: "contract-review", source_manifest_json: manifest };
+  const handlers = new Map<string, Function>();
+  registerReportGrounding({ on: (event: string, fn: Function) => handlers.set(event, fn) } as any,
+    () => ({ projectDir: cwd, runForSession: () => run }) as any);
+  const ctx = { cwd, sessionManager: { getSessionFile: () => "audit-session", getSessionDir: () => cwd } };
+  const start = handlers.get("before_agent_start")!;
+  const submit = handlers.get("tool_call")!;
+  const input = { toolName: "pi_agents_submit_result", input: { result: "Check whether the approval must be written." } };
+  const message = start({ prompt: "Claim audit: contract-review packet.md\nReview the draft." }, ctx).message;
+  assert.equal(message.customType, "orchestrator:claim-audit-sources");
+  assert.match(message.content, /SOURCE: lease\.md[\s\S]+Written consent is required/);
+  assert.match(message.content, /SOURCE: rider\.md[\s\S]+Notice must be prompt/);
+  assert.doesNotMatch(message.content, /SOURCE: packet\.md/);
+  assert.equal(submit(input, ctx), undefined);
+  writeFileSync(packet, "A changed original.");
+  assert.match(submit(input, ctx)?.reason ?? "", /fail-closed/);
+});

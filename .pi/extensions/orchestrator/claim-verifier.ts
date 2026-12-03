@@ -164,14 +164,12 @@ export function formatClaimVerificationBrief(
     }
   }
 
-  if (!body) return;
   if (omitted.length) {
-    const note = `\n(Additional pinned source(s) omitted by byte budget: ${omitted.join(", ")}. Verify claims about them against the verified analyst quotes above.)`;
-    if (Buffer.byteLength(header + body + note) <= maxBytes + 512) {
-      body += note;
-    }
+    const names = omitted.join(", ");
+    const label = Buffer.byteLength(names) <= 384 ? names : `${omitted.length} documents`;
+    body += `\n(Pinned source(s) omitted by byte budget: ${label}. Check the originals if available. Otherwise flag claims that require omitted text and avoid record-wide absence claims.)`;
   }
-  return header + body.trimEnd();
+  if (body) return header + body.trimEnd();
 }
 
 // ---------------------------------------------------------------------------

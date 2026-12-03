@@ -243,13 +243,26 @@ export function bindInventory(value: unknown, cwd: string, project: string, pins
   return { documents, sources, coverage, perDocumentBytes };
 }
 
+/** Find a contiguous, delivered fragment of a rejected quote to offer for reconsideration. */
+function exactQuoteExcerpt(source: string, rejected: string, witnessed: (value: string) => boolean): string | undefined {
+  const words = [...rejected.matchAll(/\S+/gu)];
+  for (let count = words.length; count >= 4; count--) {
+    for (let i = 0; i + count <= words.length; i++) {
+      const last = words[i + count - 1];
+      const excerpt = rejected.slice(words[i].index, last.index + last[0].length);
+      if (!/\r|\n/u.test(excerpt) && source.includes(excerpt) && witnessed(excerpt)) return excerpt;
+    }
+  }
+}
+
 export function resultProblem(result: AnalystResult, source: Source, budget: number, witnessed: (value: string) => boolean): string | undefined {
   if (result.source !== source.document) {
     return `Use the exact pinned source path "${source.document}" (received "${result.source}"). Call pi_agents_submit_result again immediately with source set to "${source.document}".`;
   }
   if (result.sourceSha256 !== undefined && result.sourceSha256 !== source.sha256) return "Use the supplied source digest.";
-  if (jsonBytes({ ...result, sourceSha256: source.sha256 }) > budget) {
-    return `The result exceeds this document's ${budget}-byte budget. Shorten it while preserving every material issue, or submit an error if the room needs to be split.`;
+  const bytes = jsonBytes({ ...result, sourceSha256: source.sha256 });
+  if (bytes > budget) {
+    return `The result exceeds this document's ${budget}-byte budget by ${bytes - budget} bytes after quote selections are expanded. Remove optional metadata and assessments first. Use shorter exact excerpts and combine terms supported by the same passage. Submit a native error if material findings cannot fit.`;
   }
   if (source.state !== "searched") {
     if (result.status !== source.state || result.title || result.date || result.parties.length ||
@@ -274,8 +287,16 @@ export function resultProblem(result: AnalystResult, source: Source, budget: num
   ];
   const badLiterals = literals.filter(([, value]) => !locateVerbatimQuote(source.text, value));
   if (badLiterals.length) {
-    const fields = badLiterals.slice(0, 6).map(([field]) => field).join(", ");
-    const suffix = ` Fix field(s): ${fields}. Copy exact contiguous source text without "..." ellipses (or use an offered selectionId; omit optional title/date/locator, or use [] for non-verbatim parties). IMPORTANT: Call pi_agents_submit_result immediately with the fixed JSON object; do NOT reply with plain prose.`;
+    const fields = badLiterals.slice(0, 6);
+    const fieldNames = fields.map(([field]) => field).join(", ");
+    const excerpts = fields.flatMap(([field, value]) => {
+      const excerpt = field.endsWith(".quote") ? exactQuoteExcerpt(source.text, value, witnessed) : undefined;
+      return excerpt === undefined ? [] : [`${field}: ${JSON.stringify(excerpt)}`];
+    });
+    const guidance = excerpts.length
+      ? `\nExact delivered fragments. Use a fragment only if it supports the finding after any needed narrowing:\n${excerpts.join("\n")}`
+      : "";
+    const suffix = ` Fix field(s): ${fieldNames}. Omit invalid optional title/date/locator fields. Replace rejected quotes with exact contiguous text or an offered selectionId. If no exact evidence supports a finding, record the unresolved question in unsupported. Call pi_agents_submit_result with the corrected object.${guidance}`;
     return badLiterals.some(([, value]) => value.trim() && source.text.includes(value))
       ? "Copy source fields and quotation text verbatim on whole words; a submitted value appears only inside longer words of the pinned original." + suffix
       : "Copy source fields and quotation text verbatim from the pinned original." + suffix;

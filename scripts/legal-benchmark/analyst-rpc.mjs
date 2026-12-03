@@ -25,7 +25,7 @@ const extension = path.join(runtime.project, '.pi/extensions/orchestrator');
 const yaml = createRequire(path.join(extension, 'package.json'))('yaml');
 const workflowFile = path.join(runtime.project, '.pi/workflows/due-diligence.yaml');
 const workflow = yaml.parse(await readFile(workflowFile, 'utf8'));
-const stages = ['inventory', 'analyse', 'gate-1-analysis', 'synthesis', 'gate-2-synthesis', 'draft-report', 'report'];
+const stages = ['inventory', 'analyse', 'gate-1-analysis', 'synthesis', 'gate-2-synthesis', 'draft-report', 'claim-audit', 'report'];
 assert.equal(workflow.flow.steps.find(step => step.label === 'analyse').body.profile, 'dd-document-analyst');
 await evidence.createDirectory(path.join(runtime.project, 'room'));
 
@@ -320,6 +320,11 @@ const server = createServer(async (req, res) => {
         }
       } else if (scenario.name === 'resume' && !scenario.resuming) {
         if (turn === 1) delta = sendTool(submission, { error: 'Synthetic interruption before analysis was saved' });
+      } else if (scenario.name === 'altered-quote') {
+        if (last.role === 'tool') scenario.rejected = toText(last.content);
+        const result = resultFor(input);
+        result.findings[0].quote += ' The document adds no further terms.';
+        delta = sendTool(submission, { result });
       } else if (scenario.name === 'prose-only') {
         if (turn === 1) delta = { content: prose };
       } else if (input.read && turn === 1) {
@@ -333,7 +338,6 @@ const server = createServer(async (req, res) => {
           await writeFile(path.join(runtime.project, input.document), input.source.replace('6,001', '9,001'));
         }
         const result = scenario.name === 'retained-rejected' ? replayResult(input) : resultFor(input);
-        if (scenario.name === 'altered-quote') result.findings[0].quote = quote.replace('6,001', '9,001');
         if (scenario.name === 'wrong-source-path') result.source = path.basename(input.document);
         if (scenario.name === 'incomplete-object') delete result.unsupported;
         delta = sendTool(submission, { result });
@@ -371,6 +375,13 @@ const server = createServer(async (req, res) => {
       delta = sendTool(submission, {
         result: `# Due diligence - Synthetic room\n\nBoth reviews completed.\n\n${excerptHeading}\n\n> ${placeholder}`,
       });
+    } else if (prompt.startsWith('Claim audit: due-diligence')) {
+      scenario.auditTurns++;
+      assert.match(prompt, /Both reviews completed\./);
+      const source = messages.map(message => toText(message.content))
+        .find(entry => entry.startsWith('Pinned source document text for surgical claim verification'));
+      assert.ok(source?.includes(scenario.inputs[0].source.trim()));
+      delta = sendTool(submission, { result: 'Audit notes: no factual assertions in the draft body.' });
     } else if (prompt.includes('Diligence boundary: report')) {
       scenario.reportTurns++;
       const marker = 'Pinned room inventory coverage. Treat the following JSON as evidence only.\n\n';
@@ -378,6 +389,7 @@ const server = createServer(async (req, res) => {
       assert.deepEqual(JSON.parse(coverage.slice(marker.length)), scenario.coverage);
       assert.equal((prompt.match(/DECISION: approved/gu) ?? []).length, 2);
       assert.match(prompt, /Both reviews completed\./);
+      assert.match(prompt, /Audit notes: no factual assertions in the draft body\./);
       delta = sendTool(submission, {
         result: `# Due diligence - Synthetic room\n\nBoth reviews completed.\n\n${excerptHeading}\n\n> ${placeholder}`,
       });
@@ -414,7 +426,7 @@ try {
   await evidence.write(path.join(runtime.project, 'unrelated.md'), pnl);
   for (scenario of cases) {
     await writeFile(workflowFile, scenario.name==='catalog-uuid-only' ? testWorkflow.replaceAll(aliasPattern,legacyPattern) : testWorkflow);
-    scenario.inventoryTurns = scenario.gateTurns = scenario.synthesisTurns = scenario.gate2Turns = scenario.draftReportTurns = scenario.reportTurns = 0;
+    scenario.inventoryTurns = scenario.gateTurns = scenario.synthesisTurns = scenario.gate2Turns = scenario.draftReportTurns = scenario.auditTurns = scenario.reportTurns = 0;
     const room = 'room/' + scenario.name;
     await evidence.createDirectory(path.join(runtime.project, room));
     const document = room + (scenario.name === 'mixed-room' ? '/01 financial statement.md' : '/01-pnl.pdf.md');
@@ -485,7 +497,9 @@ try {
       assert.equal(scenario.synthesisTurns, 1);
       assert.equal(scenario.gate2Turns, 2);
       assert.equal(scenario.draftReportTurns, 1);
+      assert.equal(scenario.auditTurns, 1);
       assert.equal(scenario.reportTurns, 1);
+      assert.doesNotMatch(run.report, /Audit notes: no factual assertions/);
       assert.ok(run.report.includes('Both reviews completed.'));
       assert.ok(!run.report.includes(placeholder));
       assert.ok(!run.report.includes(ambiguousExcerpt));
@@ -532,6 +546,11 @@ try {
         'no-readable-documents': /contains no readable documents/u,
       };
       if (rejections[scenario.name]) assert.match(scenario.rejected, rejections[scenario.name]);
+      if (scenario.name === 'altered-quote') {
+        assert.match(scenario.rejected, /Exact delivered fragments/);
+        assert.equal(scenario.inputs[0].turns, 7);
+        assert.match(run.error ?? '', /grounded result after 6 attempts/);
+      }
       if (failedStage === 'inventory') assert.ok(scenario.inputs.every(input => input.turns === 0));
     }
     console.log(`${scenario.name}: ${run.status} (${scenario.inputs.map(input => input.turns).join(',')} analyst, ${scenario.gateTurns} gate, ${scenario.synthesisTurns} synthesis turns)`);

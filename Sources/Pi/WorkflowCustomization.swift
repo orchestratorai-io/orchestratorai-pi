@@ -175,7 +175,7 @@ struct WorkflowCustomization {
 
     private static let contractDependencies = [
         "red-blue-review": "6f3a1cec790cb2b80c2d0e238982fdb0b1c2d3031c5a00656c16d724b9a6d914",
-        "summary-generation": "efc6d740f120667e79c5494f92a37f2687414801583e4ad4576e81e201802b43",
+        "summary-generation": "664d5521eac3f7de3aa8da66d73e5e92c72edd9d0df32a04eeba04dd50a9f08a",
     ]
 
     /// A small read-only flow using the existing document classifier persona.
