@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { attorneyChecklist, markdownLines } from "./attorney-checklist.ts";
 import { formatClaimVerificationBrief, verifyDraftClaims } from "./claim-verifier.ts";
 import { readPinnedSources } from "./follow-up-sources.ts";
-import { loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, splitSentences, type Doc } from "./guards.ts";
+import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, splitSentences, type Doc } from "./guards.ts";
 import { termMismatch } from "./quantities.ts";
 import type { RunStore } from "./store.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
@@ -14,7 +14,41 @@ const MAX_CORRECTION_ATTEMPTS = 2;
 const INLINE_QUOTE_MIN_WORDS = 2;
 
 const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages|Source-checked findings)\b/i;
-const PROPOSED_LINE = /\b(?:proposed\s+(?:fallback\s+)?(?:language|redline|clause|wording|revision|text)|fallback\s+(?:language|clause|wording|redline)|suggested\s+(?:redline|language|wording|clause)|draft\s+(?:clause|language|redline)|replace\s+with|revise\s+to|amend\s+to\s+read)/i;
+const PROPOSED_LINE = /\b(?:proposed\s+fallback(?:\s+(?:language|redline|clause|wording|revision|text|term|provision))?|proposed\s+(?:language|redline|clause|wording|revision|text|term|provision|condition|covenant|carve-?out|definition|indemnity)|fallback\s+(?:language|clause|wording|redline|provision|term)|suggested\s+(?:redline|language|wording|clause|revision|provision|term)|recommended\s+(?:fallback\s+)?(?:language|wording|clause|redline|revision|provision|condition|definition|term)|draft(?:ed|ing)?\s+(?:clause|language|redline|wording|text|provision)|sample\s+(?:clause|language|redline|wording|text)|redline(?:\s+(?:language|clause|wording|text|revision))?\s*:|replace(?:\s+[^"\n;]{1,80})?\s+with|(?:revise|amend|modify|reword)(?:\s+[^"\n;]{1,60})?\s+to(?:\s+(?:read|state|provide|say|add|include))?)/i;
+const PROPOSED_BLOCK_HEADER = /(?:^|\*\*|\s)(?:proposed\s+fallback(?:\s+(?:language|redline|clause|wording|revision|text|term|provision))?|proposed\s+(?:language|redline|clause|wording|revision|text|term|provision)|fallback\s+(?:language|clause|wording|redline|provision)|suggested\s+(?:redline|language|wording|clause|revision|provision)|recommended\s+(?:fallback\s+)?(?:language|wording|clause|redline|revision|provision)|draft\s+(?:clause|language|redline|wording|text)|sample\s+(?:clause|language|redline|wording|text)|redline(?:\s+(?:language|clause|wording|text|revision))?)\s*\*{0,2}\s*:\s*\*{0,2}\s*$/i;
+/** Lead-in right before a double quote that attributes the quoted words to the source record. */
+const SOURCE_QUOTE_LEAD_IN = /(?:(?:(?:agreement|contract|clause|section|article|schedule|exhibit|annex|appendix|document|source|record|report|note|policy|term\s+sheet|addendum|statement|memo|letter|amendment|filing|disclosure|original|seller|vendor|supplier|company|target|licensor|customer|buyer)(?:\s+(?:[0-9][0-9A-Za-z.()-]*|[A-Z](?![a-z])|X{1,3}(?:IX|IV|V?I{0,3})|IX|IV|VI{0,3}|I{1,3}))?)\s+(?:(?:does\s+not|doesn't|do\s+not|don't|did\s+not|didn't|fails?\s+to|never|cannot|can't|will\s+not)\s+|(?:currently|expressly|explicitly|literally|only|also)\s+)?(?:states?|provides?|reads?|says?|specifies?|recites?|notes?|contains?|includes?|requires?|promises?|promised|warrants?|warranted|shows?|reports?|reported|mentions?|uses?|defines?|refers?\s+to|sets?\s+forth)\s*(?:that\s*)?|(?:quoted\s+as|verbatim(?:\s+quote)?|exact\s+(?:text|wording|language)|current\s+(?:language|text|wording)|existing\s+(?:language|text|wording)|Source|Sources|Evidence|Quote|Excerpt)\s*|(?:Source|Sources|Evidence|Quote|Excerpt)\s*:[^"\n;]{0,80}|(?:per|from|in|citing|quoting)\s+(?:the\s+)?(?:Section|Sec\.?|Clause|Article|§|Exhibit|Schedule|Annex|Appendix|Note|agreement|contract|document|record|source|[\w./-]+\.(?:md|markdown|pdf|txt|docx?))[^"\n;]{0,40}|(?:replace|replacing|strike|striking|delete|deleting|remove|removing|instead\s+of|rather\s+than)\s+(?:the\s+(?:existing|current)\s+)?(?:language|text|wording|phrase|clause|sentence)?\s*)[:—–-]?\s*$/i;
+/** Trailing source attribution right after a closing double quote (e.g. `"..." (Source: doc.md)` or `"..." — Section 4.2`). */
+const ATTRIBUTION_DOCUMENT = String.raw`[\w./-]+\.(?:md|markdown|pdf|txt|docx?)\b`;
+const ATTRIBUTION_LOCATOR = String.raw`(?:(?:Section|Sec\.?|Clause|Article|Note)\s+(?:\d|[IVXLCDM]+\b)|§\s*\d+|(?:Exhibit|Schedule|Annex|Appendix)\s+[A-Z0-9]+\b)`;
+const SOURCE_QUOTE_TRAILING = new RegExp(
+  String.raw`^\s*[,.;:]?\s*(?:[—–-]\s*)?(?:[(\[]\s*)?(?:` +
+    String.raw`(?:Source|Sources|Evidence|Quote|Excerpt|Ref|Citation)\s*:|${ATTRIBUTION_LOCATOR}|${ATTRIBUTION_DOCUMENT}|` +
+    String.raw`(?:(?:as\s+(?:stated|provided|specified|quoted|written|set\s+forth)\s+)?(?:per|from|see|citing|quoting|in)|according\s+to|in\s+accordance\s+with)\s+(?:the\s+)?` +
+    String.raw`(?:(?:Section|Sec\.?|Clause|Article|Exhibit|Schedule|Annex|Appendix|Note|agreement|contract|document|record|source)\b|§|${ATTRIBUTION_DOCUMENT}))`,
+  "i",
+);
+/** Negated or record-describing verb phrases that must never trigger a proposed-drafting exemption. */
+const NON_PROPOSED_LEAD_IN = /\b(?:not|[a-z]+n['’]t|fails?\s+to|never|refuses?\s+to|declines?\s+to|appears?\s+to|seems?\s+to)\s+(?:[a-z-]+\s+)*(?:include|add|insert|append|adopt|propose|suggest|draft|require|substitute|specify|provide|contain)\b[^"“”\n]*$/i;
+/** Explicit drafting/redline/recommendation framing immediately introducing attorney-drafted wording. */
+const PROPOSED_QUOTE_LEAD_IN = /^\s*(?:(?:[-+>]|\d+[.)])\s*)*(?:Recommendation\s*:\s*)?(?:(?:proposed\s+fallback(?:\s+(?:language|redline|clause|wording|revision|text|term|provision))?|proposed\s+(?:language|redline|clause|wording|revision|text|term|provision|condition|covenant|carve-?out|definition|indemnity)|fallback\s+(?:language|clause|wording|redline|provision|term)|suggested\s+(?:redline|language|wording|clause|revision|provision|term)|recommended\s+(?:fallback\s+)?(?:language|wording|clause|redline|revision|provision|condition|definition|term)|draft(?:ed|ing)?\s+(?:clause|language|redline|wording|text|provision)|sample\s+(?:clause|language|redline|wording|text)|redline(?:\s+(?:language|clause|wording|text|revision))?|Recommendation|Recommended\s+action)\s*\*{0,2}\s*[:—–-]\s*(?:(?:e\.g\.|for\s+example|as\s+follows)\s*[:,]?\s*)?|(?:replace\s+(?:"[^"\n]{1,120}"|“[^”\n]{1,120}”|[^"\n;]{1,80}?)\s+with|(?:revise|amend|modify|reword)(?:\s+[^"\n;]{1,60}?)?\s+to(?:\s+(?:read|state|provide|say|add|include))?|(?:insert|add|include|append|adopt|propose|suggest|draft|substitute|require|negotiate)(?:\s+(?:the\s+following|a\s+new|new|a|an|the|explicit|express|specific|clear|written|binding|buyer-side))?(?:\s+[a-z-]{2,20}){0,4}\s+(?:language|wording|clause|provision|text|sentence|term|condition|covenant|carve-?out|definition|redline|fallback|backstop|cap|escrow|indemnity)(?:\s+(?:reading|stating|providing|specifying|requiring|as\s+follows|that\s+(?:reads|states|provides)))?|(?:insert|add|append|propose|draft)\s+(?:that\s+|as\s+follows\s*:?\s*)?)\s*[:—–-]?\s*(?:as\s+follows\s*:?\s*)?)$/i;
+
+/** Whether a double-quoted span is explicitly framed as attorney-drafted proposed/redline/recommended wording rather than a source-record quote. */
+function isExplicitlyProposedQuote(
+  line: string,
+  matchStart: number,
+  matchEnd: number,
+  inProposedBlock: boolean,
+): boolean {
+  const local = line.slice(0, matchStart).replace(/[*`]|(?<!\w)_{1,2}|_{1,2}(?!\w)/g, "");
+  const after = line.slice(matchEnd + 1).replace(/[*`]|(?<!\w)_{1,2}|_{1,2}(?!\w)/g, "");
+  if (SOURCE_QUOTE_LEAD_IN.test(local)) return false;
+  if (NON_PROPOSED_LEAD_IN.test(local)) return false;
+  if (SOURCE_QUOTE_TRAILING.test(after)) return false;
+  if (PROPOSED_QUOTE_LEAD_IN.test(local)) return true;
+  if (inProposedBlock && /^\s*(?:[-*+>]\s*|\d+[.)]\s*)?$/.test(local)) return true;
+  return false;
+}
 /** Short capitalized party/defined-term labels (1–2 words, no digits) are ordinary legal prose, not source quotations. */
 const SHORT_DEFINED_TERM = /^[A-Z][A-Za-z&/-]*(?:\s+[A-Z][A-Za-z&/-]*)?$/;
 /** External statutory regimes that must not be asserted as applicable law unless printed in the record or marked [VERIFY]. */
@@ -30,6 +64,210 @@ const SOURCE_SEVERITY_TAG = /`?[\w./-]+\.(?:md|markdown|pdf|txt|docx?)`?\s*\(\s*
 /** Ellipsed `Source:` attributions look like truncated quotations and fail verbatim checks. */
 const ELLIPSED_SOURCE_ATTRIBUTION = /(?:\*\*Source:?\*\*|Source:)\s*[^\n]*?(?:\.{3}|…)/i;
 const VERIFIED_QUOTES_MAX_BYTES = 12 * 1024;
+function isOpeningStraightQuote(line: string, pos: number): boolean {
+  const before = pos > 0 ? line[pos - 1] : undefined;
+  const after = pos + 1 < line.length ? line[pos + 1] : undefined;
+  if (!after || /\s/.test(after)) return false;
+  if (/^[,;:!?)}\]]$/.test(after)) return false;
+  if (after === "." && !/[0-9.]/.test(line[pos + 2] ?? "")) return false;
+  if (/^[*_`]$/.test(after) &&
+      (/^[*_`]{1,3}(?:$|[\s.,;:!?)}\]])/.test(line.slice(pos + 1, pos + 5)) ||
+        (before && /^[.,;:!?)\]}]$/.test(before)))) return false;
+  return !before || !/[\p{L}\p{N}]/u.test(before);
+}
+
+function isClosingStraightQuote(line: string, pos: number): boolean {
+  const before = pos > 0 ? line[pos - 1] : undefined;
+  const after = pos + 1 < line.length ? line[pos + 1] : undefined;
+  if (!before || /\s/.test(before)) return false;
+  if (/^[(\[{]$/.test(before)) return false;
+  return !after || !/[\p{L}\p{N}]/u.test(after);
+}
+
+/** The first delimiter in an adjacent closing/opening pair, including punctuation-led content. */
+function isAbuttingClose(line: string, pos: number): boolean {
+  return line[pos + 1] === '"' && line[pos + 2] !== '"' &&
+    isClosingStraightQuote(line, pos) && isOpeningStraightQuote(line, pos + 1);
+}
+
+function isStrictOpeningStraightQuote(line: string, pos: number): boolean {
+  return isOpeningStraightQuote(line, pos) && !isAbuttingClose(line, pos) &&
+    (!isClosingStraightQuote(line, pos) || (line[pos - 1] === '"' && isAbuttingClose(line, pos - 1)));
+}
+
+function isStrictClosingStraightQuote(line: string, pos: number): boolean {
+  return isClosingStraightQuote(line, pos) &&
+    (!isOpeningStraightQuote(line, pos) || isAbuttingClose(line, pos));
+}
+
+/** A potentially opening delimiter may close the current span only before another delimiter. */
+function canEndNestedQuote(line: string, pos: number): boolean {
+  return isClosingStraightQuote(line, pos) &&
+    (line[pos + 1] === '"' || !isOpeningStraightQuote(line, pos));
+}
+
+/**
+ * Walk each source occurrence of the first inner quote's prefix in place. Compare only
+ * the text added since the last delimiter, with whole-word checks at candidate endpoints.
+ */
+function findVerifiedNestedEnd(
+  line: string,
+  positions: readonly number[],
+  startIdx: number,
+  sources: readonly string[],
+): number {
+  if (!sources.length) return -1;
+  const prefix = foldWhitespace(line.slice(positions[startIdx] + 1, positions[startIdx + 1] + 1));
+  const chunks: string[] = [];
+  let longest = -1;
+  for (const source of sources) {
+    for (let start = source.indexOf(prefix); start >= 0; start = source.indexOf(prefix, start + 1)) {
+      // The prefix ends on a literal quote, so only its starting word boundary can fail.
+      if (!hasVerbatimQuoteBoundaries(source, start, start + prefix.length)) continue;
+      let offset = start + prefix.length;
+      for (let idx = startIdx + 2; idx < positions.length; idx++) {
+        const chunkIdx = idx - startIdx - 2;
+        const chunk = chunks[chunkIdx] ??= line.slice(positions[idx - 1] + 1, positions[idx]).replace(/\s+/gu, " ");
+        const end = offset + chunk.length - Number(chunk.endsWith(" "));
+        if (idx > longest && (idx - startIdx) % 2 === 1 && canEndNestedQuote(line, positions[idx]) &&
+            source.startsWith(chunk.trimEnd(), offset) && hasVerbatimQuoteBoundaries(source, start, end)) {
+          longest = idx;
+        }
+        if (isAbuttingClose(line, positions[idx]) ||
+            !source.startsWith(chunk, offset) || source[offset + chunk.length] !== '"') break;
+        offset += chunk.length + 1;
+      }
+    }
+  }
+  return longest;
+}
+
+/**
+ * Extract double-quoted passages from a single line, recognizing verbatim source quotes that
+ * themselves contain inner double quotes (e.g. `("ARR")` or `(the "Outside Date")`) as one
+ * outer span without ever swallowing an opening delimiter from a separate quoted span and
+ * without quadratic rescanning on lines with many quote pairs.
+ */
+function extractInlineQuotes(
+  line: string,
+  foldedSources: readonly { name: string; folded: string }[],
+  foldedSourcesWithQuotes: readonly string[],
+): Array<{ raw: string; index: number; end: number; found: boolean }> {
+  const hasStraight = line.includes("\"");
+  const hasCurly = line.includes("“");
+  if (!hasStraight && !hasCurly) return [];
+
+  const results: Array<{ raw: string; index: number; end: number; found: boolean }> = [];
+  const consumedRanges: Array<[number, number]> = [];
+
+  if (hasStraight) {
+    const straightPositions: number[] = [];
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === "\"") straightPositions.push(i);
+    }
+
+    // Precompute unambiguous opening->closing quote matches in O(N) via a single stack pass.
+    const matchingClose = new Int32Array(straightPositions.length).fill(-1);
+    const openStack: number[] = [];
+    for (let i = 0; i < straightPositions.length; i++) {
+      const p = straightPositions[i];
+      if (isStrictOpeningStraightQuote(line, p)) {
+        openStack.push(i);
+      } else if (isStrictClosingStraightQuote(line, p)) {
+        const openIdx = openStack.pop();
+        if (openIdx !== undefined) matchingClose[openIdx] = i;
+      } else {
+        openStack.length = 0;
+      }
+    }
+
+    // Adjacent excerpts often follow source order. Search from the last verified start
+    // first, retaining a whole-source fallback for out-of-order excerpts.
+    const sourceOffsets = new Map<string, number>();
+    function foundBalancedNestedQuote(raw: string): boolean {
+      const quote = foldWhitespace(raw);
+      return foldedSourcesWithQuotes.some((source) => {
+        const offset = sourceOffsets.get(source) ?? 0;
+        const match = locateVerbatimQuote(source, quote, offset) ??
+          (offset > 0 ? locateVerbatimQuote(source, quote) : undefined);
+        if (!match) return false;
+        sourceOffsets.set(source, match.start);
+        return true;
+      });
+    }
+
+    let posIdx = 0;
+    while (posIdx < straightPositions.length - 1) {
+      const start = straightPositions[posIdx];
+      const nextPos = straightPositions[posIdx + 1];
+      const startsNested = straightPositions.length - posIdx >= 4 &&
+        isOpeningStraightQuote(line, start) &&
+        isStrictOpeningStraightQuote(line, nextPos);
+
+      if (startsNested) {
+        const balancedEndIdx = matchingClose[posIdx];
+        const balancedEnd = straightPositions[balancedEndIdx];
+        const matchedEndIdx = balancedEndIdx !== -1 &&
+          foundBalancedNestedQuote(line.slice(start + 1, balancedEnd))
+          ? balancedEndIdx
+          : findVerifiedNestedEnd(line, straightPositions, posIdx, foldedSourcesWithQuotes);
+        if (matchedEndIdx !== -1) {
+          const end = straightPositions[matchedEndIdx];
+          results.push({ raw: line.slice(start + 1, end).trim(), index: start, end, found: true });
+          if (hasCurly) consumedRanges.push([start, end]);
+          posIdx = matchedEndIdx + 1;
+          continue;
+        }
+
+        // 2. If unverified, use the precomputed O(1) nested opener->closer match so a fabricated
+        //    outer quote with inner quotes is reported intact, and an unclosed stray opener before
+        //    balanced inner quotes never flips parity for subsequent quotes on the same line.
+        if (balancedEndIdx !== -1) {
+          const raw = line.slice(start + 1, balancedEnd).trim();
+          if (raw.length >= 3) results.push({ raw, index: start, end: balancedEnd, found: false });
+          if (hasCurly) consumedRanges.push([start, balancedEnd]);
+          posIdx = balancedEndIdx + 1;
+          continue;
+        }
+        if (matchingClose[posIdx + 1] !== -1) {
+          posIdx += 1;
+          continue;
+        }
+      }
+
+      if (isOpeningStraightQuote(line, nextPos) &&
+          (nextPos === start + 1 || !isOpeningStraightQuote(line, start))) {
+        posIdx += 1;
+        continue;
+      }
+      const raw = line.slice(start + 1, nextPos).trim();
+      if (raw.length >= 3) {
+        const folded = foldWhitespace(raw);
+        const found = foldedSources.some(({ folded: hay }) => Boolean(locateVerbatimQuote(hay, folded)));
+        results.push({ raw, index: start, end: nextPos, found });
+      }
+      if (hasCurly) consumedRanges.push([start, nextPos]);
+      posIdx += 2;
+    }
+  }
+
+  // Also capture curly-quoted spans outside any already-consumed straight-quote span.
+  if (hasCurly) {
+    for (const match of line.matchAll(/“([^”\n]{3,})”/g)) {
+      const start = match.index ?? 0;
+      const end = start + match[0].length - 1;
+      if (consumedRanges.some(([s, e]) => start >= s && start <= e)) continue;
+      const raw = (match[1] ?? "").trim();
+      if (!raw) continue;
+      const folded = foldWhitespace(raw);
+      const found = foldedSources.some(({ folded: hay }) => Boolean(locateVerbatimQuote(hay, folded)));
+      results.push({ raw, index: start, end, found });
+    }
+  }
+
+  if (results.length > 1) results.sort((a, b) => a.index - b.index);
+  return results;
+}
 
 const foldWhitespace = (text: string) => text.replace(/\s+/gu, " ").trim();
 
@@ -86,12 +324,13 @@ export interface GroundingIssue {
 export function validateReportGrounding(
   draft: string,
   sources: readonly Doc[],
-  options: { checkChecklist?: boolean; extraRecordText?: string } = {},
+  options: { checkChecklist?: boolean; extraRecordText?: string; allowQuotedProposals?: boolean } = {},
 ): GroundingIssue[] {
   if (!sources.length || !draft.trim()) return [];
   const issues: GroundingIssue[] = [];
   const lines = markdownLines(draft);
   const foldedSources = sources.map(({ name, text }) => ({ name, folded: foldWhitespace(text) }));
+  const foldedSourcesWithQuotes = foldedSources.map(({ folded }) => folded).filter((folded) => folded.includes("\""));
 
   // 1. Checklist Evidence lines & severity contract
   const checklist = options.checkChecklist ? attorneyChecklist(lines) : [];
@@ -199,10 +438,12 @@ export function validateReportGrounding(
   //    plain unquoted prose or ```text code blocks.
   // 3. Calendar dates outside meta sections.
   let skipLevel: number | undefined;
+  let inProposedBlock = false;
   const substantiveLines: string[] = [];
   const badQuotes: string[] = [];
   const badProposedQuotes: string[] = [];
   const seenBadQuotes = new Set<string>();
+  const seenBadProposedQuotes = new Set<string>();
   let verifiedInlineQuotes = 0;
 
   for (let i = 0; i < lines.length; i++) {
@@ -211,34 +452,44 @@ export function validateReportGrounding(
       if (skipLevel !== undefined && level <= skipLevel) skipLevel = undefined;
       const cleanTitle = title.replace(/[*_`]/g, "").trim();
       if (skipLevel === undefined && SKIP_HEADING.test(cleanTitle)) skipLevel = level;
+      inProposedBlock = false;
       continue;
     }
     if (inContext || fenced || skipLevel !== undefined || evidenceLineIndices.has(i)) continue;
     substantiveLines.push(line);
 
-    if (!line.trim()) continue;
-    const isProposedLine = PROPOSED_LINE.test(line);
+    if (!line.trim()) {
+      inProposedBlock = false;
+      continue;
+    }
+    const lineOpensProposed = PROPOSED_BLOCK_HEADER.test(line);
+    if (!lineOpensProposed && inProposedBlock && !/^\s*(?:>|[-*+]|\d+[.)]|\s{2,}|["“])/.test(line)) {
+      inProposedBlock = false;
+    }
 
-    for (const match of line.matchAll(/"([^"\n]{3,})"|“([^”\n]{3,})”/g)) {
-      const rawQuote = (match[1] ?? match[2] ?? "").trim();
+    for (const { raw: rawQuote, index: matchIndex, end: matchEnd, found } of extractInlineQuotes(line, foldedSources, foldedSourcesWithQuotes)) {
       if (!rawQuote) continue;
       const words = quoteWords(rawQuote);
       const hasDigit = /\d/.test(rawQuote);
       if (!hasDigit && words.length < INLINE_QUOTE_MIN_WORDS) continue;
       if (!hasDigit && words.length <= 2 && SHORT_DEFINED_TERM.test(rawQuote)) continue;
       const folded = foldWhitespace(rawQuote);
-      const found = foldedSources.some(({ folded: hay }) => Boolean(locateVerbatimQuote(hay, folded)));
       if (found) {
         if (words.length >= MIN_QUOTE_WORDS) verifiedInlineQuotes++;
-      } else if (!seenBadQuotes.has(folded)) {
-        seenBadQuotes.add(folded);
-        if (isProposedLine || words.length >= 12 && /\bshall\b/i.test(rawQuote)) {
-          badProposedQuotes.push(rawQuote);
-        } else {
+      } else {
+        const explicitlyProposed = isExplicitlyProposedQuote(line, matchIndex, matchEnd, inProposedBlock);
+        if (explicitlyProposed) {
+          if (!options.allowQuotedProposals && !seenBadProposedQuotes.has(folded)) {
+            seenBadProposedQuotes.add(folded);
+            badProposedQuotes.push(rawQuote);
+          }
+        } else if (!seenBadQuotes.has(folded)) {
+          seenBadQuotes.add(folded);
           badQuotes.push(rawQuote);
         }
       }
     }
+    if (lineOpensProposed) inProposedBlock = true;
   }
 
   if (options.checkChecklist && checklist.length >= 2 && verifiedEvidenceQuotes === 0 && verifiedInlineQuotes === 0) {
@@ -257,13 +508,17 @@ export function validateReportGrounding(
   }
 
   if (badQuotes.length) {
-    const hints = badQuotes.slice(0, 4).map((q) => {
+    // List all unverified quotes (up to 20) so a single retry can fix every one, and
+    // attach complete, never-truncated verbatim line suggestions to the first 4.
+    const hints = badQuotes.slice(0, 20).map((q, idx) => {
+      const preview = `"${q.slice(0, 75)}"`;
+      if (idx >= 4) return preview;
       const best = sources.map((s) => ({ name: s.name, line: closestSourceLine(s.text, q) })).find((x) => x.line);
-      return best ? `"${q.slice(0, 75)}" (closest exact line in \`${best.name}\`: "${best.line!.slice(0, 140)}")` : `"${q.slice(0, 75)}"`;
+      return best ? `${preview} (closest exact line in \`${best.name}\`: "${best.line!}")` : preview;
     }).join("; ");
     issues.push({
       kind: "quote",
-      message: `${badQuotes.length} inline double-quoted passage(s) do not appear verbatim in the pinned source(s): ${hints}. Either copy exact contiguous source wording without "..." ellipses, or remove the quotation marks if paraphrasing.`,
+      message: `${badQuotes.length} inline double-quoted passage(s) do not appear verbatim in the pinned source(s): ${hints}. Either copy exact contiguous source wording without "..." ellipses, or remove the quotation marks if paraphrasing, summarizing, or asking a diligence question.`,
     });
   }
 
@@ -596,11 +851,9 @@ function emitWarning(
     uiCtx.ui.notify(message, "warning");
     return;
   }
-  // Never write raw stderr to an interactive TTY where it can garble the Pi TUI;
-  // only emit to stderr when non-interactive (e.g. piped headless/RPC logs).
-  if (!process.stderr.isTTY) {
-    process.stderr.write(`[orchestrator:report-grounding] ${message}\n`);
-  }
+  // No custom sink or UI notifier is attached; write to stderr even on a TTY
+  // so grounding/verifier warnings are never silently dropped.
+  process.stderr.write(`[orchestrator:report-grounding] ${message}\n`);
 }
 
 export function buildVerifiedDiligenceQuotes(
@@ -684,17 +937,25 @@ export function registerReportGrounding(
 ): void {
   let stage: StageInfo | undefined;
   let rejections = 0;
+  let groundingRejections = 0;
+  let abstentionRejections = 0;
+
+  const resetCounters = () => {
+    rejections = 0;
+    groundingRejections = 0;
+    abstentionRejections = 0;
+  };
 
   pi.on("session_shutdown", () => {
     stage = undefined;
-    rejections = 0;
+    resetCounters();
   });
 
   pi.on("before_agent_start", ({ prompt }, ctx) => {
     if (prompt === RESULT_RECOVERY_PROMPT) return;
     stage = detectStage(prompt);
-    rejections = 0;
-    if (ctx && stage?.workflow === "due-diligence" && (stage.step === "draft-report" || stage.step === "report")) {
+    resetCounters();
+    if (ctx && stage?.workflow === "due-diligence" && (stage.step === "synthesis" || stage.step === "draft-report" || stage.step === "report")) {
       const content = buildVerifiedDiligenceQuotes(ctx, openStore, {
         includeFullSources: stage.step === "report",
         onWarning: options.onWarning,
@@ -705,7 +966,9 @@ export function registerReportGrounding(
     }
     if (ctx && stage?.workflow === "deal-memo" && stage.step === "report") {
       const resolved = resolveSources(stage, ctx, openStore);
-      if (resolved.ok && resolved.sources.length > 1) {
+      if (!resolved.ok) {
+        emitWarning(ctx, `Could not preload deal-memo claim-verification sources: ${resolved.error}`, options.onWarning);
+      } else if (resolved.sources.length > 1) {
         const brief = formatClaimVerificationBrief(resolved.sources, { maxBytes: CLAIM_VERIFICATION_SOURCE_MAX_BYTES });
         if (brief) {
           return { message: { customType: "orchestrator:claim-verification-sources", content: brief, display: false } };
@@ -753,11 +1016,42 @@ export function registerReportGrounding(
         reason: "Report grounding check blocked this submission (fail-closed): no pinned source documents were available to verify it against.",
       };
     }
+    const isIntermediateSynthesis = stage.step === "synthesis";
     const issues = validateReportGrounding(event.input.result, resolved.sources, {
       checkChecklist: stage.checkChecklist,
       extraRecordText: resolved.extraRecordText,
+      allowQuotedProposals: isIntermediateSynthesis,
     });
     if (!issues.length) return;
+
+    if (isIntermediateSynthesis) {
+      const groundingIssues = issues.filter((issue) => issue.kind !== "abstention");
+      const abstentionIssues = issues.filter((issue) => issue.kind === "abstention");
+      // Reserve diagnostic slots for both buckets so neither hides the other, and isolate
+      // retry budgets so quote-grounding retries never starve semantic-abstention retries
+      // (or vice versa) while preserving strict fail-closed enforcement.
+      const displayed = groundingIssues.length && abstentionIssues.length
+        ? [
+            ...groundingIssues.slice(0, 4),
+            ...abstentionIssues.slice(0, Math.max(2, 6 - Math.min(groundingIssues.length, 4))),
+          ].slice(0, 6)
+        : issues.slice(0, 6);
+      const summary = displayed.map((issue, i) => `${i + 1}. ${issue.message}`).join("\n");
+      const activeBucket = groundingIssues.length ? "grounding" : "abstention";
+      const attempts = activeBucket === "grounding" ? ++groundingRejections : ++abstentionRejections;
+      const bucketLabel = activeBucket === "grounding" ? "grounding" : "semantic abstention";
+      if (attempts > MAX_CORRECTION_ATTEMPTS) {
+        return {
+          block: true,
+          reason: `Report grounding check blocked this submission (fail-closed after ${MAX_CORRECTION_ATTEMPTS} ${bucketLabel} retries). Resolve these issue(s) or submit a native error explaining the limitation:\n${summary}`,
+        };
+      }
+      return {
+        block: true,
+        reason: `Report grounding check rejected this submission (${bucketLabel} attempt ${attempts}/${MAX_CORRECTION_ATTEMPTS}). Fix these issue(s) and call pi_agents_submit_result again:\n${summary}`,
+      };
+    }
+
     rejections++;
     const summary = issues.slice(0, 6).map((issue, i) => `${i + 1}. ${issue.message}`).join("\n");
     if (rejections > MAX_CORRECTION_ATTEMPTS) {

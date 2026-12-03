@@ -139,6 +139,11 @@ function continuesWord(text: string, edge: number, outside: number): boolean {
   return joins(outer, inner, text[edge - step]);
 }
 
+/** Check the edges of an already-matched substring against the source's whole-word rules. */
+export function hasVerbatimQuoteBoundaries(source: string, start: number, end: number): boolean {
+  return !continuesWord(source, start, start - 1) && !continuesWord(source, end - 1, end);
+}
+
 /**
  * The first exact occurrence of a proposed quotation in one source, at or after `fromIndex`,
  * that starts and ends on whole words. No whitespace or Unicode folding. Hyphenated compounds,
@@ -151,7 +156,7 @@ export function locateVerbatimQuote(source: string, quote: string, fromIndex = 0
   if (!quote.trim()) return;
   for (let start = source.indexOf(quote, fromIndex); start >= 0; start = source.indexOf(quote, start + 1)) {
     const end = start + quote.length;
-    if (!continuesWord(source, start, start - 1) && !continuesWord(source, end - 1, end)) return { start, end };
+    if (hasVerbatimQuoteBoundaries(source, start, end)) return { start, end };
   }
 }
 
@@ -228,13 +233,17 @@ function specificity(s: string): number {
 const ABBREV = /\b(inc|ltd|llc|llp|co|corp|plc|no|nos|s|ss|sec|art|arts|para|cl|v|vs|e\.g|i\.e|u\.s|u\.k|st|mr|ms|mrs|dr|jr|sr|approx|cf|fig|p|pp)\.$/i;
 
 /** Split prose into sentences without breaking after "Inc." or "s." or before a parenthesis. */
-export function splitSentences(text: string): string[] {
+export function splitSentences(text: string, keepQuotedPassages = false): string[] {
   const out: string[] = [];
   let start = 0;
+  const quoted = keepQuotedPassages ? text.matchAll(/"[^"]+"|“[^”]+”/g) : undefined;
+  let quote = quoted?.next().value;
   const re = /[.!?]["”')\]]?\s+(?=[A-Z"“\[])/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
     const end = m.index + m[0].trimEnd().length;
+    while (quote && quote.index + quote[0].length <= m.index) quote = quoted?.next().value;
+    if (quote && quote.index <= m.index && end < quote.index + quote[0].length) continue;
     if (ABBREV.test(text.slice(Math.max(start, m.index - 8), m.index + 1))) continue;
     out.push(text.slice(start, end).trim());
     start = m.index + m[0].length;

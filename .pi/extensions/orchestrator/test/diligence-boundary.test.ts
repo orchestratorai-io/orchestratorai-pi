@@ -5,10 +5,10 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { registerDiligenceAnalyst } from "../diligence-analyst.ts";
 import {
-  bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, deliveredWholeWords, INVENTORY_HEADER, InventoryCoverageError, projectDiligenceReferenceChoices, rememberDelivery, resultProblem, selectExactText, validReadRange,
+  bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, deliveredWholeWords, INVENTORY_HEADER, InventoryCoverageError, projectDiligenceReferenceChoices, rememberDelivery, resolvePinnedSourcePath, resultProblem, selectExactText, validReadRange,
   type AnalystResult,
 } from "../diligence-boundary.ts";
-import { createSourceManifest, readPinnedSources, type Source } from "../follow-up-sources.ts";
+import { createSourceManifest, pinnedSourceRoots, readPinnedSources, type Source } from "../follow-up-sources.ts";
 import { buildResumeFlow } from "../journal.ts";
 import type { RunRow } from "../store.ts";
 
@@ -381,4 +381,156 @@ test("v2 resume requires completed coverage and preserves legacy partial invento
   }
   flow.steps[0].task = "Diligence boundary: inventory";
   assert.equal(buildResumeFlow({ ...run, flow_json: saved() }, partial, new Map(), root).resumeAt, 1);
+});
+
+test("resolvePinnedSourcePath safely resolves unprefixed matter-relative paths without escaping matter root", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-resolve-pinned-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const realRoot = fs.realpathSync.native(root);
+  fs.mkdirSync(path.join(realRoot, "room/sub-a"), { recursive: true });
+  fs.mkdirSync(path.join(realRoot, "room/sub-b"), { recursive: true });
+  const bigBody = "Section 1. Summary.\n" + "Detail line.\n".repeat(700);
+  fs.writeFileSync(path.join(realRoot, "room/01-term-sheet.md"), bigBody);
+  fs.writeFileSync(path.join(realRoot, "room/sub-a/notes.md"), "Sub A notes.\n");
+  fs.writeFileSync(path.join(realRoot, "room/sub-b/notes.md"), "Sub B notes.\n");
+  fs.writeFileSync(path.join(realRoot, "secret.md"), "Outside matter root.\n");
+
+  const manifest = createSourceManifest(realRoot, { workflow: "due-diligence", params: { target: "room" } });
+  const pins = readPinnedSources(realRoot, manifest);
+  const termPin = pins.find(p => p.document === "room/01-term-sheet.md")!;
+  const subAPin = pins.find(p => p.document === "room/sub-a/notes.md")!;
+
+  // Exact canonical and safe unprefixed paths inside the pinned matter directory resolve cleanly.
+  assert.equal(resolvePinnedSourcePath("room/01-term-sheet.md", realRoot, realRoot, [termPin]), path.join(realRoot, "room/01-term-sheet.md"));
+  assert.equal(resolvePinnedSourcePath("./room/01-term-sheet.md", realRoot, realRoot, [termPin]), path.join(realRoot, "room/01-term-sheet.md"));
+  assert.equal(resolvePinnedSourcePath("01-term-sheet.md", realRoot, realRoot, [termPin]), path.join(realRoot, "room/01-term-sheet.md"));
+  assert.equal(resolvePinnedSourcePath("./01-term-sheet.md", realRoot, realRoot, [termPin]), path.join(realRoot, "room/01-term-sheet.md"));
+  assert.equal(resolvePinnedSourcePath("sub-a/notes.md", realRoot, realRoot, pins), path.join(realRoot, "room/sub-a/notes.md"));
+
+  // Ambiguous bare basename across two subdirectories fails closed.
+  assert.equal(resolvePinnedSourcePath("notes.md", realRoot, realRoot, pins), undefined);
+  // Single-source analyst pin for sub-a/notes.md is unambiguous.
+  assert.equal(resolvePinnedSourcePath("notes.md", realRoot, realRoot, [subAPin]), path.join(realRoot, "room/sub-a/notes.md"));
+
+  // Traversal, escaping matter root, backslashes, and unpinned files are always rejected.
+  for (const bad of ["../secret.md", "room/../secret.md", "room/../room/01-term-sheet.md", "sub-a\\notes.md", "secret.md", "/etc/passwd", "", " "]) {
+    assert.equal(resolvePinnedSourcePath(bad, realRoot, realRoot, pins), undefined, `must reject ${JSON.stringify(bad)}`);
+  }
+
+  // Analyst read hook rewrites safe unprefixed filename to canonical pinned file and blocks escapes.
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  registerDiligenceAnalyst({ on: (event: string, cb: any) => handlers.set(event, cb) } as any, () => ({
+    projectDir: realRoot,
+    runForSession: () => ({ id: "run", workflow: "due-diligence", source_manifest_json: manifest, flow_json: null }),
+    latestStepOutput: () => JSON.stringify(inventory("room/01-term-sheet.md")),
+  }) as any);
+  const ctx = { cwd: realRoot, sessionManager: { getSessionFile: () => "child", getSessionDir: () => "run" } };
+  handlers.get("before_agent_start")!({ prompt: "Diligence boundary: analyst 0\nReview the source" }, ctx);
+
+  const okRead = { toolName: "read", toolCallId: "read-1", input: { path: "01-term-sheet.md", offset: 1, limit: 10 } };
+  assert.equal(handlers.get("tool_call")!(okRead, ctx), undefined);
+  assert.equal(okRead.input.path, path.join(realRoot, "room/01-term-sheet.md"));
+
+  const escapeRead = { toolName: "read", toolCallId: "read-2", input: { path: "../secret.md", offset: 1, limit: 10 } };
+  const blocked = handlers.get("tool_call")!(escapeRead, ctx);
+  assert.equal(blocked?.block, true);
+  assert.match(blocked?.reason ?? "", /room\/01-term-sheet\.md/);
+
+  // Wrong result.source still blocks, while naming the exact expected pinned path.
+  const wrongPath = resultProblem({ ...reviewed(termPin), source: "01-term-sheet.md" }, termPin, 12 * 1024, () => true);
+  assert.match(wrongPath ?? "", /exact pinned source path "room\/01-term-sheet\.md"/);
+});
+
+test("resolvePinnedSourcePath accepts external pinned rooms outside projectDir while strictly blocking escapes", t => {
+  const projectDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pi-project-root-")));
+  const externalRoom = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pi-ext-room-")));
+  const siblingRoom = `${externalRoom}-other`;
+  fs.mkdirSync(siblingRoom, { recursive: true });
+  const outsideSecret = path.join(os.tmpdir(), `pi-outside-secret-${process.pid}-${Date.now()}.md`);
+  t.after(() => {
+    fs.rmSync(projectDir, { recursive: true, force: true });
+    fs.rmSync(externalRoom, { recursive: true, force: true });
+    fs.rmSync(siblingRoom, { recursive: true, force: true });
+    fs.rmSync(outsideSecret, { force: true });
+  });
+
+  fs.mkdirSync(path.join(externalRoom, "sub-a"), { recursive: true });
+  fs.mkdirSync(path.join(externalRoom, "sub-b"), { recursive: true });
+  const bigBody = "Section 1. Summary.\n" + "Detail line.\n".repeat(700);
+  const extTermPath = path.join(externalRoom, "01-term-sheet.md");
+  const extSubAPath = path.join(externalRoom, "sub-a/notes.md");
+  const extSubBPath = path.join(externalRoom, "sub-b/notes.md");
+  const siblingDocPath = path.join(siblingRoom, "01-term-sheet.md");
+  const projectSecretPath = path.join(projectDir, "project-secret.md");
+
+  fs.writeFileSync(extTermPath, bigBody);
+  fs.writeFileSync(extSubAPath, "Sub A external notes.\n");
+  fs.writeFileSync(extSubBPath, "Sub B external notes.\n");
+  fs.writeFileSync(siblingDocPath, "Sibling room document.\n");
+  fs.writeFileSync(outsideSecret, "Outside secret.\n");
+  fs.writeFileSync(projectSecretPath, "Project secret.\n");
+  fs.symlinkSync(outsideSecret, path.join(externalRoom, "escape-link.md"));
+  fs.symlinkSync(siblingRoom, path.join(externalRoom, "link-dir"));
+
+  const manifest = createSourceManifest(projectDir, { workflow: "due-diligence", params: { target: externalRoom } });
+  const pins = readPinnedSources(projectDir, manifest);
+  const roots = pinnedSourceRoots(manifest);
+  const termPin = pins.find(p => p.state === "searched" && path.resolve(projectDir, p.document) === extTermPath)!;
+  const subAPin = pins.find(p => p.state === "searched" && path.resolve(projectDir, p.document) === extSubAPath)!;
+  assert.ok(termPin && subAPin);
+  assert.ok(termPin.document.startsWith(".."), "external room source path should be outside projectDir");
+
+  // Accepts canonical relative, absolute, and safe unprefixed matter-relative paths (with or without explicit roots).
+  for (const r of [roots, undefined]) {
+    assert.equal(resolvePinnedSourcePath(termPin.document, projectDir, projectDir, pins, r), extTermPath);
+    assert.equal(resolvePinnedSourcePath(extTermPath, projectDir, projectDir, pins, r), extTermPath);
+    assert.equal(resolvePinnedSourcePath("01-term-sheet.md", projectDir, projectDir, [termPin], r), extTermPath);
+    assert.equal(resolvePinnedSourcePath("./01-term-sheet.md", projectDir, projectDir, [termPin], r), extTermPath);
+    assert.equal(resolvePinnedSourcePath("sub-a/notes.md", projectDir, projectDir, pins, r), extSubAPath);
+    assert.equal(resolvePinnedSourcePath("notes.md", projectDir, projectDir, [subAPin], r), extSubAPath);
+    assert.equal(resolvePinnedSourcePath("notes.md", projectDir, projectDir, pins, r), undefined);
+  }
+  // With explicit pinned roots, single-source analyst pin also resolves subdir-relative paths cleanly.
+  assert.equal(resolvePinnedSourcePath("sub-a/notes.md", projectDir, projectDir, [subAPin], roots), extSubAPath);
+
+  // Strictly blocks traversal, sibling prefix collisions, symlink escapes, and unrelated absolute paths.
+  for (const bad of [
+    "../secret.md",
+    `../${path.basename(siblingRoom)}/01-term-sheet.md`,
+    "sub-a/../01-term-sheet.md",
+    "escape-link.md",
+    "link-dir/01-term-sheet.md",
+    siblingDocPath,
+    outsideSecret,
+    projectSecretPath,
+    "/etc/passwd",
+  ]) {
+    assert.equal(resolvePinnedSourcePath(bad, projectDir, projectDir, pins, roots), undefined, `must reject ${JSON.stringify(bad)}`);
+  }
+
+  // Even if forged searched sources point at a sibling prefix collision or symlink escape, containment rejects them.
+  const forgedSibling: Source = { document: path.relative(projectDir, siblingDocPath), state: "searched", text: "Sibling", sha256: "b".repeat(64) };
+  const forgedSymlinkFile: Source = { document: path.relative(projectDir, path.join(externalRoom, "escape-link.md")), state: "searched", text: "Secret", sha256: "c".repeat(64) };
+  const forgedSymlinkDir: Source = { document: path.relative(projectDir, path.join(externalRoom, "link-dir/01-term-sheet.md")), state: "searched", text: "Sibling", sha256: "d".repeat(64) };
+  assert.equal(resolvePinnedSourcePath(siblingDocPath, projectDir, projectDir, [forgedSibling], roots), undefined);
+  assert.equal(resolvePinnedSourcePath("01-term-sheet.md", projectDir, projectDir, [forgedSibling], roots), undefined);
+  assert.equal(resolvePinnedSourcePath("escape-link.md", projectDir, projectDir, [forgedSymlinkFile], roots), undefined);
+  assert.equal(resolvePinnedSourcePath("link-dir/01-term-sheet.md", projectDir, projectDir, [forgedSymlinkDir], roots), undefined);
+
+  // End-to-end analyst hook works cleanly for an external pinned room and blocks escapes.
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
+  registerDiligenceAnalyst({ on: (event: string, cb: any) => handlers.set(event, cb) } as any, () => ({
+    projectDir,
+    runForSession: () => ({ id: "ext-run", workflow: "due-diligence", source_manifest_json: manifest, flow_json: null }),
+    latestStepOutput: () => JSON.stringify(inventory(termPin.document)),
+  }) as any);
+  const ctx = { cwd: projectDir, sessionManager: { getSessionFile: () => "ext-child", getSessionDir: () => "ext-run" } };
+  handlers.get("before_agent_start")!({ prompt: "Diligence boundary: analyst 0\nReview the source" }, ctx);
+
+  const okExternalRead = { toolName: "read", toolCallId: "ext-read-1", input: { path: "01-term-sheet.md", offset: 1, limit: 10 } };
+  assert.equal(handlers.get("tool_call")!(okExternalRead, ctx), undefined);
+  assert.equal(okExternalRead.input.path, extTermPath);
+
+  const blockedSiblingRead = { toolName: "read", toolCallId: "ext-read-2", input: { path: siblingDocPath, offset: 1, limit: 10 } };
+  assert.equal(handlers.get("tool_call")!(blockedSiblingRead, ctx)?.block, true);
 });
