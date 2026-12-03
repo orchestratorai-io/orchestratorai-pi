@@ -84,35 +84,32 @@ flow:
           Transaction: {params.transaction}
           Objective: {params.context}
 
-          Set source to the exact pinned path and status to reviewed for readable text. Copy the title,
-          issue date, and party names verbatim when stated (or omit optional title/date/locator rather
-          than risking a capitalization mismatch). Give each party's stated role. Include a separate
-          finding for EVERY material risk, financial metric, footnote, obligation, deal-breaker, consent
-          right, earnout metric, indemnity cap/basket/retention/carve-out, disclosed litigation item
-          (separating quantified estimates from unquantified exposures), and pre-/post-closing covenant
-          across the ENTIRE document.
-          Each finding has a short topic, severity and one contiguous verbatim quote. NEVER use "..."
-          ellipses inside a quote — prefer an offered `selectionId` (`{"selectionId":"q..."}`) whenever
-          an offered excerpt covers the finding, or call `diligence_select_exact`, or copy one exact
-          contiguous source line verbatim without omitting words. Put conditional buyer impact in
-          assessment. Preserve exact numbers, periods (actual FY vs. projected FY), triggers, actors,
-          remedies and whether they are optional.
-          CLOSED RECORD: aim for 350 words on short documents (and cover EVERY material issue across
-          the entire document within Pi's byte budget on dense multi-page documents, including financial
-          statement footnotes, headline vs. underlying organic growth, one-time vs. recurring items,
-          receivables/DSO/deferred revenue, and contract carve-outs). Do not add outside law, regulatory
-          history/dates, fine caps, market practice, assumed documents, or arithmetic not printed in the source.
-          Include a privacy finding only if this document provides evidence for it. Do not infer the
-          existence of a data-processing agreement, a transfer mechanism, or missing attachments.
-          For source locators, copy the printed page, section, or note label verbatim when available (or omit).
+          Copy result.source from Pi's Pinned source path line. Use reviewed for readable text.
+          Review all delivered pages. Capture distinct material risks and terms, grouping terms
+          supported by one passage. Use short topics and short supporting excerpts. Plan the
+          result within the byte budget after selections expand into full quotes. Include
+          optional assessments only when they add useful conditional impact and keep each
+          under 240 characters. Omit optional title, date, and locator unless you can copy
+          them verbatim. Give stated party roles and use names copied exactly from the source.
+
+          Each finding needs one exact contiguous excerpt that supports it. Use an offered ID
+          only if the displayed excerpt covers the claim, call diligence_select_exact, or copy
+          a short exact single-line fragment. Never stitch excerpts together or alter an
+          excerpt to fit. Preserve the documented figures, periods, scope, conditions and
+          actors. Keep outside law, undocumented terms and unsourced calculations out of
+          findings. Record consequential unanswered questions in unsupported.
+          CLOSED RECORD: aim for 350 words on short documents. Include a privacy finding only if this document provides evidence for it.
+          For source locators, copy the printed page, section, or note label verbatim when useful (or omit).
           Use missingMaterials only for a material expressly described as absent. Copy its name verbatim
           within the exact supporting quote. Use unsupported for important questions the document leaves open
           (including legal conclusions marked for verification). If no material findings are stated, record
           that limitation. For a source Pi marks unavailable, copy its status and return empty arrays.
 
           Final action: call pi_agents_submit_result with the complete structured object as `result`.
-          If a submission is rejected, fix the named field(s) and call pi_agents_submit_result again immediately;
-          never stop with plain prose alone. Use empty arrays for categories with no entries.
+          If rejected, change each named field before resubmitting. For a rejected quote, use a
+          different exact excerpt supporting a narrowed finding or move the question to unsupported.
+          If the budget prevents a materially complete result, submit a native error.
+          Use empty arrays for categories with no entries.
         json:
           type: object
           required: [source, status, parties, findings, missingMaterials, unsupported]
@@ -377,6 +374,25 @@ flow:
       as: pre_draft
 
     - kind: agent
+      profile: legal-claim-auditor
+      label: claim-audit
+      tools: []
+      task: |-
+        Claim audit: due-diligence
+        Use the supplied pinned room documents.
+        Submit the internal audit covering the draft below. Compare its unquoted claims against
+        the record, including factual premises inside recommendations. Identify each needed
+        correction by the draft's wording, and provide the exact source location or say what
+        evidence is missing. Track the same claim wherever it recurs.
+
+        DRAFT REPORT:
+        {pre_draft}
+
+        Call pi_agents_submit_result with the complete internal audit under result.
+      json: { type: string, minLength: 1, maxLength: 9000, pattern: '\S' }
+      as: claim_audit
+
+    - kind: agent
       profile: legal-claim-verifier
       label: report
       thinking: medium
@@ -398,6 +414,12 @@ flow:
 
         GATE 1 DECISION: {gate1}
         GATE 2 DECISION: {gate2}
+
+        INTERNAL CLAIM AUDIT (review aid, not evidence):
+        {claim_audit}
+
+        For every flagged claim, independently check the cited passage and apply the correction
+        wherever it recurs. Keep the audit out of the deliverable.
 
         DRAFT REPORT:
         {pre_draft}

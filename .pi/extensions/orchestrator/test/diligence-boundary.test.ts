@@ -330,6 +330,56 @@ test("analyst association is resolved through inventory and a changed snapshot b
   assert.match(submit().reason, /pin could not be verified/);
 });
 
+test("rejected quotes suggest only contiguous delivered source text", () => {
+  const original = "The tenant may renew the lease if written notice is timely.";
+  const pin = { ...source(doc), text: original };
+  const result = reviewed(pin);
+  result.findings[0].quote = "The tenant may renew the lease if approval is timely.";
+  const full = resultProblem(result, pin, 2000, value => original.includes(value));
+  assert.match(full ?? "", /findings\[0\]\.quote: "The tenant may renew the lease if"/);
+  assert.doesNotMatch(resultProblem(result, pin, 2000, () => false) ?? "", /Exact delivered fragments/);
+  assert.equal(result.findings[0].quote, "The tenant may renew the lease if approval is timely.");
+  assert.match(resultProblem(result, pin, 1, () => true) ?? "", /by \d+ bytes after quote selections are expanded/);
+});
+
+test("analyst retries include schema-invalid submissions and stop with a native error", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-analyst-retries-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "room"));
+  fs.writeFileSync(path.join(root, doc), "The provider delivers the goods.\n");
+  const manifest = createSourceManifest(root, { workflow: "due-diligence", params: { target: "room" } });
+  const handlers = new Map<string, Function>();
+  const api = {
+    on: (event: string, handler: Function) => handlers.set(event, handler),
+    getActiveTools: () => ["read", "pi_agents_submit_result"],
+  };
+  registerDiligenceAnalyst(api as any, () => ({
+    projectDir: root,
+    runForSession: () => ({ id: "run", workflow: "due-diligence", source_manifest_json: manifest, flow_json: null }),
+    latestStepOutput: () => JSON.stringify(inventory(doc)),
+  }) as any);
+  const start = () => handlers.get("before_agent_start")!(
+    { prompt: "Diligence boundary: analyst 0" },
+    { cwd: root, sessionManager: { getSessionFile: () => "child", getSessionDir: () => root } },
+  );
+  const submit = (arguments_: object) => handlers.get("message_end")!({ message: {
+    role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", name: "pi_agents_submit_result", id: "call", arguments: arguments_ },
+    ],
+  } });
+  start();
+  for (let i = 0; i < 6; i++) assert.equal(submit({ result: { source: doc } }), undefined);
+  const stopped = submit({ result: {} }).message;
+  assert.equal(stopped.stopReason, "toolUse");
+  assert.equal(stopped.content[0].name, "pi_agents_submit_result");
+  assert.deepEqual(Object.keys(stopped.content[0].arguments), ["error"]);
+  assert.match(stopped.content[0].arguments.error.reason, /after 6 attempts/);
+  assert.equal(submit({ error: { reason: "Unable to verify" } }), undefined);
+  handlers.get("session_shutdown")!();
+  start();
+  assert.equal(submit({ result: {} }), undefined);
+});
+
 test("resume checks inventory edits before relaunching the analyst map", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-analyst-resume-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -153,6 +153,9 @@ test("formatClaimVerificationBrief orders sources deterministically and respects
   assert.ok(bounded);
   assert.match(bounded, /room\/01-msa\.md/);
   assert.match(bounded, /omitted by byte budget: room\/03-huge\.md/);
+  const allOmitted = formatClaimVerificationBrief([{ name: "room/03-huge.md", text: "X".repeat(2000) }], { maxBytes: 900 });
+  assert.match(allOmitted ?? "", /omitted by byte budget: room\/03-huge\.md/);
+  assert.doesNotMatch(allOmitted ?? "", /--- SOURCE:/);
 });
 
 test("verifyDraftClaims P2 fixes: cross-doc prose reference, verified verbatim quotes, Source-checked findings skip, Article V, and direction verb edge cases", () => {

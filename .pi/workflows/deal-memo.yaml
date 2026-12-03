@@ -314,6 +314,25 @@ flow:
       as: pre_draft
 
     - kind: agent
+      profile: legal-claim-auditor
+      label: claim-audit
+      tools: []
+      task: |-
+        Claim audit: deal-memo {params.run_id}
+        Use the supplied pinned original documents. When only a diligence handoff is available, identify it as secondary and flag claims that need the original.
+        Submit the internal audit covering the draft below. Compare its unquoted claims against
+        the record, including factual premises inside recommendations. Identify each needed
+        correction by the draft's wording, and provide the exact source location or say what
+        evidence is missing. Track the same claim wherever it recurs.
+
+        DRAFT REPORT:
+        {pre_draft}
+
+        Call pi_agents_submit_result with the complete internal audit under result.
+      json: { type: string, minLength: 1, maxLength: 9000, pattern: '\S' }
+      as: claim_audit
+
+    - kind: agent
       profile: legal-claim-verifier
       thinking: medium
       tools: []
@@ -331,6 +350,12 @@ flow:
 
         PARTNER DECISION:
         {gate}
+
+        INTERNAL CLAIM AUDIT (review aid, not evidence):
+        {claim_audit}
+
+        For every flagged claim, independently check the cited passage and apply the correction
+        wherever it recurs. Keep the audit out of the deliverable.
 
         DRAFT DEAL MEMO:
         {pre_draft}

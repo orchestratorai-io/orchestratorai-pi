@@ -39,7 +39,7 @@ export function registerDealMemoHandoff(pi: ExtensionAPI, openStore: (cwd: strin
     if (!task) return;
     try {
       const { db, source, parent } = checked(ctx, task);
-      if (prompt !== RESULT_RECOVERY_PROMPT && (task.stage === "intake" || task.stage === "synthesis" || task.stage === "draft" || task.stage === "report")) {
+      if (prompt !== RESULT_RECOVERY_PROMPT && (task.stage === "intake" || task.stage === "synthesis" || task.stage === "draft")) {
         const sources = parent ? db.diligenceSourceContext(parent).filter(
           ({ reason }) => reason !== "hidden entry or folder README",
         ) : [];

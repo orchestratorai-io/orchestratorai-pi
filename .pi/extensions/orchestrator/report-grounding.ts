@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { attorneyChecklist, markdownLines } from "./attorney-checklist.ts";
-import { formatClaimVerificationBrief, verifyDraftClaims } from "./claim-verifier.ts";
+import { formatClaimVerificationBrief, parseRecordDocuments, verifyDraftClaims } from "./claim-verifier.ts";
 import { readPinnedSources } from "./follow-up-sources.ts";
 import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, splitSentences, type Doc } from "./guards.ts";
 import { termMismatch } from "./quantities.ts";
@@ -719,12 +719,18 @@ export function sanitizeUnverifiedQuotes(
 }
 
 type StageInfo =
-  | { workflow: "due-diligence"; step: "synthesis" | "draft-report" | "report"; checkChecklist: boolean; validate: boolean; maxAdapted: number; requiredHeading?: string }
-  | { workflow: "deal-memo"; step: "intake" | "synthesis" | "draft" | "report"; runId: string; checkChecklist: boolean; validate: boolean; maxAdapted: number; requiredHeading?: string }
-  | { workflow: "contract-review"; step: "review" | "report"; target: string; checkChecklist: false; validate: boolean; maxAdapted: number; requiredHeading?: string };
+  | { workflow: "due-diligence"; step: "synthesis" | "draft-report" | "audit" | "report"; checkChecklist: boolean; validate: boolean; maxAdapted: number; requiredHeading?: string }
+  | { workflow: "deal-memo"; step: "intake" | "synthesis" | "draft" | "audit" | "report"; runId: string; checkChecklist: boolean; validate: boolean; maxAdapted: number; requiredHeading?: string }
+  | { workflow: "contract-review"; step: "review" | "audit" | "report"; target: string; checkChecklist: false; validate: boolean; maxAdapted: number; requiredHeading?: string };
 
 function detectStage(prompt: string): StageInfo | undefined {
   const head = prompt.split(/\r?\n/u, 2);
+  const audit = { step: "audit", validate: false, checkChecklist: false, maxAdapted: 0 } as const;
+  if (head[0] === "Claim audit: due-diligence") return { ...audit, workflow: "due-diligence" };
+  const memoAudit = /^Claim audit: deal-memo ([^\r\n]*)$/.exec(head[0]);
+  if (memoAudit) return { ...audit, workflow: "deal-memo", runId: memoAudit[1] };
+  const contractAudit = /^Claim audit: contract-review ([^\r\n]+)$/.exec(head[0]);
+  if (contractAudit) return { ...audit, workflow: "contract-review", target: contractAudit[1].trim() };
   for (const line of head) {
     if (line === "Diligence boundary: report") {
       return { workflow: "due-diligence", step: "report", checkChecklist: true, validate: true, maxAdapted: 24_000, requiredHeading: "# Due diligence - " };
@@ -778,7 +784,7 @@ export function extractAdaptedMarkdown(raw: string, stage: StageInfo): string | 
 }
 
 type SourceResolution =
-  | { ok: true; sources: Doc[]; extraRecordText?: string }
+  | { ok: true; sources: Doc[]; extraRecordText?: string; summaryOnly?: boolean }
   | { ok: false; error: string };
 
 function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd: string) => RunStore): SourceResolution {
@@ -791,7 +797,7 @@ function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd
     const run = stage.workflow === "deal-memo" && stage.runId ? db.getRun(stage.runId) : owner;
 
     if (stage.workflow === "deal-memo") {
-      if (!run || run.workflow !== "deal-memo") {
+      if (!run || run.workflow !== "deal-memo" || (owner && owner.id !== run.id)) {
         return { ok: false, error: "Could not identify the pinned Deal Memo run." };
       }
       const handoff = db.verifyDealMemoHandoff(run);
@@ -799,7 +805,7 @@ function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd
         ? db.diligenceSourceContext(handoff.parent).filter(({ state }) => state === "searched").map(({ document, text }) => ({ name: document, text }))
         : [];
       const sources = parentSources.length ? parentSources : [{ name: handoff.source.document, text: handoff.source.text }];
-      return { ok: true, sources, extraRecordText: run.params_json ?? undefined };
+      return { ok: true, sources, summaryOnly: !parentSources.length, extraRecordText: run.params_json ?? undefined };
     }
     if (stage.workflow === "due-diligence") {
       if (!run || run.workflow !== "due-diligence" || !run.source_manifest_json) {
@@ -955,6 +961,23 @@ export function registerReportGrounding(
     if (prompt === RESULT_RECOVERY_PROMPT) return;
     stage = detectStage(prompt);
     resetCounters();
+    if (ctx && (stage?.step === "audit" || (stage?.workflow === "deal-memo" && stage.step === "report"))) {
+      const resolved = resolveSources(stage, ctx, openStore);
+      const customType = stage.step === "audit" ? "orchestrator:claim-audit-sources" : "orchestrator:claim-verification-sources";
+      if (!resolved.ok) {
+        emitWarning(ctx, resolved.error, options.onWarning);
+        return { message: { customType, content: resolved.error, display: false } };
+      }
+      const brief = formatClaimVerificationBrief(parseRecordDocuments(resolved.sources), { maxBytes: CLAIM_VERIFICATION_SOURCE_MAX_BYTES });
+      const limitation = resolved.summaryOnly
+        ? "Only the pinned diligence handoff is available. It is secondary evidence. Identify assertions that still require the original.\n\n"
+        : "";
+      return { message: {
+        customType,
+        content: limitation + (brief ?? "No pinned source text fit the verification input. Report what could not be verified."),
+        display: false,
+      } };
+    }
     if (ctx && stage?.workflow === "due-diligence" && (stage.step === "synthesis" || stage.step === "draft-report" || stage.step === "report")) {
       const content = buildVerifiedDiligenceQuotes(ctx, openStore, {
         includeFullSources: stage.step === "report",
@@ -964,24 +987,13 @@ export function registerReportGrounding(
         return { message: { customType: "orchestrator:diligence-verified-quotes", content, display: false } };
       }
     }
-    if (ctx && stage?.workflow === "deal-memo" && stage.step === "report") {
-      const resolved = resolveSources(stage, ctx, openStore);
-      if (!resolved.ok) {
-        emitWarning(ctx, `Could not preload deal-memo claim-verification sources: ${resolved.error}`, options.onWarning);
-      } else if (resolved.sources.length > 1) {
-        const brief = formatClaimVerificationBrief(resolved.sources, { maxBytes: CLAIM_VERIFICATION_SOURCE_MAX_BYTES });
-        if (brief) {
-          return { message: { customType: "orchestrator:claim-verification-sources", content: brief, display: false } };
-        }
-      }
-    }
   });
 
   // When a Markdown stage stops with pure deliverable prose instead of wrapping large
   // Markdown inside a JSON tool call, route it through pi_agents_submit_result directly so
   // native schema validation, grounding checks, and excerpt attachment all run cleanly.
   pi.on("message_end", ({ message }) => {
-    if (!stage || message.role !== "assistant" || message.stopReason !== "stop") return;
+    if (!stage || stage.step === "audit" || message.role !== "assistant" || message.stopReason !== "stop") return;
     const parts = Array.isArray(message.content) ? message.content : [];
     if (!parts.length || parts.some((part: { type: string }) => part.type !== "text" && part.type !== "thinking")) return;
     if (stage.workflow !== "contract-review" && pi.getActiveTools().join() !== RESULT_TOOL) return;
@@ -1002,7 +1014,7 @@ export function registerReportGrounding(
   });
 
   pi.on("tool_call", (event, ctx) => {
-    if (!stage?.validate || event.toolName !== RESULT_TOOL || typeof event.input.result !== "string") return;
+    if (!stage || (!stage.validate && stage.step !== "audit") || event.toolName !== RESULT_TOOL || typeof event.input.result !== "string") return;
     const resolved = resolveSources(stage, ctx, openStore);
     if (!resolved.ok) {
       return {
@@ -1016,6 +1028,7 @@ export function registerReportGrounding(
         reason: "Report grounding check blocked this submission (fail-closed): no pinned source documents were available to verify it against.",
       };
     }
+    if (stage.step === "audit") return;
     const isIntermediateSynthesis = stage.step === "synthesis";
     const issues = validateReportGrounding(event.input.result, resolved.sources, {
       checkChecklist: stage.checkChecklist,

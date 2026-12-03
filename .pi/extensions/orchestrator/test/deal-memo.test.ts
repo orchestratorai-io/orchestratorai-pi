@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { parse } from "yaml";
 import { registerDealMemoHandoff } from "../deal-memo-handoff.ts";
+import { registerReportGrounding } from "../report-grounding.ts";
 import { Journal } from "../journal.ts";
 import { sectionResult } from "../deal-memo-result.ts";
 import { attachPassages, quotedLines, sourcePassages, registerSourcePassages } from "../source-passages.ts";
@@ -15,7 +16,7 @@ import { RunStore } from "../store.ts";
 import { RESULT_RECOVERY_PROMPT } from "../submission-recovery.ts";
 
 const workflow = parse(readFileSync(new URL("../../../workflows/deal-memo.yaml", import.meta.url), "utf8"));
-const [intake, sections, synthesis, review, finalizer, verifier, guards, exportStep] = workflow.flow.steps;
+const [intake, sections, synthesis, review, finalizer, audit, verifier, guards, exportStep] = workflow.flow.steps;
 
 test("Deal Memo uses a bounded source-backed handoff and requires all five sections", () => {
   assert.match(intake.task, /^Deal Memo handoff: intake \{params.run_id\}\n/);
@@ -47,6 +48,9 @@ test("Deal Memo reviews the synthesis before finalization and guards the origina
   assert.match(review.else.task, /attorney_review[\s\S]+\{memo\}/);
   assert.match(finalizer.task, /\{gate\}[\s\S]+\{memo\}/);
   assert.equal(finalizer.label, "draft-report");
+  assert.equal(audit.profile, "legal-claim-auditor");
+  assert.match(audit.task, /\{pre_draft\}/);
+  assert.match(verifier.task, /\{claim_audit\}/);
   assert.equal(verifier.label, "report");
   assert.equal(verifier.profile, "legal-claim-verifier");
   assert.match(verifier.task, /^Deal Memo handoff: report \{params\.run_id\}\n/);
@@ -145,7 +149,7 @@ test("Deal Memo binds the selected input to one completed export, including acro
   const session = "memo.session";
   const handlers = new Map<string, Function>();
   registerDealMemoHandoff({ on: (name: string, hook: Function) => handlers.set(name, hook) } as any, () => db);
-  const ctx = { cwd, sessionManager: { getSessionFile: () => session } };
+  const ctx = { cwd, sessionManager: { getSessionFile: () => session, getSessionDir: () => cwd } };
   const start = (prompt: string) => handlers.get("before_agent_start")!({ prompt }, ctx);
   const submit = (result: string) => {
     const input = { result };
@@ -181,7 +185,15 @@ test("Deal Memo binds the selected input to one completed export, including acro
   assert.ok(audited.endsWith("> Another parent’s excerpt.\n\n\nEnd of pinned original."));
   assert.doesNotMatch(audited, /First excerpt/);
   assert.match(start("Deal Memo handoff: synthesis memo-b").message.content, /Pinned original from independent\.md/);
-  assert.match(start("Deal Memo handoff: report memo-b").message.content, /Pinned original from independent\.md/);
+  assert.equal(start("Deal Memo handoff: report memo-b"), undefined);
+  const groundingHandlers = new Map<string, Function>();
+  registerReportGrounding({ on: (name: string, hook: Function) => groundingHandlers.set(name, hook) } as any, () => db);
+  const startGrounding = groundingHandlers.get("before_agent_start")!;
+  for (const prompt of ["Claim audit: deal-memo memo-b", "Deal Memo handoff: report memo-b"]) {
+    const content = startGrounding({ prompt }, ctx).message.content;
+    assert.match(content, /SOURCE: independent\.md[\s\S]+Another parent’s excerpt/);
+    assert.doesNotMatch(content, /First excerpt|secondary evidence/);
+  }
   assert.equal(start("Deal Memo handoff: section memo-b"), undefined);
 
   writeFileSync(path.join(cwd, "long.md"), "x".repeat(32 * 1024 + 1));
