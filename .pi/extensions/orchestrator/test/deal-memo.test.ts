@@ -186,6 +186,7 @@ test("Deal Memo binds the selected input to one completed export, including acro
   assert.doesNotMatch(audited, /First excerpt/);
   assert.match(start("Deal Memo handoff: synthesis memo-b").message.content, /Pinned original from independent\.md/);
   assert.equal(start("Deal Memo handoff: report memo-b"), undefined);
+  assert.equal(start(audit.task.replace("{params.run_id}", "memo-b")), undefined);
   const groundingHandlers = new Map<string, Function>();
   registerReportGrounding({ on: (name: string, hook: Function) => groundingHandlers.set(name, hook) } as any, () => db);
   const startGrounding = groundingHandlers.get("before_agent_start")!;
@@ -218,10 +219,12 @@ test("Deal Memo binds the selected input to one completed export, including acro
   // A different valid export reaches neither synthesis nor finalization, even if
   // substituted only after the tool submission turn has started.
   const otherInput = db.getRun("parent-b")!.result_markdown!;
-  for (const stage of ["intake", "synthesis", "review", "report", "guards"]) {
+  for (const stage of ["intake", "synthesis", "review", "audit", "report", "guards"]) {
     const id = `swap-${stage}`;
+    const prompt = stage === "audit" ? audit.task.replace("{params.run_id}", id) : `Deal Memo handoff: ${stage} ${id}`;
     memo(id, "parent-a");
-    start(`Deal Memo handoff: ${stage} ${id}`);
+    start(prompt);
+    if (stage === "audit") start(RESULT_RECOVERY_PROMPT);
     writeFileSync(path.join(cwd, `${id}.md`), otherInput);
     const refused = submit("# Memo");
     assert.equal(refused.result, undefined);
@@ -229,7 +232,7 @@ test("Deal Memo binds the selected input to one completed export, including acro
     const assistant = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Draft" }] };
     const message = handlers.get("message_end")!({ message: assistant }, ctx);
     assert.match(message.message.content[0].arguments.error.reason, /pinned identity and digest/);
-    assert.throws(() => start(`Deal Memo handoff: ${stage} ${id}`), /pinned identity and digest/);
+    assert.throws(() => start(prompt), /pinned identity and digest/);
   }
 
   const wrong = memo("wrong", "parent-a", otherInput);

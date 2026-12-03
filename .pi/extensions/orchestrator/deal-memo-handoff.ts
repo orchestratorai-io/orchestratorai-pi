@@ -5,7 +5,7 @@ import { attachPassages, sourcePassages } from "./source-passages.ts";
 import type { RunStore } from "./store.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
-type Stage = "intake" | "section" | "synthesis" | "review" | "draft" | "report" | "guards";
+type Stage = "intake" | "section" | "synthesis" | "review" | "draft" | "audit" | "report" | "guards";
 const RESULT_TOOL = "pi_agents_submit_result";
 const MAX_INTAKE_EVIDENCE_BYTES = 32 * 1024;
 
@@ -33,7 +33,9 @@ export function registerDealMemoHandoff(pi: ExtensionAPI, openStore: (cwd: strin
   pi.on("before_agent_start", ({ prompt }, ctx) => {
     if (prompt !== RESULT_RECOVERY_PROMPT) {
       const match = /^(?:Section result: [^\r\n]+\r?\n)?Deal Memo handoff: (intake|section|synthesis|review|draft|report|guards) ([^\r\n]*)/.exec(prompt);
+      const audit = /^Claim audit: deal-memo ([^\r\n]*)/.exec(prompt);
       task = match ? { stage: match[1] as Stage, runId: match[2] } : undefined;
+      if (audit) task = { stage: "audit", runId: audit[1] };
       rejection = undefined;
     }
     if (!task) return;
