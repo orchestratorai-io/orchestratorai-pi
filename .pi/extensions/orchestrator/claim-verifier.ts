@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { buildClausePrecisionIndex } from "./clause-precision.ts";
 import { markdownLines } from "./attorney-checklist.ts";
 import { locateVerbatimQuote, splitSentences, type Doc } from "./guards.ts";
 import { readQuantities } from "./quantities.ts";
@@ -757,6 +758,7 @@ function checkSemanticAbstentionLine(
   proseLine: string,
   mentionedDocs: readonly Doc[],
   recordDocs: readonly Doc[],
+  silenceScope: (plain: string) => Doc[] | undefined,
   fullRecord: string,
   isProposed: boolean,
   hasVerify: boolean,
@@ -808,7 +810,7 @@ function checkSemanticAbstentionLine(
   // (or against the single named document when the line explicitly scopes silence to one document).
   const silenceTopics = extractSilenceTopics(plain);
   if (silenceTopics.length) {
-    const scopeDocs = mentionedDocs.length === 1 ? mentionedDocs : recordDocs;
+    const scopeDocs = silenceScope(plain) ?? (mentionedDocs.length === 1 ? mentionedDocs : recordDocs);
     for (const topic of silenceTopics) {
       const covering = scopeDocs.filter((d) => docSubstantivelyCoversTopic(d, topic)).map((d) => `\`${d.name}\``);
       if (covering.length) {
@@ -843,6 +845,11 @@ export function verifyDraftClaims(
   const issues: ClaimIssue[] = [];
   const recordDocs = parseRecordDocuments(sources);
   const docAliasIndex = buildDocAliasIndex(recordDocs);
+  const findCitedDocs = (text: string) => {
+    const explicit = findExplicitlyCitedDocs(text, docAliasIndex);
+    return explicit.length ? explicit : findProseMentionedDocs(text, docAliasIndex);
+  };
+  const clausePrecision = buildClausePrecisionIndex(recordDocs);
   const foldedSources = sources.map(({ text }) => foldWhitespace(text));
   const fullRecord = [
     ...sources.map(({ text }) => text),
@@ -859,6 +866,7 @@ export function verifyDraftClaims(
   let skipLevel: number | undefined;
   let missingSectionLevel: number | undefined;
   let inProposedBlock = false;
+  const structuralHeadings: { level: number; ref: NonNullable<ReturnType<typeof clausePrecision.headingReference>> }[] = [];
 
   const missingRefs = new Set<string>();
   const unknownFiles = new Set<string>();
@@ -869,6 +877,9 @@ export function verifyDraftClaims(
     if (level !== undefined) {
       if (skipLevel !== undefined && level <= skipLevel) skipLevel = undefined;
       if (missingSectionLevel !== undefined && level <= missingSectionLevel) missingSectionLevel = undefined;
+      while (structuralHeadings.length && structuralHeadings.at(-1)!.level >= level) structuralHeadings.pop();
+      const structuralRef = clausePrecision.headingReference(title, level);
+      if (structuralRef) structuralHeadings.push({ level, ref: structuralRef });
       const cleanTitle = title.replace(/[*_`]/g, "").trim();
       if (skipLevel === undefined && SKIP_HEADING.test(cleanTitle)) skipLevel = level;
       if (missingSectionLevel === undefined && MISSING_MATERIALS_HEADING.test(cleanTitle)) missingSectionLevel = level;
@@ -973,6 +984,10 @@ export function verifyDraftClaims(
           }
         }
 
+        if (!hasVerify && missingSectionLevel === undefined) {
+          issues.push(...clausePrecision.check(unit, findCitedDocs, structuralHeadings.at(-1)?.ref));
+        }
+
         // 3c. Backticked document filenames must exist in the pinned record (outside Missing materials / requests).
         if (missingSectionLevel === undefined && !RECOMMENDATION_LINE.test(unit) && !MISSING_REQUEST_LINE.test(unit)) {
           for (const m of unit.matchAll(BACKTICK_DOC_RE)) {
@@ -991,6 +1006,7 @@ export function verifyDraftClaims(
         unit === line ? proseLine : stripVerifiedVerbatimQuotes(unit, foldedSources),
         proseMentionedLine,
         recordDocs,
+        (plain) => clausePrecision.silenceScope(plain, findCitedDocs(plain), structuralHeadings.at(-1)?.ref),
         fullRecord,
         isProposed,
         hasVerify,

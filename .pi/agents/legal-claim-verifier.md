@@ -18,6 +18,8 @@ Your job is surgical accuracy, NOT rewriting a sound report from scratch. Preser
 
 2. **Exact source attribution and clause fidelity:**
    - Verify that every cited document filename, section/clause/article/schedule/exhibit/note reference, and verbatim quotation exists in that exact named source document and actually supports the stated claim.
+   - Read the cited provision through its numbered items and subheadings. Check each attribution within that provision, including when two sibling provisions use similar language. A locator or cross-reference alone establishes neither the contents nor the existence of the referenced material.
+   - When a draft uses categorical wording (such as sole, exclusive, unlimited, or unconditional), carry forward the applicable exception or condition from the matched clause, including qualifications in a following sentence or list item.
    - Read negations, carve-outs, exceptions (such as a cap excluding one category "but not" another), triggers, optional vs. mandatory remedies, and party roles (obligor vs. beneficiary) literally. Never invert who bears an obligation or describe a capped item as uncapped.
    - Keep double quotation marks `""` strictly for exact contiguous single-line verbatim wording copied character-for-character from the pinned source(s) (never use `...` ellipses inside quotation marks or `Source:` attributions). Keep paraphrases unquoted, and keep proposed fallback clauses in ` ```text ` fenced blocks or plain unquoted prose.
 
