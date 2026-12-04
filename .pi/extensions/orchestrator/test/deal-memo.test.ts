@@ -9,7 +9,7 @@ import { parse } from "yaml";
 import { registerDealMemoHandoff } from "../deal-memo-handoff.ts";
 import { registerReportGrounding } from "../report-grounding.ts";
 import { Journal } from "../journal.ts";
-import { sectionResult } from "../deal-memo-result.ts";
+import { registerDealMemoResult, sectionResult } from "../deal-memo-result.ts";
 import { attachPassages, quotedLines, sourcePassages, registerSourcePassages } from "../source-passages.ts";
 
 import { RunStore } from "../store.ts";
@@ -73,6 +73,45 @@ test("Conditions Precedent prose uses the native submission tool only after stru
     complete + "\n## Covenants\nExtra section.",
     complete + "x".repeat(7500),
   ]) assert.equal(sectionResult(invalid, heading), undefined);
+});
+
+test("Deal Memo section submissions enforce the same structure on both result paths", () => {
+  const handlers = new Map<string, Function>();
+  registerDealMemoResult({
+    on: (name: string, hook: Function) => handlers.set(name, hook),
+    getActiveTools: () => ["pi_agents_submit_result"],
+  } as any, () => {});
+  const start = (prompt: string) => handlers.get("before_agent_start")!({ prompt });
+  const submit = (input: unknown, toolName = "pi_agents_submit_result") =>
+    handlers.get("tool_call")?.({ toolName, input });
+  const prose = (text: string) => handlers.get("message_end")!({
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] },
+  });
+  const valid = "## Conditions Precedent\r\n\r\nConsent remains outstanding.\r\n### Action\r\nRequest written consent.";
+  const extraSection = valid + "\r\n## Covenants\r\nRequest the covenant schedule.";
+  assert.match(extraSection, new RegExp(sections.branches.conditions.json.pattern));
+
+  start("Section result: Conditions Precedent\nDeal Memo handoff: section memo\n");
+  assert.equal(prose(extraSection), undefined);
+  assert.equal(submit({ result: extraSection })?.block, true);
+  assert.equal(submit({ result: valid }), undefined);
+  const withCode = valid + "\r\n```text\r\n## Label in a source excerpt\r\n```";
+  assert.equal(submit({ result: withCode }), undefined);
+  const adapted = prose(valid).message.content[0];
+  assert.equal(adapted.arguments.result, valid);
+  assert.equal(submit(adapted.arguments), undefined);
+
+  start(RESULT_RECOVERY_PROMPT);
+  assert.equal(submit({ result: extraSection })?.block, true);
+  assert.equal(submit({ result: valid }), undefined);
+  assert.equal(submit({ error: { reason: "Pinned input changed." } }), undefined);
+  assert.equal(submit({ result: extraSection }, "another_tool"), undefined);
+
+  start("Deal Memo handoff: synthesis memo\n");
+  assert.equal(submit({ result: extraSection }), undefined);
+  start("Section result: Conditions Precedent\nDeal Memo handoff: section memo\n");
+  handlers.get("session_shutdown")!();
+  assert.equal(submit({ result: extraSection }), undefined);
 });
 
 test("source passages preserve verbatim wording, replace model copies, and surface gaps", () => {
