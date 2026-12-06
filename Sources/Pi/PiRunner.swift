@@ -57,6 +57,7 @@ final class PiRunner: ObservableObject {
     private var inputPipe: Pipe?
     private var outputPipe: Pipe?
     private var followUpProcess: Process?
+    private var followUpProcessGroup: Int32?
     private var followUpOutput: Pipe?
     private var followUpTimeout: Task<Void, Never>?
     private var activeRunId: String?
@@ -513,13 +514,17 @@ final class PiRunner: ObservableObject {
             var data = try JSONSerialization.data(withJSONObject: ["type": "prompt", "id": rpcID, "message": "/orchestrator follow-up \(json)"])
             data.append(0x0A)
             try process.run()
+            // Record ownership before sending a request. Delegated workers may still
+            // be in the group after the launcher exits and its PID is reaped.
+            let pid = process.processIdentifier
+            if ProcessTree.ownsGroup(pid: pid) { followUpProcessGroup = pid }
             try input.fileHandleForWriting.write(contentsOf: data)
             followUpTimeout = Task { @MainActor [weak self, followUpTimeoutDuration] in
                 try? await Task.sleep(for: followUpTimeoutDuration)
                 guard !Task.isCancelled, let self, self.followUpProcess === process, self.projectDirectory == projectDirectory else { return }
                 self.finishFollowUp(
                     runId: run.id, requestID: requestID, stage: stage,
-                    error: "Pi did not confirm the result in time. Retry this request.", timedOut: true
+                    error: "Pi did not confirm the result in time. Retry this request."
                 )
             }
         } catch {
@@ -527,30 +532,26 @@ final class PiRunner: ObservableObject {
         }
     }
 
-    private func tearDownFollowUp(timedOut: Bool = false) {
+    private func tearDownFollowUp() {
         followUpTimeout?.cancel()
         followUpTimeout = nil
         followUpOutput?.fileHandleForReading.readabilityHandler = nil
-        if let followUpProcess, followUpProcess.isRunning {
-            if timedOut {
-                // At the hard deadline, the launcher or its workers may be stuck handling SIGTERM.
-                let pid = followUpProcess.processIdentifier
-                if ProcessTree.ownsGroup(pid: pid) { killpg(pid, SIGKILL) }
-                else { kill(pid, SIGKILL) }
-            } else {
-                followUpProcess.terminate()
-            }
+        // Teardown ends the request even when a worker is stuck handling SIGTERM.
+        if let followUpProcessGroup {
+            killpg(followUpProcessGroup, SIGKILL)
+        } else if let followUpProcess, followUpProcess.isRunning {
+            kill(followUpProcess.processIdentifier, SIGKILL)
         }
+        followUpProcessGroup = nil
         followUpProcess = nil
         followUpOutput = nil
         followUpRunId = nil
     }
 
     private func finishFollowUp(
-        runId: String, requestID: UUID, stage: String, version: Int? = nil, historical: Bool = false, error: String? = nil,
-        timedOut: Bool = false
+        runId: String, requestID: UUID, stage: String, version: Int? = nil, historical: Bool = false, error: String? = nil
     ) {
-        tearDownFollowUp(timedOut: timedOut)
+        tearDownFollowUp()
         followUpResults[runId] = FollowUpResult(
             requestID: requestID, stage: stage, historical: historical, version: version,
             error: error ?? (version == nil ? "Pi returned an incomplete follow-up reply. Retry this request." : nil)

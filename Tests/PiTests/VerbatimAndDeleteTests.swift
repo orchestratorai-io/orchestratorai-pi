@@ -187,11 +187,13 @@ final class VerbatimAndDeleteTests: XCTestCase {
         let launchScript = """
         #!/bin/sh
         IFS= read -r request || exit 1
-        : > .fixture-started
         if test -f .fixture-reply; then
             while IFS= read -r line; do printf '%s\n' "$line"; done < .fixture-reply
+            IFS= read -r hold
+        else
+            \(followUpWorker)
+            wait
         fi
-        IFS= read -r hold
         """
         for project in [firstProject, secondProject] {
             try installLauncherStub(launchScript, in: project)
@@ -208,9 +210,8 @@ final class VerbatimAndDeleteTests: XCTestCase {
         runner.followUp(run: oldRun, project: firstProject, stage: "completed", topics: "Fees",
                         requestID: UUID(), model: "fixture")
         XCTAssertEqual(runner.followUpRunId, "shared-id")
-        let marker = firstProject.appendingPathComponent(".fixture-started").path
-        for _ in 0..<50 where !FileManager.default.fileExists(atPath: marker) { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+        let worker = try await startedFollowUpWorker(in: firstProject)
+        defer { worker.cleanUp() }
 
         // Queue a read for the former project immediately before attaching the next one.
         runner.refresh()
@@ -219,6 +220,9 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertEqual(newRun.title, "Second project")
         XCTAssertNil(runner.followUpRunId)
         XCTAssertTrue(runner.followUpResults.isEmpty)
+        try await worker.assertExited()
+        XCTAssertEqual(firstStore.run(id: oldRun.id)?.status, "completed")
+        XCTAssertEqual(firstStore.reportRevisions(runId: oldRun.id).map(\.markdown), ["First project"])
 
         // Both stores have the same run ID and timestamp. A stale click must still be ignored.
         runner.followUp(run: oldRun, project: firstProject, stage: "completed", topics: "Fees",
@@ -241,6 +245,52 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertEqual(runner.followUpResults["shared-id"]?.version, 2)
         XCTAssertEqual(runner.followUpResults["shared-id"]?.requestID, requestID)
         XCTAssertEqual(runner.reportRevisions.map(\.markdown), ["Second project"])
+    }
+
+    @MainActor
+    func testFollowUpLauncherExitEndsDelegatedWorkerAndPreservesSavedReview() async throws {
+        let (store, project) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: project) }
+        let trust = project.appendingPathComponent("fixture-trust.json")
+        let canonical = project.standardizedFileURL.resolvingSymlinksInPath().path
+        try JSONSerialization.data(withJSONObject: [canonical: true]).write(to: trust)
+        let release = project.appendingPathComponent(".fixture-finish")
+        try seed(store.path, sql: """
+            INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+            VALUES ('review', 'contract-review', 'Synthetic review', '{}', 'completed',
+                    '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z');
+            INSERT INTO checkpoints (id, run_id, kind, title, status, requested_at)
+            VALUES ('review-gate', 'review', 'gate', 'Attorney review', 'pending', '2026-11-23T18:00:00Z');
+            INSERT INTO report_revisions (run_id, version, stage, created_at, markdown)
+            VALUES ('review', 1, 'review-gate', '2026-11-23T18:00:00Z', 'Original report');
+            """)
+        try installLauncherStub("""
+            #!/bin/sh
+            IFS= read -r request || exit 1
+            \(followUpWorker)
+            while test ! -f .fixture-finish; do /bin/sleep 0.01; done
+            exit 1
+            """, in: project)
+
+        let runner = PiRunner(trustFile: trust)
+        await runner.attach(projectDirectory: project)
+        let run = try XCTUnwrap(runner.selectedRun)
+        let requestID = UUID()
+        runner.followUp(run: run, project: project, stage: "review-gate", topics: "Fees",
+                        requestID: requestID, model: "fixture")
+        let worker = try await startedFollowUpWorker(in: project)
+        defer { worker.cleanUp() }
+        try Data().write(to: release, options: .atomic)
+        for _ in 0..<200 where runner.followUpRunId != nil { try await Task.sleep(for: .milliseconds(10)) }
+
+        XCTAssertNil(runner.followUpRunId)
+        XCTAssertEqual(runner.followUpResults[run.id]?.requestID, requestID)
+        XCTAssertEqual(runner.followUpResults[run.id]?.error, "Pi exited before confirming the result. Retry this request.")
+        try await worker.assertExited()
+        XCTAssertEqual(runner.selectedRunId, run.id)
+        XCTAssertEqual(store.run(id: run.id)?.status, "completed")
+        XCTAssertEqual(store.checkpoints(runId: run.id).map(\.status), ["pending"])
+        XCTAssertEqual(store.reportRevisions(runId: run.id).map(\.markdown), ["Original report"])
     }
 
     @MainActor
@@ -302,7 +352,6 @@ final class VerbatimAndDeleteTests: XCTestCase {
     func testDeletingDeselectedRunDiscardsItsPendingFollowUp() async throws {
         let (store, project) = try makeStore()
         defer { try? FileManager.default.removeItem(at: project) }
-        let release = project.appendingPathComponent(".fixture-finish")
         let trust = project.appendingPathComponent("fixture-trust.json")
         let canonical = project.standardizedFileURL.resolvingSymlinksInPath().path
         try JSONSerialization.data(withJSONObject: [canonical: true]).write(to: trust)
@@ -314,9 +363,9 @@ final class VerbatimAndDeleteTests: XCTestCase {
         try installLauncherStub("""
             #!/bin/sh
             IFS= read -r request || exit 1
-            if test ! -f .fixture-started; then
-                : > .fixture-started
-                while test -f .fixture-started && test ! -f .fixture-finish; do /bin/sleep 0.01; done
+            if test ! -f subprocess.pid; then
+                \(followUpWorker)
+                wait
             fi
             exit 1
             """, in: project)
@@ -328,11 +377,8 @@ final class VerbatimAndDeleteTests: XCTestCase {
         runner.select(runId: first.id)
         runner.followUp(run: first, project: project, stage: "completed", topics: "Fees",
                         requestID: UUID(), model: "fixture")
-        let marker = project.appendingPathComponent(".fixture-started").path
-        for _ in 0..<200 where !FileManager.default.fileExists(atPath: marker) {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+        let worker = try await startedFollowUpWorker(in: project)
+        defer { worker.cleanUp() }
         XCTAssertEqual(runner.followUpRunId, first.id)
 
         runner.select(runId: second.id)
@@ -345,13 +391,14 @@ final class VerbatimAndDeleteTests: XCTestCase {
         runner.followUp(run: second, project: project, stage: "completed", topics: "Fees",
                         requestID: requestID, model: "fixture")
         XCTAssertEqual(runner.followUpRunId, second.id)
-        try Data().write(to: release, options: .atomic)
         for _ in 0..<200 where runner.followUpRunId != nil {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertNil(runner.followUpRunId)
         XCTAssertNil(runner.followUpResults[first.id])
         XCTAssertEqual(runner.followUpResults[second.id]?.requestID, requestID)
+        try await worker.assertExited()
+        XCTAssertEqual(store.run(id: second.id)?.status, "completed")
     }
 
     @MainActor
@@ -645,6 +692,43 @@ final class VerbatimAndDeleteTests: XCTestCase {
     }
 
     // MARK: helpers
+
+    private let followUpWorker = """
+        (trap '' TERM; exec /bin/sleep 30) &
+        printf '%s %s' "$$" "$!" > subprocess.pid.tmp
+        /bin/mv subprocess.pid.tmp subprocess.pid
+        """
+
+    private struct FollowUpWorker {
+        let launcher: Int32
+        let child: Int32
+
+        func cleanUp() {
+            if getpgid(child) == launcher { killpg(launcher, SIGKILL) }
+        }
+
+        func assertExited() async throws {
+            for _ in 0..<200 where kill(launcher, 0) == 0 || kill(child, 0) == 0 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNotEqual(kill(launcher, 0), 0, "The follow-up launcher survived teardown")
+            XCTAssertNotEqual(kill(child, 0), 0, "The delegated worker survived follow-up teardown")
+        }
+    }
+
+    @MainActor
+    private func startedFollowUpWorker(in project: URL) async throws -> FollowUpWorker {
+        let marker = project.appendingPathComponent("subprocess.pid")
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: marker.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let pids = try String(contentsOf: marker, encoding: .utf8).split(separator: " ").compactMap { Int32($0) }
+        XCTAssertEqual(pids.count, 2)
+        let worker = FollowUpWorker(launcher: try XCTUnwrap(pids.first), child: try XCTUnwrap(pids.dropFirst().first))
+        XCTAssertTrue(ProcessTree.ownsGroup(pid: worker.launcher))
+        XCTAssertEqual(getpgid(worker.child), worker.launcher)
+        return worker
+    }
 
     private func makeStore() throws -> (RunStore, URL) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pi-store-\(UUID().uuidString)")
