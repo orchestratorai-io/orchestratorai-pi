@@ -44,6 +44,7 @@ final class PiRunner: ObservableObject {
     @Published var status = "Ready"
     @Published var isRunning = false
     @Published var errorMessage: String?
+    @Published private(set) var failedRunDeletions: Set<String> = []
     @Published private(set) var storeUnavailable = false
     @Published private(set) var isOpeningStore = false
 
@@ -138,6 +139,7 @@ final class PiRunner: ObservableObject {
             selectedRunId = nil
             status = "Ready"
             errorMessage = nil
+            failedRunDeletions = []
             storeUnavailable = false
             apply(RunSnapshot())
         }
@@ -717,7 +719,11 @@ final class PiRunner: ObservableObject {
         // Collect the session files before the journal that names them is deleted.
         let files = store?.sessionFiles(runId: run.id) ?? []
         defer { refresh() }
-        guard store?.deleteRun(id: run.id) == true else { return }
+        guard store?.deleteRun(id: run.id) == true else {
+            failedRunDeletions.insert(run.id)
+            return
+        }
+        failedRunDeletions.remove(run.id)
         if followUpRunId == run.id { tearDownFollowUp() }
         SessionFiles.remove(files)
         followUpResults[run.id] = nil

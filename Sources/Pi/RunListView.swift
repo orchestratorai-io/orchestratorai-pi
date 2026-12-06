@@ -195,6 +195,12 @@ struct RunListView: View {
                         .font(.caption2)
                         .foregroundStyle(state.isLive ? Color.orange : Color.secondary)
                         .lineLimit(1)
+                    if runner.failedRunDeletions.contains(run.id) {
+                        Label("Could not delete this run. Try deleting it again.", systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             .accessibilityIdentifier("runs.row.\(run.id)")

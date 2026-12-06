@@ -71,6 +71,42 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertEqual(try rows(store.path, "SELECT session_file FROM run_progress"), ["/sessions/kept.jsonl"])
     }
 
+    @MainActor
+    func testFailedJournalDeletionIsReportedInlineAndClearsOnRetry() async throws {
+        let (store, project) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: project) }
+        try seed(store.path, sql: """
+            INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+            VALUES ('finished', 'contract-review', 'Completed review', '{}', 'completed', '2026-01-01T12:00:00Z', '2026-01-01T12:00:00Z');
+            INSERT INTO run_events (run_id, at, type, summary)
+            VALUES ('finished', '2026-01-01T12:00:00Z', 'run_completed', 'Review completed');
+            """)
+
+        let runner = PiRunner()
+        await runner.attach(projectDirectory: project)
+        let run = try XCTUnwrap(runner.selectedRun)
+        try seed(store.path, sql: """
+            CREATE TRIGGER reject_delete BEFORE DELETE ON runs
+              BEGIN SELECT RAISE(ABORT, 'journal write failed'); END;
+            """)
+
+        runner.deleteRun(run)
+
+        XCTAssertEqual(runner.failedRunDeletions, [run.id])
+        XCTAssertNil(runner.errorMessage)
+        XCTAssertEqual(runner.selectedRunId, run.id)
+        XCTAssertEqual(store.run(id: run.id)?.status, "completed")
+        XCTAssertEqual(store.events(runId: run.id).map(\.type), ["run_completed"])
+
+        try seed(store.path, sql: "DROP TRIGGER reject_delete")
+        runner.deleteRun(run)
+
+        XCTAssertTrue(runner.failedRunDeletions.isEmpty)
+        XCTAssertNil(runner.selectedRunId)
+        XCTAssertNil(store.run(id: run.id))
+        XCTAssertTrue(store.events(runId: run.id).isEmpty)
+    }
+
     func testReportHistoryUsesCurrentStageAndRetainsTheOriginalDraft() throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }
