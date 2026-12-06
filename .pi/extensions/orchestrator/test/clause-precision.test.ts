@@ -145,6 +145,31 @@ test("checks leading, following and enumerated exceptions at the rule level", ()
   }
 });
 
+test("an express unless condition qualifies the source rule it belongs to", () => {
+  const rule = "The tenant has exclusive use of the freight elevator";
+  const condition = "unless the fire alarm sounds";
+  const claim = "Section 73.4 states that the tenant has exclusive use of the freight elevator";
+  const sourceWithClause = (text: string) => [{
+    name: "freight-access.md", text: `## Section 73.4 — Freight access\n${text}`,
+  }];
+  for (const text of [
+    `${rule} ${condition}.`,
+    `Unless the fire alarm sounds, the tenant has exclusive use of the freight elevator.`,
+    `${rule}; ${condition}.`,
+    `${rule}.\n(a) Unless the fire alarm sounds.`,
+  ]) {
+    const docs = sourceWithClause(text);
+    const problems = exceptions(`${claim}.`, docs);
+    assert.equal(problems.length, 1, text);
+    assert.match(problems[0].message, /Section 73\.4 in `freight-access\.md`/);
+    assert.ok(validateReportGrounding(`${claim}.`, docs).some(({ message }) => message === problems[0].message));
+    assert.deepEqual(issuesFor(`${claim} ${condition}.`, docs), [], text);
+  }
+
+  const separateRule = `${rule}; the custodian may open the loading bay unless the fire alarm sounds.`;
+  assert.deepEqual(issuesFor(`${claim}.`, sourceWithClause(separateRule)), []);
+});
+
 test("retains scoped exceptions and avoids borrowing qualifications from adjacent rules", () => {
   const doc = { name: "access-protocols.md", text: `## Section 55.31 — Access
 Access to the service tunnel is unconditional.
