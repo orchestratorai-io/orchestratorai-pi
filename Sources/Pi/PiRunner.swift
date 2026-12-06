@@ -621,10 +621,12 @@ final class PiRunner: ObservableObject {
         if run.id == activeRunId, store?.path == activeRunStore?.path, !stop() { return }
         // Collect the session files before the journal that names them is deleted.
         let files = store?.sessionFiles(runId: run.id) ?? []
-        if store?.deleteRun(id: run.id) == true { SessionFiles.remove(files) }
+        defer { refresh() }
+        guard store?.deleteRun(id: run.id) == true else { return }
+        if followUpRunId == run.id { tearDownFollowUp() }
+        SessionFiles.remove(files)
         followUpResults[run.id] = nil
         if selectedRunId == run.id { selectedRunId = nil }
-        refresh()
     }
 
     // MARK: RPC plumbing

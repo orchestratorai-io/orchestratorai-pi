@@ -244,6 +244,62 @@ final class VerbatimAndDeleteTests: XCTestCase {
     }
 
     @MainActor
+    func testDeletingDeselectedRunDiscardsItsPendingFollowUp() async throws {
+        let (store, project) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: project) }
+        let release = project.appendingPathComponent(".fixture-finish")
+        let trust = project.appendingPathComponent("fixture-trust.json")
+        let canonical = project.standardizedFileURL.resolvingSymlinksInPath().path
+        try JSONSerialization.data(withJSONObject: [canonical: true]).write(to: trust)
+        try seed(store.path, sql: """
+            INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+            VALUES ('first', 'contract-review', 'First review', '{}', 'completed', '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z'),
+                   ('second', 'contract-review', 'Second review', '{}', 'completed', '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z');
+            """)
+        try installLauncherStub("""
+            #!/bin/sh
+            IFS= read -r request || exit 1
+            if test ! -f .fixture-started; then
+                : > .fixture-started
+                while test -f .fixture-started && test ! -f .fixture-finish; do /bin/sleep 0.01; done
+            fi
+            exit 1
+            """, in: project)
+
+        let runner = PiRunner(trustFile: trust)
+        runner.attach(projectDirectory: project)
+        let first = try XCTUnwrap(store.run(id: "first"))
+        let second = try XCTUnwrap(store.run(id: "second"))
+        runner.select(runId: first.id)
+        runner.followUp(run: first, project: project, stage: "completed", topics: "Fees",
+                        requestID: UUID(), model: "fixture")
+        let marker = project.appendingPathComponent(".fixture-started").path
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: marker) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+        XCTAssertEqual(runner.followUpRunId, first.id)
+
+        runner.select(runId: second.id)
+        runner.deleteRun(first)
+        XCTAssertNil(store.run(id: first.id))
+        XCTAssertEqual(runner.selectedRunId, second.id)
+        XCTAssertNil(runner.followUpRunId)
+
+        let requestID = UUID()
+        runner.followUp(run: second, project: project, stage: "completed", topics: "Fees",
+                        requestID: requestID, model: "fixture")
+        XCTAssertEqual(runner.followUpRunId, second.id)
+        try Data().write(to: release, options: .atomic)
+        for _ in 0..<200 where runner.followUpRunId != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(runner.followUpRunId)
+        XCTAssertNil(runner.followUpResults[first.id])
+        XCTAssertEqual(runner.followUpResults[second.id]?.requestID, requestID)
+    }
+
+    @MainActor
     func testDelayedExitUpdatesTheOwningRunWithoutChangingTheOtherMatterView() async throws {
         let (store, project) = try makeStore()
         defer { try? FileManager.default.removeItem(at: project) }
