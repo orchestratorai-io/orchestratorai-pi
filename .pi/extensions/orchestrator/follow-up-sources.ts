@@ -27,8 +27,8 @@ interface SourceManifest {
 const KB_WORKFLOWS = new Set(["kb-query", "legal-research", "deposition-prep", "cross-exam-simulation"]);
 const TEXT_FILE = /\.(?:md|markdown|txt|text|csv|tsv|json|yaml|yml)$/i;
 const MAX_ENTRIES = 200;
-const MAX_FILE_BYTES = 512 * 1024;
-const MAX_TOTAL_BYTES = 3 * 1024 * 1024;
+export const PINNED_SOURCE_MAX_FILE_BYTES = 512 * 1024;
+export const PINNED_SOURCE_MAX_TOTAL_BYTES = 3 * 1024 * 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function sourceRoots(input: { workflow: string; sourceDocument?: string; params: Record<string, string> }): string[] {
@@ -123,7 +123,7 @@ function capture(project: string, roots: string[], expected?: SourceManifest): {
       try {
         const opened = fs.fstatSync(fd, { bigint: true });
         if (!opened.isFile() || identity(opened) !== metadata.identity) throw new Error("File changed before read");
-        const max = Math.min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - bytes);
+        const max = Math.min(PINNED_SOURCE_MAX_FILE_BYTES, PINNED_SOURCE_MAX_TOTAL_BYTES - bytes);
         if (opened.size > BigInt(max)) {
           add({ document, ...metadata, state: "limit_exceeded", reason: "byte limit" });
           return;

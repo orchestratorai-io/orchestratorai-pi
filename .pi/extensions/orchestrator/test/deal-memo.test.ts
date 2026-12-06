@@ -198,7 +198,8 @@ test("both diligence report headers replace excerpts using the journaled session
   const cwd = mkdtempSync(path.join(tmpdir(), "pi-diligence-excerpts-"));
   const db = new RunStore(cwd);
   t.after(() => { db.close(); rmSync(cwd, { recursive: true, force: true }); });
-  const source = "> Pinned synthetic excerpt.\n";
+  const source = "The parties retained the signed correspondence.\n".repeat(1200) + "> Pinned synthetic excerpt.\n";
+  assert.ok(Buffer.byteLength(source) > 50 * 1024);
   writeFileSync(path.join(cwd, "pinned.md"), source);
   writeFileSync(path.join(cwd, "other.md"), "> Unrelated synthetic excerpt.\n");
   db.createRun({ id: "diligence", workflow: "due-diligence", title: "Diligence", params: { target: "pinned.md" } });
@@ -220,7 +221,7 @@ test("both diligence report headers replace excerpts using the journaled session
     const { result } = submit("report-session");
     assert.ok(result.endsWith(
       `Source: pinned.md (SHA-256 ${createHash("sha256").update(source).digest("hex")})\n\n> Pinned synthetic excerpt.`));
-    assert.doesNotMatch(result, /Draft placeholder|Unrelated synthetic excerpt/);
+    assert.doesNotMatch(result, /Draft placeholder|Unrelated synthetic excerpt|Source gap/);
     assert.match(submit("unassociated-session").result, /Source gap/);
     assert.doesNotMatch(submit("unassociated-session").result, /excerpt\.\s*$/);
     assert.equal(submit("report-session", "x".repeat(25950)).outcome.block, true);

@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { inventorySourcePath } from "./diligence-boundary.ts";
-import type { Source } from "./follow-up-sources.ts";
+import { PINNED_SOURCE_MAX_FILE_BYTES, PINNED_SOURCE_MAX_TOTAL_BYTES, type Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
@@ -14,7 +14,6 @@ const PARTIAL = "Source gap: Additional files or passages were omitted by the so
 const MAX_FILES = 32;
 const MAX_PASSAGES = 4;
 const MAX_PASSAGE_LENGTH = 300;
-const MAX_FILE_BYTES = 32 * 1024;
 
 export function quotedLines(text: string): string[] {
   let fence: string | undefined;
@@ -39,13 +38,20 @@ export function sourcePassages(sources: Source[]): string {
   const candidates = docs.filter(({ state }) => state !== "unreadable");
   candidates.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0);
   const lines: string[] = [];
+  let scannedBytes = 0;
   let partial = candidates.length > MAX_FILES;
   for (const { document, text, sha256, state } of candidates.slice(0, MAX_FILES)) {
     if (state !== "searched" || !sha256 ||
-        !/^[^\r\n]{1,160}$/u.test(document) || !/\.(?:md|markdown|txt|text)$/iu.test(document) || Buffer.byteLength(text) > MAX_FILE_BYTES) {
+        !/^[^\r\n]{1,160}$/u.test(document) || !/\.(?:md|markdown|txt|text)$/iu.test(document)) {
       partial = true;
       continue;
     }
+    const bytes = Buffer.byteLength(text);
+    if (bytes > PINNED_SOURCE_MAX_FILE_BYTES || scannedBytes + bytes > PINNED_SOURCE_MAX_TOTAL_BYTES) {
+      partial = true;
+      continue;
+    }
+    scannedBytes += bytes;
     for (const quote of quotedLines(text)) {
       if (quote.length > MAX_PASSAGE_LENGTH || lines.length >= MAX_PASSAGES) {
         partial = true;

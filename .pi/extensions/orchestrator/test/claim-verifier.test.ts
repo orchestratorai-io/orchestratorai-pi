@@ -152,10 +152,30 @@ test("formatClaimVerificationBrief orders sources deterministically and respects
   const bounded = formatClaimVerificationBrief([docAlpha, { name: "room/03-huge.md", text: "X".repeat(2000) }], { maxBytes: 900 });
   assert.ok(bounded);
   assert.match(bounded, /room\/01-msa\.md/);
-  assert.match(bounded, /omitted by byte budget: room\/03-huge\.md/);
+  assert.match(bounded, /0 source\(s\) excerpted, 1 omitted/);
+  assert.ok(Buffer.byteLength(bounded) <= 900);
   const allOmitted = formatClaimVerificationBrief([{ name: "room/03-huge.md", text: "X".repeat(2000) }], { maxBytes: 900 });
-  assert.match(allOmitted ?? "", /omitted by byte budget: room\/03-huge\.md/);
+  assert.match(allOmitted ?? "", /0 source\(s\) excerpted, 1 omitted/);
   assert.doesNotMatch(allOmitted ?? "", /--- SOURCE:/);
+});
+
+test("oversized verification sources contribute complete early and late UTF-8 lines", () => {
+  const early = "The seller retained a café lease.";
+  const late = "The revised notice was sent by courier. 📬";
+  const text = [early, "The payment record is available.\r\n".repeat(2100), late].join("\r\n");
+  const large = { name: "room/00-agreement.md", text };
+  const maxBytes = 48 * 1024;
+  const brief = formatClaimVerificationBrief([large, docAlpha], { maxBytes });
+  assert.ok(brief);
+  assert.ok(Buffer.byteLength(text) > 50 * 1024);
+  assert.ok(Buffer.byteLength(brief) <= maxBytes);
+  assert.ok(brief.includes(`${early}\r\n`));
+  assert.ok(brief.includes(`\n${late}\n--- END SOURCE: ${large.name} ---`));
+  assert.ok(brief.includes(docAlpha.text.trim()));
+  assert.match(brief, /\[Source text omitted by byte budget\.\]/);
+  assert.match(brief, /1 source\(s\) excerpted, 0 omitted/);
+  assert.doesNotMatch(brief, /\uFFFD/);
+  assert.equal(brief, formatClaimVerificationBrief([docAlpha, large], { maxBytes }));
 });
 
 test("verifyDraftClaims P2 fixes: cross-doc prose reference, verified verbatim quotes, Source-checked findings skip, Article V, and direction verb edge cases", () => {

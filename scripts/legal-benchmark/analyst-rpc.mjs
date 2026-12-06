@@ -397,7 +397,12 @@ const server = createServer(async (req, res) => {
       const source = messages.map(message => toText(message.content))
         .find(entry => entry.startsWith('Pinned source document text for surgical claim verification'));
       if (scenario.name === 'byte-truncated-read') {
-        assert.ok(source?.includes('Pinned source(s) omitted by byte budget: ' + scenario.inputs[0].document));
+        assert.ok(source?.includes('--- SOURCE: ' + scenario.inputs[0].document + ' ---'));
+        assert.ok(source.includes(quote));
+        assert.ok(source.includes(supplementalEnd));
+        assert.match(source, /\[Source text omitted by byte budget\.\]/u);
+        assert.ok(Buffer.byteLength(source) <= 48 * 1024);
+        scenario.auditSourceBytes = Buffer.byteLength(source);
       } else assert.ok(source?.includes(scenario.inputs[0].source.trim()));
       delta = sendTool(submission, { result: 'Audit notes: no factual assertions in the draft body.' });
     } else if (prompt.includes('Diligence boundary: report')) {
@@ -449,7 +454,10 @@ try {
     await evidence.createDirectory(path.join(runtime.project, room));
     const document = room + (scenario.name === 'mixed-room' ? '/01 financial statement.md' : '/01-pnl.pdf.md');
     let source = scenario.read ? pnl + 'Supplemental text.\n'.repeat(500) : pnl;
-    if (scenario.name === 'byte-truncated-read') source = pnl + ('Supplemental text. '.repeat(6) + '\n').repeat(500) + supplementalEnd + '\n';
+    if (scenario.name === 'byte-truncated-read') {
+      source = pnl + ('Supplemental text. '.repeat(6) + '\n').repeat(500) + supplementalEnd + '\n';
+      assert.ok(Buffer.byteLength(source) > 50 * 1024);
+    }
     if (scenario.name === 'prose-only' && historical) source = historical.source;
     if (scenario.name.startsWith('retained-')) source = retained.source;
     if (scenario.name === 'catalog-inline') source += ('Long synthetic source note ' + 'with exact text '.repeat(15) + 'here.\n').repeat(22);
@@ -533,9 +541,9 @@ try {
         assert.doesNotMatch(run.report, /source scan limits|closing meeting|\uFFFD/u);
       }
       if (scenario.name === 'complete') assert.doesNotMatch(run.report, /Source gap/u);
-      if (scenario.name === 'byte-truncated-read') assert.match(run.report, /omitted by the source scan limits/u);
+      if (scenario.name === 'byte-truncated-read') assert.doesNotMatch(run.report, /Source gap/u);
       for (const { document, source } of scenario.inputs) {
-        if (['retained-selected', 'catalog-no-grounded', 'byte-truncated-read'].includes(scenario.name)) assert.match(run.report, /No verbatim excerpts could be established/);
+        if (['retained-selected', 'catalog-no-grounded'].includes(scenario.name)) assert.match(run.report, /No verbatim excerpts could be established/);
         else assert.ok(run.report.includes(`Source: ${document} (SHA-256 ${digest(source)})\n\n> ${excerpt}`));
       }
       assert.deepEqual(run.checkpoints.filter(c => c.kind === 'gate').map(c => [c.title, c.status]), [[gateTitle, 'approved'], [gate2Title, 'approved']]);
