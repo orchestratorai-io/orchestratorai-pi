@@ -151,7 +151,7 @@ final class P3CleanupsTests: XCTestCase {
     }
 
     @MainActor
-    func testSupersededJournalOpenCannotPublish() async throws {
+    func testSwitchOpensHealthyJournalWhilePreviousJournalIsLocked() async throws {
         let (first, firstDir) = try makeSavedJournal()
         let (second, secondDir) = try makeSavedJournal()
         defer {
@@ -165,17 +165,20 @@ final class P3CleanupsTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
 
         let runner = PiRunner()
+        let healthyJournalOpened = expectation(description: "Healthy journal opens before the previous journal lock is released")
+        let release = Task { @MainActor in
+            await fulfillment(of: [healthyJournalOpened], timeout: 3)
+            XCTAssertEqual(sqlite3_exec(blocker, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        }
         let switchProject = Task { @MainActor in
             XCTAssertTrue(runner.isOpeningStore)
-            let release = Task { @MainActor in
-                XCTAssertEqual(sqlite3_exec(blocker, "ROLLBACK", nil, nil, nil), SQLITE_OK)
-            }
             let opened = await runner.attach(projectDirectory: secondDir)
-            await release.value
+            healthyJournalOpened.fulfill()
             return opened
         }
         let firstPublished = await runner.attach(projectDirectory: firstDir)
         let secondPublished = await switchProject.value
+        await release.value
         XCTAssertFalse(firstPublished)
         XCTAssertTrue(secondPublished)
         XCTAssertFalse(runner.isOpeningStore)

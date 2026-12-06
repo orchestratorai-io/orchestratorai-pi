@@ -53,7 +53,7 @@ final class PiRunner: ObservableObject {
     private let followUpTimeoutDuration: Duration
     private var projectDirectory: URL?
     private var storeOpenID: UUID?
-    private let storeOpenQueue = DispatchQueue(label: "ai.orchestrator.pi.store-open", qos: .userInitiated)
+    private var storeOpenQueues: [URL: (queue: DispatchQueue, lastOpenID: UUID)] = [:]
     private var process: Process?
     private var inputPipe: Pipe?
     private var outputPipe: Pipe?
@@ -149,8 +149,12 @@ final class PiRunner: ObservableObject {
         let selected = selectedRunId
         let activeRunId = self.activeRunId
         let activeStorePath = activeRunStore?.path
+        // A locked journal must not delay another workspace. Keep opens for the
+        // same journal ordered if the user switches away and back during an open.
+        let queue = storeOpenQueues[project]?.queue ?? DispatchQueue(label: "ai.orchestrator.pi.store-open", qos: .userInitiated)
+        storeOpenQueues[project] = (queue, openID)
         let opened: (RunStore, RunStore, RunSnapshot)? = await withCheckedContinuation { continuation in
-            storeOpenQueue.async {
+            queue.async {
                 // Use separate connections so refreshes cannot join the writer's transactions.
                 guard let store = RunStore(projectDirectory: project),
                       let reader = RunStore(projectDirectory: project) else {
@@ -162,6 +166,9 @@ final class PiRunner: ObservableObject {
             }
         }
 
+        if storeOpenQueues[project]?.lastOpenID == openID {
+            storeOpenQueues.removeValue(forKey: project)
+        }
         // Another project can be attached while SQLite waits for a lock.
         guard storeOpenID == openID else { return false }
         defer {
