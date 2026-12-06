@@ -52,28 +52,68 @@ struct WorkflowLaunchSpec: Hashable {
     static let fenceName = "orchestrator-launch"
 
     static func load(from yamlURL: URL) -> WorkflowLaunchSpec? {
-        guard let text = try? String(contentsOf: yamlURL, encoding: .utf8),
-              let root = try? Yams.load(yaml: text) as? [String: Any] else { return nil }
-
-        // A file can end after its launch metadata and still parse as YAML.
-        // Require the start of an executable workflow before offering it in the catalog.
-        if let flow = root["flow"] {
-            guard let node = flow as? [String: Any],
-                  let kind = node["kind"] as? String, !kind.isEmpty else { return nil }
-        } else {
-            guard let task = root["task"] as? String, !task.isEmpty else { return nil }
-        }
-        return parse(root: root)
+        guard let text = try? String(contentsOf: yamlURL, encoding: .utf8) else { return nil }
+        return parse(yaml: text)
     }
 
     static func parse(yaml: String) -> WorkflowLaunchSpec? {
-        guard let root = try? Yams.load(yaml: yaml) as? [String: Any] else { return nil }
-        return parse(root: root)
+        guard let root = try? Yams.load(yaml: yaml) as? [String: Any],
+              let name = root["name"] as? String,
+              hasWorkflowBody(root) else { return nil }
+        return parseLaunchMetadata(root, name: name)
     }
 
-    private static func parse(root: [String: Any]) -> WorkflowLaunchSpec? {
-        guard let name = root["name"] as? String else { return nil }
+    private static func hasWorkflowBody(_ root: [String: Any]) -> Bool {
+        if let flow = root["flow"] {
+            return root["task"] == nil && root["profile"] == nil && hasFlowBody(flow)
+        }
+        return hasText(root["task"]) && (root["profile"] == nil || hasText(root["profile"]))
+    }
 
+    /// Check for truncation using the required body fields of the pinned pi-agents
+    /// flow nodes. The runtime validates options, expressions, and workflow references.
+    private static func hasFlowBody(_ raw: Any?) -> Bool {
+        guard let node = raw as? [String: Any], let kind = node["kind"] as? String else { return false }
+        switch kind {
+        case "agent":
+            return hasText(node["task"])
+        case "sequence":
+            guard let steps = node["steps"] as? [Any], !steps.isEmpty else { return false }
+            return steps.allSatisfy { hasFlowBody($0) }
+        case "parallel":
+            guard let branches = node["branches"] as? [String: Any], !branches.isEmpty else { return false }
+            return branches.values.allSatisfy { hasFlowBody($0) }
+        case "map":
+            return hasText(node["over"]) && hasFlowBody(node["body"])
+        case "loop":
+            return (node["max"] as? Int ?? 0) > 0 && hasFlowBody(node["body"])
+        case "while":
+            return hasText(node["on"]) && hasPredicate(node["condition"])
+                && (node["max"] as? Int ?? 0) > 0 && hasFlowBody(node["body"])
+        case "switch":
+            guard hasText(node["on"]), let cases = node["cases"] as? [[String: Any]], !cases.isEmpty else { return false }
+            return cases.allSatisfy { hasPredicate($0["when"]) && hasFlowBody($0["then"]) }
+                && hasFlowBody(node["else"])
+        case "value":
+            return node["value"] != nil
+        case "workflow":
+            return hasText(node["name"])
+        default:
+            return false
+        }
+    }
+
+    private static func hasText(_ raw: Any?) -> Bool {
+        guard let text = raw as? String else { return false }
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func hasPredicate(_ raw: Any?) -> Bool {
+        guard let predicate = raw as? [String: Any] else { return false }
+        return predicate.count == 1
+    }
+
+    private static func parseLaunchMetadata(_ root: [String: Any], name: String) -> WorkflowLaunchSpec? {
         var defaults: [String: String] = [:]
         var required: Set<String> = []
         var order: [String] = []

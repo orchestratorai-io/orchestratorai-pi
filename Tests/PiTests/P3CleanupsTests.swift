@@ -433,6 +433,7 @@ final class P3CleanupsTests: XCTestCase {
         let run = try XCTUnwrap(store.run(id: "saved"))
         let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: """
         name: document-review
+        task: Review the document.
         params:
           - name: document
         """))
@@ -456,7 +457,7 @@ final class P3CleanupsTests: XCTestCase {
           '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
         """)
         let run = try XCTUnwrap(store.run(id: "saved"))
-        var launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: document-review"))
+        var launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: document-review\ntask: Review the document."))
         let restored = try XCTUnwrap(SourcePreview.savedURL(for: run, launch: launch, project: project))
         XCTAssertEqual(restored.lastPathComponent, file.lastPathComponent)
         XCTAssertEqual(restored.resolvingSymlinksInPath().path, file.resolvingSymlinksInPath().path)
@@ -493,6 +494,7 @@ final class P3CleanupsTests: XCTestCase {
         """)
         let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: """
         name: document-review
+        task: Review the document.
         params:
           - name: document
         """))

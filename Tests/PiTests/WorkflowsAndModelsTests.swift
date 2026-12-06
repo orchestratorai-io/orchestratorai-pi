@@ -166,6 +166,39 @@ final class WorkflowsAndModelsTests: XCTestCase {
         }
     }
 
+    func testWorkflowLaunchParsingRequiresACompleteBody() throws {
+        let header = "name: document-review\ndescription: Review the document.\n"
+        let dir = try project(["document-review.yaml": header])
+        let file = dir.appendingPathComponent(".pi/workflows/document-review.yaml")
+        let incompleteBodies = [
+            "",
+            "task: '  '\n",
+            "flow: { kind: agent, profile: reviewer }\n",
+            "flow: { kind: sequence }\n",
+            "flow: { kind: sequence, steps: [] }\n",
+            "flow: { kind: sequence, steps: [{ kind: agent, profile: reviewer }] }\n",
+        ]
+        for body in incompleteBodies {
+            let yaml = header + body
+            try yaml.write(to: file, atomically: true, encoding: .utf8)
+            XCTAssertNil(WorkflowLaunchSpec.parse(yaml: yaml), body)
+            XCTAssertNil(WorkflowLaunchSpec.load(from: file), body)
+        }
+
+        let completeBodies = [
+            "task: Review the document.\n",
+            "profile: reviewer\ntask: Review the document.\n",
+            "flow: { kind: agent, task: Review the document. }\n",
+            "flow: { kind: sequence, steps: [{ kind: agent, task: Review the document. }] }\n",
+        ]
+        for body in completeBodies {
+            let yaml = header + body
+            try yaml.write(to: file, atomically: true, encoding: .utf8)
+            let parsed = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: yaml), body)
+            XCTAssertEqual(WorkflowLaunchSpec.load(from: file), parsed, body)
+        }
+    }
+
     func testRequiredFieldsAreCheckedForFileAndFolderWorkflowsToo() throws {
         let params = "  - { name: document }\n  - { name: matter, required: true }\n"
         for kind in ["file", "folder"] {

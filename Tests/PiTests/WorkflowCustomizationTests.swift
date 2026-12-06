@@ -288,7 +288,7 @@ final class WorkflowCustomizationTests: XCTestCase {
                 - { param: matter, label: Matter, kind: line }
               ```
             \(fence.split(separator: "\n", omittingEmptySubsequences: false).map { "  " + $0 }.joined(separator: "\n"))
-            flow: { kind: agent, profile: p }
+            flow: { kind: agent, profile: p, task: Review the document. }
             """
             let doc = try XCTUnwrap(try Yams.compose(yaml: yaml)?["doc"]?.string)
             let spec = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: yaml))
@@ -342,7 +342,7 @@ final class WorkflowCustomizationTests: XCTestCase {
         for fence in rejected {
             XCTAssertEqual(try checks(fence), [], fence)
         }
-        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: x\ndoc: |-\n  ```orchestrator-launch\n  title: X\n  file: none\n  ```\nflow: { kind: agent, profile: p }"))
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: x\ndoc: |-\n  ```orchestrator-launch\n  title: X\n  file: none\n  ```\nflow: { kind: agent, profile: p, task: Review the document. }"))
         // The runtime's block pattern finds no block in a fence with no body line, so it has no checks to read.
         let noBlock = ["no fence", "```orchestrator-guards\n```"]
         for fence in rejected {
@@ -365,7 +365,7 @@ final class WorkflowCustomizationTests: XCTestCase {
     }
 
     func testReportChecksRejectMalformedRecordStepLists() throws {
-        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample"))
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample\ntask: Review the document."))
         for value in ["notes", "null", "{ label: notes }", "[notes, 3]", "[notes, null]", "[\"\"]"] {
             let doc = """
             ```orchestrator-guards
@@ -380,7 +380,7 @@ final class WorkflowCustomizationTests: XCTestCase {
     }
 
     func testReportChecksPreviewOptionalAndExplicitRecordStepLists() throws {
-        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample"))
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample\ntask: Review the document."))
         for config in ["", ", record_steps: []"] {
             let doc = "```orchestrator-guards\nchecks: [{ guard: citations\(config) }]\n```"
             XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch).first?.detail,
@@ -392,7 +392,7 @@ final class WorkflowCustomizationTests: XCTestCase {
     }
 
     func testReportChecksRejectWhitespaceOnlyRecordStepLabels() throws {
-        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample"))
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample\ntask: Review the document."))
         for label in [" ", #"\t\n"#, #"\u00a0\u0085"#] {
             let doc = """
             ```orchestrator-guards

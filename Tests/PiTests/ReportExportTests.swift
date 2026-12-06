@@ -8,6 +8,7 @@ final class ReportExportTests: XCTestCase {
         let batch = project.appendingPathComponent("batch")
         let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: """
         name: persistent-case-team
+        task: Review the matter record.
         params:
           - { name: target, required: true }
         doc: |-
