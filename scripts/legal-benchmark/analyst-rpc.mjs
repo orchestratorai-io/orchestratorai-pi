@@ -36,6 +36,7 @@ const quote = 'As of December 31, 2025, $6,001 thousand remains outstanding as a
 const missing = 'TechVault payment ledger';
 const missingQuote = `The ${missing} was not provided.`;
 const excerpt = 'The accompanying notes form part of these financial statements.';
+const supplementalEnd = 'End of the supplemental records.';
 const pnl = `${issuer} — ${title}\nFor the Year Ended ${date}\n\nNote 1 — Licensing revenue\n${quote}\n${missingQuote}\n\n> ${excerpt}\n`;
 const placeholder = 'Draft excerpt placeholder.';
 const ambiguousExcerpt = 'A supplementary room note.';
@@ -50,6 +51,7 @@ const selection = 'diligence_select_exact';
 const gateTitle = 'Gate 1 - review document classifications and findings';
 const gate2Title = 'Gate 2 - review the risk matrix and deal-breaker flags';
 const cases = [
+  { name: 'byte-truncated-read', read: true },
   { name: 'catalog-uuid-only' },
   { name: 'catalog-inline' },
   { name: 'catalog-malformed-alias' },
@@ -328,6 +330,19 @@ const server = createServer(async (req, res) => {
         delta = sendTool(submission, { result });
       } else if (scenario.name === 'prose-only') {
         if (turn === 1) delta = { content: prose };
+      } else if (scenario.name === 'byte-truncated-read' && turn <= 3) {
+        if (turn === 1) delta = sendTool('read', { path: input.document });
+        else if (turn === 2) {
+          const page = toText(last.content);
+          const continuation = /\(50\.0KB limit\)\. Use offset=(\d+) to continue\./u.exec(page);
+          assert.ok(continuation, page);
+          assert.ok(page.includes(quote));
+          assert.ok(!page.includes(supplementalEnd));
+          delta = sendTool('read', { path: input.document, offset: Number(continuation[1]) });
+        } else {
+          assert.ok(toText(last.content).includes(supplementalEnd));
+          delta = sendTool(submission, { result: resultFor(input) });
+        }
       } else if (input.read && turn === 1) {
         delta = sendTool('read', { path: input.document, limit: 4 });
       } else if (input.read && !input.partial && turn === 2) {
@@ -381,7 +396,9 @@ const server = createServer(async (req, res) => {
       assert.match(prompt, /Both reviews completed\./);
       const source = messages.map(message => toText(message.content))
         .find(entry => entry.startsWith('Pinned source document text for surgical claim verification'));
-      assert.ok(source?.includes(scenario.inputs[0].source.trim()));
+      if (scenario.name === 'byte-truncated-read') {
+        assert.ok(source?.includes('Pinned source(s) omitted by byte budget: ' + scenario.inputs[0].document));
+      } else assert.ok(source?.includes(scenario.inputs[0].source.trim()));
       delta = sendTool(submission, { result: 'Audit notes: no factual assertions in the draft body.' });
     } else if (prompt.includes('Diligence boundary: report')) {
       scenario.reportTurns++;
@@ -432,6 +449,7 @@ try {
     await evidence.createDirectory(path.join(runtime.project, room));
     const document = room + (scenario.name === 'mixed-room' ? '/01 financial statement.md' : '/01-pnl.pdf.md');
     let source = scenario.read ? pnl + 'Supplemental text.\n'.repeat(500) : pnl;
+    if (scenario.name === 'byte-truncated-read') source = pnl + ('Supplemental text. '.repeat(6) + '\n').repeat(500) + supplementalEnd + '\n';
     if (scenario.name === 'prose-only' && historical) source = historical.source;
     if (scenario.name.startsWith('retained-')) source = retained.source;
     if (scenario.name === 'catalog-inline') source += ('Long synthetic source note ' + 'with exact text '.repeat(15) + 'here.\n').repeat(22);
@@ -489,7 +507,7 @@ try {
     }
     await evidence.write(path.join(work, scenario.name + '.json'), JSON.stringify({ run, scenario }, null, 2));
     if (failure) throw failure;
-    const completed = ['complete', 'native-read', 'mixed-room', 'mixed-encoding', 'resume', 'retained-selected', 'verified-selections', 'selector-ambiguity', 'catalog-inline', 'catalog-native-read', 'catalog-no-grounded', 'catalog-uuid-only'].includes(scenario.name);
+    const completed = ['complete', 'native-read', 'byte-truncated-read', 'mixed-room', 'mixed-encoding', 'resume', 'retained-selected', 'verified-selections', 'selector-ambiguity', 'catalog-inline', 'catalog-native-read', 'catalog-no-grounded', 'catalog-uuid-only'].includes(scenario.name);
     const steps = run.steps.filter(e => e.label === 'analyst' && e.type === 'node_completed');
     assert.equal(run.status, completed ? 'completed' : 'failed', run.error);
     assert.equal(run.steps.some(e => e.type === 'submitted_via_prose_adapter'), false);
@@ -515,8 +533,9 @@ try {
         assert.doesNotMatch(run.report, /source scan limits|closing meeting|\uFFFD/u);
       }
       if (scenario.name === 'complete') assert.doesNotMatch(run.report, /Source gap/u);
+      if (scenario.name === 'byte-truncated-read') assert.match(run.report, /omitted by the source scan limits/u);
       for (const { document, source } of scenario.inputs) {
-        if (['retained-selected', 'catalog-no-grounded'].includes(scenario.name)) assert.match(run.report, /No verbatim excerpts could be established/);
+        if (['retained-selected', 'catalog-no-grounded', 'byte-truncated-read'].includes(scenario.name)) assert.match(run.report, /No verbatim excerpts could be established/);
         else assert.ok(run.report.includes(`Source: ${document} (SHA-256 ${digest(source)})\n\n> ${excerpt}`));
       }
       assert.deepEqual(run.checkpoints.filter(c => c.kind === 'gate').map(c => [c.title, c.status]), [[gateTitle, 'approved'], [gate2Title, 'approved']]);

@@ -476,7 +476,7 @@ export function deliveredRead(
     const pageEnd = first + page.split("\n").length;
     if (pageEnd > end || page !== lines.slice(first, pageEnd).join("\n")) return;
     // These are the two continuation notices emitted by the pinned Pi read tool.
-    const limit = truncation.truncatedBy === "lines" ? "" : truncation.truncatedBy === "bytes" ? " (50KB limit)" : undefined;
+    const limit = truncation.truncatedBy === "lines" ? "" : truncation.truncatedBy === "bytes" ? " (50.0KB limit)" : undefined;
     if (limit === undefined ||
         content !== `${page}\n\n[Showing lines ${first + 1}-${pageEnd} of ${lines.length}${limit}. Use offset=${pageEnd + 1} to continue.]`) return;
     delivered = page;

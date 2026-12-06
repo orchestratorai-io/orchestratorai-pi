@@ -112,6 +112,14 @@ test("delivery requires pinned read bytes and supports legitimate continuation a
   assert.equal(resultProblem(reviewed(pin), pin, 1024, value => ranges.some(r => text.slice(r.start, r.end).includes(value))), undefined);
 });
 
+test("delivery accepts a native read truncated at the byte limit", () => {
+  const page = "Supporting records. ".repeat(1600);
+  const source = page + "\n" + "Additional records. ".repeat(1600);
+  const details = { truncation: { content: page, truncatedBy: "bytes" } };
+  const output = page + "\n\n[Showing lines 1-1 of 2 (50.0KB limit). Use offset=2 to continue.]";
+  assert.deepEqual(deliveredRead(source, {}, output, details), { start: 0, end: page.length });
+});
+
 test("exact selection copies a bounded literal or the entire unambiguous span between exact anchors", () => {
   const text = "NOVABRIDGE SOFTWARE INC.\n$6,001 thousand remains outstanding.\nNext section.";
   const whole = [{ start: 0, end: text.length }];
