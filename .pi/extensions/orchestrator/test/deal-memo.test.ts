@@ -160,6 +160,40 @@ test("source passages preserve verbatim wording, replace model copies, and surfa
   assert.ok(parent.endsWith(evidence));
 });
 
+test("pinned source excerpts distinguish undecodable documents from scan limits", t => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-excerpt-encoding-"));
+  const db = new RunStore(cwd);
+  t.after(() => { db.close(); rmSync(cwd, { recursive: true, force: true }); });
+  mkdirSync(path.join(cwd, "room"));
+  const file = path.join(cwd, "room", "notes.txt");
+  const excerpt = "> Résumé of the closing meeting.\n";
+  const passages = (id: string, target: string) => {
+    db.createRun({ id, workflow: "due-diligence", title: id, params: { target } });
+    return sourcePassages(db.diligenceSourceContext(db.getRun(id)!));
+  };
+  writeFileSync(file, excerpt, "latin1");
+  const unreadable = passages("unreadable", "room");
+  assert.match(unreadable, /No verbatim excerpts could be established/);
+  assert.match(unreadable, /could not be read as UTF-8/);
+  assert.doesNotMatch(unreadable, /source scan limits|closing meeting/);
+
+  writeFileSync(path.join(cwd, "room", "agreement.md"), "> The signed agreement requires written consent.\n");
+  const mixed = passages("mixed", "room");
+  assert.match(mixed, /> The signed agreement requires written consent\./);
+  assert.match(mixed, /could not be read as UTF-8/);
+  assert.doesNotMatch(mixed, /No verbatim excerpts|source scan limits|closing meeting/);
+
+  writeFileSync(file, excerpt, "utf8");
+  const readable = passages("readable", "room");
+  assert.match(readable, /> Résumé of the closing meeting\./);
+  assert.doesNotMatch(readable, /Source gap/);
+
+  writeFileSync(path.join(cwd, "room", "long.md"), "> " + "a".repeat(301) + "\n");
+  const limited = passages("limited", "room");
+  assert.match(limited, /omitted by the source scan limits/);
+  assert.doesNotMatch(limited, /could not be read as UTF-8/);
+});
+
 test("both diligence report headers replace excerpts using the journaled session's pin", t => {
   const cwd = mkdtempSync(path.join(tmpdir(), "pi-diligence-excerpts-"));
   const db = new RunStore(cwd);

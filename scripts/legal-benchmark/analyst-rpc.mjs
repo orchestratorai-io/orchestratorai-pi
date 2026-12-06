@@ -78,6 +78,7 @@ const cases = [
   { name: 'unassociated-inventory' },
   { name: 'omitted-inventory' },
   { name: 'mixed-room' },
+  { name: 'mixed-encoding' },
   { name: 'no-readable-documents' },
   { name: 'resume' },
   ...(retained ? [{ name: 'retained-rejected' }, { name: 'retained-selected' }] : []),
@@ -468,6 +469,11 @@ try {
         { document: './' + document, source },
       ];
     }
+    if (scenario.name === 'mixed-encoding') {
+      const unreadable = room + '/notes.txt';
+      await writeFile(path.join(runtime.project, unreadable), '> Résumé of the closing meeting.\n', 'latin1');
+      scenario.coverage.push({ document: unreadable, status: 'missing', reason: 'missing, unstable or unreadable UTF-8' });
+    }
     const launch = runId => drive(runtime, 'due-diligence', { target: room }, evidence, work, 50_000, AbortSignal.timeout(50_000), runId);
     let run = await launch();
     if (scenario.name === 'resume') {
@@ -483,7 +489,7 @@ try {
     }
     await evidence.write(path.join(work, scenario.name + '.json'), JSON.stringify({ run, scenario }, null, 2));
     if (failure) throw failure;
-    const completed = ['complete', 'native-read', 'mixed-room', 'resume', 'retained-selected', 'verified-selections', 'selector-ambiguity', 'catalog-inline', 'catalog-native-read', 'catalog-no-grounded', 'catalog-uuid-only'].includes(scenario.name);
+    const completed = ['complete', 'native-read', 'mixed-room', 'mixed-encoding', 'resume', 'retained-selected', 'verified-selections', 'selector-ambiguity', 'catalog-inline', 'catalog-native-read', 'catalog-no-grounded', 'catalog-uuid-only'].includes(scenario.name);
     const steps = run.steps.filter(e => e.label === 'analyst' && e.type === 'node_completed');
     assert.equal(run.status, completed ? 'completed' : 'failed', run.error);
     assert.equal(run.steps.some(e => e.type === 'submitted_via_prose_adapter'), false);
@@ -504,6 +510,11 @@ try {
       assert.ok(!run.report.includes(placeholder));
       assert.ok(!run.report.includes(ambiguousExcerpt));
       assert.equal(run.report.split(excerptHeading).length, 2);
+      if (scenario.name === 'mixed-encoding') {
+        assert.match(run.report, /Source gap: Some pinned documents could not be read as UTF-8\./u);
+        assert.doesNotMatch(run.report, /source scan limits|closing meeting|\uFFFD/u);
+      }
+      if (scenario.name === 'complete') assert.doesNotMatch(run.report, /Source gap/u);
       for (const { document, source } of scenario.inputs) {
         if (['retained-selected', 'catalog-no-grounded'].includes(scenario.name)) assert.match(run.report, /No verbatim excerpts could be established/);
         else assert.ok(run.report.includes(`Source: ${document} (SHA-256 ${digest(source)})\n\n> ${excerpt}`));

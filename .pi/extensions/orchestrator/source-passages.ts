@@ -9,6 +9,7 @@ const HEADING = "## Source excerpts (mechanically attached)";
 const LEGACY_HEADING = "## Verified source passages";
 const CONTEXT = "Room excerpts for context only. Claim support is identified in the report’s citations.";
 const GAP = "Source gap: No verbatim excerpts could be established from the pinned diligence sources.";
+const UNREADABLE = "Source gap: Some pinned documents could not be read as UTF-8.";
 const PARTIAL = "Source gap: Additional files or passages were omitted by the source scan limits.";
 const MAX_FILES = 32;
 const MAX_PASSAGES = 4;
@@ -35,10 +36,11 @@ export function quotedLines(text: string): string[] {
 export function sourcePassages(sources: Source[]): string {
   const docs = sources.filter(({ document, reason }) =>
     reason !== "hidden entry or folder README" && !path.basename(document).startsWith("."));
-  docs.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0);
+  const candidates = docs.filter(({ state }) => state !== "unreadable");
+  candidates.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0);
   const lines: string[] = [];
-  let partial = docs.length > MAX_FILES;
-  for (const { document, text, sha256, state } of docs.slice(0, MAX_FILES)) {
+  let partial = candidates.length > MAX_FILES;
+  for (const { document, text, sha256, state } of candidates.slice(0, MAX_FILES)) {
     if (state !== "searched" || !sha256 ||
         !/^[^\r\n]{1,160}$/u.test(document) || !/\.(?:md|markdown|txt|text)$/iu.test(document) || Buffer.byteLength(text) > MAX_FILE_BYTES) {
       partial = true;
@@ -52,7 +54,10 @@ export function sourcePassages(sources: Source[]): string {
       lines.push(`Source: ${document} (SHA-256 ${sha256})\n\n> ${quote}`);
     }
   }
-  return [...(lines.length ? lines : [GAP]), ...(partial ? [PARTIAL] : [])].join("\n\n");
+  if (!lines.length) lines.push(GAP);
+  if (candidates.length !== docs.length) lines.push(UNREADABLE);
+  if (partial) lines.push(PARTIAL);
+  return lines.join("\n\n");
 }
 
 export function attachPassages(report: string, block: string): string {
