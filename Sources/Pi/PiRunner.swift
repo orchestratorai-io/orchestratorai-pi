@@ -566,10 +566,12 @@ final class PiRunner: ObservableObject {
 
     // MARK: Attorney decisions
 
-    func decide(checkpoint: CheckpointRecord, approved: Bool, comment: String) {
+    func decide(checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
         let decision = Self.decision(approved: approved, comment: comment)
-        store?.decide(checkpointId: checkpoint.id, status: decision.status, comment: decision.comment)
+        let saved = store?.decide(checkpointId: checkpoint.id, status: decision.status, comment: decision.comment) == true
+        if !saved { errorMessage = "Could not save the attorney decision. If the checkpoint is still pending, try again." }
         refresh()
+        return saved
     }
 
     /// What a decision stores. The comment is the attorney's note exactly as typed

@@ -829,14 +829,16 @@ struct ContentView: View {
 
                         HStack {
                             Button("Approve and continue") {
-                                runner.decide(checkpoint: gate, approved: true, comment: gateDecisionComment)
-                                gateDecisionComment = ""
+                                if runner.decide(checkpoint: gate, approved: true, comment: gateDecisionComment) {
+                                    gateDecisionComment = ""
+                                }
                             }
                             .buttonStyle(.borderedProminent)
                             .accessibilityIdentifier("gate.approve")
                             Button("Request changes and continue") {
-                                runner.decide(checkpoint: gate, approved: false, comment: gateDecisionComment)
-                                gateDecisionComment = ""
+                                if runner.decide(checkpoint: gate, approved: false, comment: gateDecisionComment) {
+                                    gateDecisionComment = ""
+                                }
                             }
                             .buttonStyle(.bordered)
                             .accessibilityIdentifier("gate.request_changes")
@@ -1162,15 +1164,17 @@ struct ContentView: View {
 
                             HStack {
                                 Button("Approve review") {
-                                    runner.decide(checkpoint: pendingFinal, approved: true, comment: reviewDecisionComment)
-                                    reviewDecisionComment = ""
+                                    if runner.decide(checkpoint: pendingFinal, approved: true, comment: reviewDecisionComment) {
+                                        reviewDecisionComment = ""
+                                    }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .accessibilityIdentifier("review.approve")
 
                                 Button("Request changes") {
-                                    runner.decide(checkpoint: pendingFinal, approved: false, comment: reviewDecisionComment)
-                                    reviewDecisionComment = ""
+                                    if runner.decide(checkpoint: pendingFinal, approved: false, comment: reviewDecisionComment) {
+                                        reviewDecisionComment = ""
+                                    }
                                 }
                                 .buttonStyle(.bordered)
                                 .accessibilityIdentifier("review.request_changes")

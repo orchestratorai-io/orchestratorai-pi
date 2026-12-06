@@ -78,7 +78,10 @@ export async function attorneyGate(
   // fresh attorney decision for every turn, including after a resume.
   const checkpoint = db.transaction(() => {
     const existing = db.findGateCheckpoint(run.id, params.title, params.summary);
-    if (existing && existing.status !== "pending" && db.gateDecisionReusable(existing)) return existing;
+    if (existing && existing.status !== "pending" && db.gateDecisionReusable(existing)) {
+      db.recordGateDecisionDelivery(existing);
+      return existing;
+    }
 
     db.cancelGatesOrphanedByResume(run.id, params.title, params.summary);
     if (existing?.status === "pending") return existing;
@@ -103,9 +106,7 @@ export async function attorneyGate(
 
   const resolved = (current: CheckpointRow): GateResult => {
     const comment = current.decision_comment?.trim() || "(no comment)";
-    if (current.status === "approved" || current.status === "changes_requested") {
-      db.appendEvent({ runId: run.id, type: "gate_decided", summary: `Attorney ${current.status.replace("_", " ")} — ${params.title}`, detail: comment, payload: { checkpointId: checkpoint.id } });
-    }
+    db.recordGateDecisionDelivery(current);
     return {
       content: [{ type: "text", text: `DECISION: ${current.status}\nCOMMENT: ${comment}` }],
       details: { checkpointId: checkpoint.id, status: current.status },
@@ -118,7 +119,11 @@ export async function attorneyGate(
       // The agent is going away (Pi killed, run stopped) but the attorney has not decided.
       // Leave the checkpoint pending: a resumed gate step finds it and waits on the same row.
       // An explicit /orchestrator stop cancels pending checkpoints itself.
-      db.appendEvent({ runId: run.id, type: "gate_interrupted", summary: `Gate interrupted, still awaiting attorney — ${params.title}` });
+      db.transaction(() => {
+        if (db.getCheckpoint(checkpoint.id)?.status === "pending") {
+          db.appendEvent({ runId: run.id, type: "gate_interrupted", summary: `Gate interrupted, still awaiting attorney — ${params.title}`, payload: { checkpointId: checkpoint.id } });
+        }
+      });
       throw new Error("attorney_review interrupted");
     }
     const current = db.getCheckpoint(checkpoint.id);
@@ -126,18 +131,22 @@ export async function attorneyGate(
     if (Date.now() - startedAt > opts.maxWaitMs) {
       // Time out only this gate's checkpoint. Other agents in the run may be
       // waiting on their own approvals, and those stay pending and decidable.
-      const timedOut = db.timeOutCheckpointIfPending(checkpoint.id, "No attorney decision was recorded in time.");
+      const reason = "No attorney decision was recorded in time.";
+      const timedOut = db.transaction(() => {
+        if (!db.timeOutCheckpointIfPending(checkpoint.id, reason)) return false;
+        db.appendEvent({ runId: run.id, type: "gate_timed_out", summary: `Attorney gate timed out — ${params.title}`, payload: { checkpointId: checkpoint.id } });
+        return true;
+      });
       if (!timedOut) {
         // Stop, the attorney, or another waiter resolved it between the last
         // poll and our update. Return exactly that stored outcome; only the
-        // waiter whose update succeeded owns the timeout event below.
+        // waiter whose update succeeded owns the timeout event.
         const late = db.getCheckpoint(checkpoint.id);
         if (late && late.status !== "pending") return resolved(late);
         throw new Error("attorney_review checkpoint could not be resolved");
       }
-      db.appendEvent({ runId: run.id, type: "gate_timed_out", summary: `Attorney gate timed out — ${params.title}`, payload: { checkpointId: checkpoint.id } });
       return {
-        content: [{ type: "text", text: "DECISION: timed_out\nCOMMENT: No attorney decision was recorded in time." }],
+        content: [{ type: "text", text: `DECISION: timed_out\nCOMMENT: ${reason}` }],
         details: { checkpointId: checkpoint.id, status: "timed_out" },
       };
     }

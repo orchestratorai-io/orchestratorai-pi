@@ -327,3 +327,33 @@ test("the journal's run_completed goes through finishRun", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a failed checkpoint cancellation rolls back the stopped run's journal event", () => {
+  const dir = tempDir("journal-stop");
+  const db = new RunStore(dir);
+  const reader = new DatabaseSync(db.path);
+  const journal = new Journal(() => db, { async start() { return { runId: "x" }; } }, { pid: SELF_PID });
+  try {
+    db.createRun({ id: "run", workflow: "w", title: "t", params: {} });
+    db.markStarted("run", "pi-run");
+    db.createCheckpoint({ id: "g", runId: "run", kind: "gate", title: "Review this step" });
+    reader.exec(`CREATE TRIGGER reject_cancellation BEFORE UPDATE ON checkpoints
+      WHEN NEW.status = 'cancelled' BEGIN SELECT RAISE(ABORT, 'cancellation failed'); END;`);
+    const stop = { type: "run_completed", runId: "pi-run", status: "stopped" };
+    assert.throws(() => journal.onRunEvent(stop), /cancellation failed/);
+    assert.equal(db.getRun("run")?.status, "running");
+    assert.equal(db.getCheckpoint("g")?.status, "pending");
+    assert.deepEqual(reader.prepare("SELECT type FROM run_events WHERE run_id = ?").all("run"), []);
+
+    reader.exec("DROP TRIGGER reject_cancellation");
+    journal.onRunEvent(stop);
+    assert.equal(db.getRun("run")?.status, "stopped");
+    assert.equal(db.getCheckpoint("g")?.status, "cancelled");
+    assert.deepEqual(reader.prepare("SELECT type FROM run_events WHERE run_id = ?").all("run")
+      .map(event => event.type), ["run_completed"]);
+  } finally {
+    reader.close();
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

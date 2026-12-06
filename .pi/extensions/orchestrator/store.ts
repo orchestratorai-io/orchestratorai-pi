@@ -952,17 +952,38 @@ export class RunStore {
    * decision. Ordered by event seq, since the app writes decided_at in a
    * different timestamp format. */
   gateDecisionReusable(checkpoint: CheckpointRow): boolean {
-    const delivered = this.db
-      .prepare(
-        `SELECT MIN(seq) AS seq FROM run_events
-         WHERE run_id = ? AND type = 'gate_decided' AND payload_json LIKE ?`,
-      )
-      .get(checkpoint.run_id, `%${checkpoint.id}%`) as { seq: number | null } | undefined;
-    if (delivered?.seq == null) return true; // decided, but no step has received it yet
+    const delivered = this.gateDecisionDeliverySeq(checkpoint);
+    if (delivered === null) return true;
     const movedOn = this.db
       .prepare("SELECT 1 FROM run_events WHERE run_id = ? AND type IN ('node_completed', 'resume') AND seq > ? LIMIT 1")
-      .get(checkpoint.run_id, delivered.seq);
+      .get(checkpoint.run_id, delivered);
     return !movedOn;
+  }
+
+  private gateDecisionDeliverySeq(checkpoint: CheckpointRow): number | null {
+    const row = this.db
+      .prepare(
+        `SELECT MIN(seq) AS seq FROM run_events
+         WHERE run_id = ? AND type = 'gate_decided'
+           AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.checkpointId') END = ?`,
+      )
+      .get(checkpoint.run_id, checkpoint.id) as { seq: number | null };
+    return row.seq;
+  }
+
+  /** gate_decided marks delivery to Pi, including for decisions saved by older app versions. */
+  recordGateDecisionDelivery(checkpoint: CheckpointRow): void {
+    if (checkpoint.status !== "approved" && checkpoint.status !== "changes_requested") return;
+    this.transaction(() => {
+      if (this.gateDecisionDeliverySeq(checkpoint) !== null) return;
+      this.appendEvent({
+        runId: checkpoint.run_id,
+        type: "gate_decided",
+        summary: `Attorney ${checkpoint.status.replace("_", " ")} — ${checkpoint.title}`,
+        detail: checkpoint.decision_comment?.trim() || "(no comment)",
+        payload: { checkpointId: checkpoint.id },
+      });
+    });
   }
 
   /** Cancels gates with this title that were still waiting when the run was
@@ -1020,13 +1041,14 @@ export class RunStore {
     return Number(result.changes) > 0;
   }
 
-  cancelPendingCheckpoints(runId: string, reason: string): void {
+  cancelPendingCheckpoints(runId: string, reason: string): number {
     const at = nowIso();
-    this.db
+    const result = this.db
       .prepare(
         `UPDATE checkpoints SET status = 'cancelled', decision_comment = ?, decided_at = ?
          WHERE run_id = ? AND status = 'pending'`,
       )
       .run(reason, at, runId);
+    return Number(result.changes);
   }
 }

@@ -80,6 +80,58 @@ final class OverridesStopResumeTests: XCTestCase {
 
     // MARK: 8. Stop
 
+    func testCheckpointDecisionJournalFailureRollsBackAndAllowsRetry() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seedRun(store.path, id: "r", status: "running")
+        try seed(store.path, sql: """
+        INSERT INTO checkpoints (id, run_id, kind, title, status, requested_at) VALUES
+          ('gate', 'r', 'gate', 'Review this step', 'pending', '2026-11-23T18:00:00Z'),
+          ('final', 'r', 'final_review', 'Review the report', 'pending', '2026-11-23T18:00:00Z');
+        CREATE TRIGGER reject_decision BEFORE INSERT ON run_events
+          WHEN NEW.type = 'checkpoint_decided' BEGIN SELECT RAISE(ABORT, 'decision journal failed'); END;
+        """)
+        for id in ["gate", "final"] {
+            XCTAssertFalse(store.decide(checkpointId: id, status: "approved", comment: "Signed."))
+        }
+        XCTAssertEqual(store.checkpoints(runId: "r").map(\.status), ["pending", "pending"])
+        XCTAssertTrue(store.checkpoints(runId: "r").allSatisfy { $0.decidedAt == nil && $0.decisionComment == nil })
+        XCTAssertTrue(store.events(runId: "r").isEmpty)
+
+        try seed(store.path, sql: "DROP TRIGGER reject_decision")
+        XCTAssertTrue(store.decide(checkpointId: "gate", status: "approved", comment: "Signed."))
+        XCTAssertTrue(store.decide(checkpointId: "final", status: "changes_requested", comment: ""))
+        XCTAssertFalse(store.decide(checkpointId: "gate", status: "changes_requested", comment: "Duplicate"))
+        XCTAssertEqual(store.checkpoints(runId: "r").map(\.decisionComment), ["Signed.", ""])
+        XCTAssertEqual(try rows(store.path, """
+        SELECT json_extract(payload_json, '$.checkpointId') || '|' || json_extract(payload_json, '$.status')
+        FROM run_events WHERE run_id = 'r' AND type = 'checkpoint_decided' ORDER BY seq
+        """), ["gate|approved", "final|changes_requested"])
+    }
+
+    func testStopJournalFailureRollsBackRunAndCheckpointAndAllowsRetry() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seedRun(store.path, id: "r", status: "running")
+        try seed(store.path, sql: """
+        INSERT INTO checkpoints (id, run_id, kind, title, status, requested_at)
+        VALUES ('g', 'r', 'gate', 'Review this step', 'pending', '2026-11-23T18:00:00Z');
+        CREATE TRIGGER reject_interrupt BEFORE INSERT ON run_events
+          WHEN NEW.type = 'run_interrupted' BEGIN SELECT RAISE(ABORT, 'interrupt journal failed'); END;
+        """)
+        XCTAssertFalse(store.markStoppedByUser(runId: "r"))
+        XCTAssertEqual(store.run(id: "r")?.status, "running")
+        XCTAssertEqual(store.checkpoints(runId: "r").map(\.status), ["pending"])
+        XCTAssertTrue(store.events(runId: "r").isEmpty)
+
+        try seed(store.path, sql: "DROP TRIGGER reject_interrupt")
+        XCTAssertTrue(store.markStoppedByUser(runId: "r"))
+        XCTAssertTrue(store.markStoppedByUser(runId: "r"))
+        XCTAssertEqual(store.run(id: "r")?.status, "stopped")
+        XCTAssertEqual(store.checkpoints(runId: "r").map(\.status), ["cancelled"])
+        XCTAssertEqual(store.events(runId: "r").map(\.type), ["run_interrupted"])
+    }
+
     func testStopByUserStopsTheRunAndCancelsItsWaitingGatesOnly() throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }

@@ -281,7 +281,12 @@ export default function orchestrator(pi: any) {
             const row = db.getRun(runId);
             if (!row?.pi_run_id) throw new Error(`no live run '${runId}'`);
             await agents.stop(row.pi_run_id);
-            db.cancelPendingCheckpoints(row.id, "Stopped by the user.");
+            db.transaction(() => {
+              const reason = "Stopped by the user.";
+              if (db.cancelPendingCheckpoints(row.id, reason) > 0) {
+                db.appendEvent({ runId: row.id, type: "run_interrupted", summary: "Pending checkpoints cancelled", detail: reason });
+              }
+            });
             reply({ ok: true, op: "stop", runId });
             return;
           }

@@ -11,7 +11,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { RunRow, RunStore } from "./store.ts";
+import type { EventInsert, RunRow, RunStore } from "./store.ts";
 import { bindInventory, completeHandoff, hasPinnedInventory } from "./diligence-boundary.ts";
 import { readPinnedSources } from "./follow-up-sources.ts";
 
@@ -468,7 +468,7 @@ export class Journal {
     // completions again would file them under a wrong step number whenever an
     // earlier step has no `as`, and would turn an override into the stored value.
     const rebind = typeof label === "string" && label.startsWith("resume:");
-    db.appendEvent({
+    const entry: EventInsert = {
       runId: run.id,
       type: event.type,
       at: event.at,
@@ -481,19 +481,21 @@ export class Journal {
       detail: detail ?? (event.type === "node_session" ? event.sessionFile : undefined),
       value: event.type === "node_completed" ? event.value : undefined,
       stepIndex: event.type === "node_completed" && !rebind ? topLevelStepIndex(event.path, run.resume_offset, run.resume_rebinds ?? 0) : undefined,
-    });
+    };
 
     if (event.type === "run_completed") {
       const header = this.headers.get(event.runId ?? "");
       const status = (event.status ?? "failed") as "completed" | "failed" | "stopped";
       // The header is gone if this Pi never saw run_created; the row kept the run's `display`.
       const markdown = presentResult(event.value, header?.display ?? run.display ?? undefined);
-      // The finished mark and the final review (or the cancelled gates) land together.
-      db.finishRun(
-        run.id,
-        { status, error: event.error, resultMarkdown: markdown, resultJson: jsonText(event.value), agents: event.agents, at: event.at },
-        { checkpointId: randomUUID() },
-      );
+      db.transaction(() => {
+        db.appendEvent(entry);
+        db.finishRun(
+          run.id,
+          { status, error: event.error, resultMarkdown: markdown, resultJson: jsonText(event.value), agents: event.agents, at: event.at },
+          { checkpointId: randomUUID() },
+        );
+      });
       this.headers.delete(event.runId ?? "");
       forgetNodeNames(event.runId);
       if (event.runId) {
@@ -501,6 +503,8 @@ export class Journal {
         this.finishedPi.add(event.runId);
         if (this.finishedPi.size > 1000) this.finishedPi.delete(this.finishedPi.values().next().value!);
       }
+    } else {
+      db.appendEvent(entry);
     }
   }
 

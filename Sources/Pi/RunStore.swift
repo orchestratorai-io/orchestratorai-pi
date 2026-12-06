@@ -504,15 +504,28 @@ final class RunStore: @unchecked Sendable {
         }
     }
 
-    // MARK: Writes (attorney decisions only — the engine journal belongs to Pi)
+    // MARK: Checkpoint and run writes
 
     @discardableResult
     func decide(checkpointId: String, status: String, comment: String) -> Bool {
         let now = Self.timestamp()
-        return execute(
-            "UPDATE checkpoints SET status = ?, decision_comment = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
-            bind: [status, comment, now, checkpointId]
-        )
+        return writeTransaction {
+            guard execute(
+                "UPDATE checkpoints SET status = ?, decision_comment = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+                bind: [status, comment, now, checkpointId]
+            ), changes() > 0 else { return false }
+            // Pi records delivery separately, so a decision made while it is down
+            // is still available to the resumed step.
+            return execute(
+                """
+                INSERT INTO run_events (run_id, at, type, summary, detail, payload_json)
+                SELECT run_id, ?, 'checkpoint_decided', 'Attorney ' || replace(status, '_', ' ') || ' — ' || title,
+                       decision_comment, json_object('checkpointId', id, 'status', status)
+                FROM checkpoints WHERE id = ?
+                """,
+                bind: [now, checkpointId]
+            ) && changes() == 1
+        }
     }
 
     /// Opens a fresh final review of a completed run: "Reopen for review" after a
@@ -570,11 +583,7 @@ final class RunStore: @unchecked Sendable {
     /// the idempotent attorney_review tool picks the existing checkpoint back up.
     @discardableResult
     func markOrphaned(runId: String, message: String) -> Bool {
-        let now = Self.timestamp()
-        return execute(
-            "UPDATE runs SET status = 'stopped', error = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued','running')",
-            bind: [message, now, now, runId]
-        )
+        markInterrupted(runId: runId, message: message, cancelCheckpoints: false)
     }
 
     /// The attorney pressed Stop: the run is stopped and its waiting gates are
@@ -584,20 +593,31 @@ final class RunStore: @unchecked Sendable {
     /// gates pending on purpose so a resume picks them back up.)
     @discardableResult
     func markStoppedByUser(runId: String, message: String = "Stopped by the user.") -> Bool {
-        exec("BEGIN IMMEDIATE;")
-        let ok = markOrphaned(runId: runId, message: message)
-            && cancelPendingCheckpoints(runId: runId, reason: message)
-        exec(ok ? "COMMIT;" : "ROLLBACK;")
-        return ok
+        markInterrupted(runId: runId, message: message, cancelCheckpoints: true)
     }
 
-    @discardableResult
-    func cancelPendingCheckpoints(runId: String, reason: String) -> Bool {
+    private func markInterrupted(runId: String, message: String, cancelCheckpoints: Bool) -> Bool {
         let now = Self.timestamp()
-        return execute(
-            "UPDATE checkpoints SET status = 'cancelled', decision_comment = ?, decided_at = ? WHERE run_id = ? AND status = 'pending'",
-            bind: [reason, now, runId]
-        )
+        return writeTransaction {
+            guard execute(
+                "UPDATE runs SET status = 'stopped', error = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued','running')",
+                bind: [message, now, now, runId]
+            ) else { return false }
+            let runChanged = changes() > 0
+            var checkpointsChanged = false
+            if cancelCheckpoints {
+                guard execute(
+                    "UPDATE checkpoints SET status = 'cancelled', decision_comment = ?, decided_at = ? WHERE run_id = ? AND status = 'pending'",
+                    bind: [message, now, runId]
+                ) else { return false }
+                checkpointsChanged = changes() > 0
+            }
+            guard runChanged || checkpointsChanged else { return true }
+            return execute(
+                "INSERT INTO run_events (run_id, at, type, summary, detail) VALUES (?, ?, 'run_interrupted', ?, ?)",
+                bind: [runId, now, cancelCheckpoints ? "Run stopped by the user" : "Run interrupted", message]
+            ) && changes() == 1
+        }
     }
 
     // MARK: Attorney checklist
@@ -735,6 +755,13 @@ final class RunStore: @unchecked Sendable {
     @discardableResult
     private func exec(_ sql: String) -> Bool {
         sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
+    }
+
+    private func writeTransaction(_ writes: () -> Bool) -> Bool {
+        guard exec("BEGIN IMMEDIATE;") else { return false }
+        if writes(), exec("COMMIT;") { return true }
+        exec("ROLLBACK;")
+        return false
     }
 
     /// Rows changed by the last statement on this connection.
