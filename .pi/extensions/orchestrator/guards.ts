@@ -878,7 +878,7 @@ export function validateSpec(raw: unknown): GuardSpec {
     if (!GUARDS.includes((c as GuardCheck).guard)) throw new Error(`orchestrator-guards: unknown guard '${(c as GuardCheck).guard}'`);
     const recordSteps = (c as GuardCheck).record_steps;
     if (recordSteps !== undefined && (!Array.isArray(recordSteps) ||
-      !recordSteps.every((label) => typeof label === "string" && label.length > 0))) {
+      !recordSteps.every((label) => typeof label === "string" && /\P{White_Space}/u.test(label)))) {
       throw new Error("orchestrator-guards: record_steps must be a list of non-empty step labels");
     }
   }

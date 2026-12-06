@@ -727,7 +727,9 @@ struct WorkflowCustomization: Sendable {
                   runtimeGuards.contains(name) else { return nil }
             if let recordSteps = check["record_steps"] {
                 guard let labels = recordSteps as? [String],
-                      labels.allSatisfy({ !$0.isEmpty }) else { return nil }
+                      labels.allSatisfy({ label in
+                          label.unicodeScalars.contains { !$0.properties.isWhitespace }
+                      }) else { return nil }
             }
         }
         if let version = root["checklist_version"] {

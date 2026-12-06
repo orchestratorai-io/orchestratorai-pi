@@ -386,9 +386,24 @@ final class WorkflowCustomizationTests: XCTestCase {
             XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch).first?.detail,
                            "Dates, numbers, and quotations in the report are checked against the record.")
         }
-        let doc = "```orchestrator-guards\nchecks: [{ guard: citations, record_steps: [notes, 'review notes'] }]\n```"
+        let doc = "```orchestrator-guards\nchecks: [{ guard: citations, record_steps: [notes, ' review notes '] }]\n```"
         XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch).first?.detail,
-                       "Dates, numbers, and quotations in the report are checked against the notes step's output and the review notes step's output.")
+                       "Dates, numbers, and quotations in the report are checked against the notes step's output and the  review notes  step's output.")
+    }
+
+    func testReportChecksRejectWhitespaceOnlyRecordStepLabels() throws {
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample"))
+        for label in [" ", #"\t\n"#, #"\u00a0\u0085"#] {
+            let doc = """
+            ```orchestrator-guards
+            checks:
+              - { guard: severity }
+              - { guard: citations, record_steps: [notes, "\(label)"] }
+            ```
+            """
+            XCTAssertTrue(WorkflowCustomization.hasUnreadableGuards(doc: doc, launch: launch), label)
+            XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch), [], label)
+        }
     }
 
     func testBlankValuesReadAsEmptyInChangeSummary() {

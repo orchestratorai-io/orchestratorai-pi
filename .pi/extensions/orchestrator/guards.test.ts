@@ -98,9 +98,16 @@ test("report guard settings require record_steps to be a list of non-empty label
   }
 });
 
+test("report guard settings reject whitespace-only record_steps labels", () => {
+  for (const label of [" ", "\t\n", "\u00a0\u0085"]) {
+    const raw = YAML.parse(`checks: [{ guard: severity }, { guard: citations, record_steps: [notes, ${JSON.stringify(label)}] }]`);
+    assert.throws(() => validateSpec(raw), /record_steps must be a list of non-empty step labels/);
+  }
+});
+
 test("report guard settings preserve optional and explicit record_steps lists", () => {
   for (const [config, expected] of [
-    ["", undefined], [", record_steps: []", []], [", record_steps: [notes, 'review notes']", ["notes", "review notes"]],
+    ["", undefined], [", record_steps: []", []], [", record_steps: [notes, ' review notes ']", ["notes", " review notes "]],
   ] as const) {
     const raw = YAML.parse(`checks: [{ guard: citations${config} }]`);
     assert.deepEqual(validateSpec(raw).checks[0].record_steps, expected);
