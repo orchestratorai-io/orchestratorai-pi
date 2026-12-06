@@ -1376,8 +1376,10 @@ struct ContentView: View {
         let protectedFiles = ReportExport.protectedFiles(for: run, launch: activeWorkflow?.launch, project: projectDirectory)
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            if let problem = ReportExport.save(markdown, to: url, protecting: protectedFiles) {
-                runner.errorMessage = problem.rawValue
+            Task { @MainActor in
+                if let problem = await ReportExport.save(markdown, to: url, protecting: protectedFiles) {
+                    runner.errorMessage = problem.rawValue
+                }
             }
         }
     }

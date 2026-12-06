@@ -2,13 +2,13 @@ import Foundation
 import Darwin
 
 enum ReportExport {
-    enum Problem: String {
+    enum Problem: String, Sendable {
         case sourceFile = "The report cannot replace a source document or the living matter record. Choose a different filename."
         case destinationCheck = "Could not verify that the report destination is separate from the run’s source files. Choose a different filename."
         case writeFailed = "Could not save the report. Check the destination permissions or choose a different folder."
     }
 
-    struct FileIdentity: Equatable {
+    struct FileIdentity: Equatable, Sendable {
         let device: dev_t
         let inode: ino_t
     }
@@ -31,10 +31,25 @@ enum ReportExport {
         })
     }
 
+    // Keep the destination check and the write together for each export.
+    private static let queue = DispatchQueue(label: "report-export", qos: .userInitiated)
+
     static func save(
         _ markdown: String, to destination: URL, protecting sources: Set<URL>,
-        identity: (URL) throws -> FileIdentity? = fileIdentity,
-        write: (String, URL) throws -> Void = writeAtomically
+        identity: @escaping @Sendable (URL) throws -> FileIdentity? = fileIdentity,
+        write: @escaping @Sendable (String, URL) throws -> Void = writeAtomically
+    ) async -> Problem? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                let problem = saveToDisk(markdown, to: destination, protecting: sources, identity: identity, write: write)
+                continuation.resume(returning: problem)
+            }
+        }
+    }
+
+    private static func saveToDisk(
+        _ markdown: String, to destination: URL, protecting sources: Set<URL>,
+        identity: (URL) throws -> FileIdentity?, write: (String, URL) throws -> Void
     ) -> Problem? {
         if !sources.isEmpty {
             if sources.contains(where: { $0.standardizedFileURL.path == destination.standardizedFileURL.path }) {
