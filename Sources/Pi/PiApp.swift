@@ -26,6 +26,16 @@ enum SourcePreview: Equatable, Sendable {
     case unreadableFolder
     case unreadable
 
+    static func savedURL(for run: RunRecord, launch: WorkflowLaunchSpec?, project: URL) -> URL? {
+        if let source = run.sourceDocument, source.hasPrefix("/") {
+            return URL(fileURLWithPath: source)
+        }
+        // A saved run can have its input in the workflow parameters alone.
+        guard let launch, launch.inputKind != .none,
+              let source = run.params[launch.fileParam], !source.isEmpty else { return nil }
+        return source.hasPrefix("/") ? URL(fileURLWithPath: source) : project.appendingPathComponent(source)
+    }
+
     static func load(_ url: URL, maxEntries: Int = 200) async -> SourcePreview {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -496,11 +506,8 @@ struct ContentView: View {
         gateDecisionComment = ""
         selectedWorkflow = run.workflow
         runner.select(runId: run.id)
-        if let source = run.sourceDocument, source.hasPrefix("/") {
-            selectedFile = URL(fileURLWithPath: source)
-        } else {
-            selectedFile = nil
-        }
+        let launch = workflows.first(where: { $0.id == run.workflow })?.launch
+        selectedFile = SourcePreview.savedURL(for: run, launch: launch, project: projectDirectory)
         // The run's saved params over the defaults of its own workflow (not the one shown before).
         resetParams()
         // Show the run's own model, so Resume runs on it unless the attorney types another.

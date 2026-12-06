@@ -419,6 +419,30 @@ final class P3CleanupsTests: XCTestCase {
     // MARK: 23. Folder preview
 
     @MainActor
+    func testSavedSourcePreviewRestoresWorkspaceRelativeWorkflowInput() async throws {
+        let (store, project) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: project) }
+        let source = project.appendingPathComponent("Matter notes/Review draft.md")
+        try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "Draft for review".write(to: source, atomically: true, encoding: .utf8)
+        try seed(store.path, sql: """
+        INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+        VALUES ('saved', 'document-review', 'Draft', '{"document":"Matter notes/Review draft.md"}', 'completed',
+          '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        """)
+        let run = try XCTUnwrap(store.run(id: "saved"))
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: """
+        name: document-review
+        params:
+          - name: document
+        """))
+        let restored = try XCTUnwrap(SourcePreview.savedURL(for: run, launch: launch, project: project))
+        XCTAssertEqual(restored.path, source.path)
+        let preview = await SourcePreview.load(restored)
+        XCTAssertEqual(preview, .text("Draft for review"))
+    }
+
+    @MainActor
     func testFolderSourcePreviewListsTheFolder() async throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("pi-folder-\(UUID().uuidString)")
