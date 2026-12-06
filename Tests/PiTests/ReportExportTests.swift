@@ -77,9 +77,12 @@ final class ReportExportTests: XCTestCase {
         let firstSave = await ReportExport.save("First report", to: report, protecting: [source])
         XCTAssertNil(firstSave)
         XCTAssertEqual(try String(contentsOf: report, encoding: .utf8), "First report")
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: report.path)
         let revisedSave = await ReportExport.save("Revised report", to: report, protecting: [source])
         XCTAssertNil(revisedSave)
         XCTAssertEqual(try String(contentsOf: report, encoding: .utf8), "Revised report")
+        let attributes = try FileManager.default.attributesOfItem(atPath: report.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? NSNumber, 0o640)
         XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "Source")
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)), ["report.md", "source.md"])
     }
@@ -103,6 +106,44 @@ final class ReportExportTests: XCTestCase {
         XCTAssertNil(retriedSave)
         XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "Report")
         XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "Source")
+    }
+
+    func testFlushFailureKeepsTheExistingReportAndRemovesTheStagedFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let report = root.appendingPathComponent("report.md")
+        try "Existing report".write(to: report, atomically: true, encoding: .utf8)
+        let revision = "Revised report with résumé"
+
+        let problem = await ReportExport.save(revision, to: report, protecting: [], write: { markdown, destination in
+            try ReportExport.writeAtomically(markdown, to: destination, synchronize: { handle in
+                XCTAssertFalse(Thread.isMainThread)
+                XCTAssertEqual(try handle.offset(), UInt64(revision.utf8.count))
+                XCTAssertEqual(try String(contentsOf: report, encoding: .utf8), "Existing report")
+                throw POSIXError(.EIO)
+            })
+        })
+
+        XCTAssertEqual(problem, .writeFailed)
+        XCTAssertEqual(try String(contentsOf: report, encoding: .utf8), "Existing report")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["report.md"])
+    }
+
+    func testRenameFailureLeavesNoStagedReport() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let destination = root.appendingPathComponent("report.md", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+
+        let problem = await ReportExport.save("Report", to: destination, protecting: [])
+
+        XCTAssertEqual(problem, .writeFailed)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["report.md"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), [])
     }
 
     func testExportSessionRetainsTheReportAfterAFailedSaveAndCancelledRetry() async throws {
