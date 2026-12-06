@@ -281,6 +281,11 @@ final class PiRunner: ObservableObject {
     /// One Pi RPC process per launch; `/orchestrator <command> {json}` is the only thing sent.
     private func launchPi(command: String, request: [String: Any], runId: String, model: String) {
         guard let projectDirectory else { return }
+        // A launched process needs its own journal for a durable native Stop.
+        guard let launchStore = store else {
+            errorMessage = "Could not open the run journal. Restore access and reopen Pi before starting a workflow."
+            return
+        }
         let transport: (Process, Pipe, Pipe)
         do {
             transport = try makePiTransport(projectDirectory: projectDirectory, model: model)
@@ -297,8 +302,7 @@ final class PiRunner: ObservableObject {
         }
 
         activeRunId = runId
-        activeRunStore = store
-        let launchStore = store
+        activeRunStore = launchStore
         activeRunWentLive = false
         launchReplied = false
         selectedRunId = runId
@@ -322,16 +326,16 @@ final class PiRunner: ObservableObject {
                 guard self.process === process else { return }
                 self.outputPipe?.fileHandleForReading.readabilityHandler = nil
                 self.isRunning = false
-                if process.terminationStatus == PiEnvironment.runtimePreflightExit && launchStore?.path == self.store?.path {
+                if process.terminationStatus == PiEnvironment.runtimePreflightExit && launchStore.path == self.store?.path {
                     self.status = "Pi runtime unavailable"
                     self.errorMessage = PiEnvironment.runtimeSetupMessage + " Run .pi/runtime/pi --check for details."
                 }
-                if let activeRunId = self.activeRunId, let run = launchStore?.run(id: activeRunId), run.isLive {
+                if let activeRunId = self.activeRunId, let run = launchStore.run(id: activeRunId), run.isLive {
                     let reason = process.terminationStatus == 0
                         ? "Pi exited before the workflow finished."
                         : "Pi stopped (exit \(process.terminationStatus)). Check that Ollama is running and the model is available."
-                    launchStore?.markOrphaned(runId: activeRunId, message: reason)
-                    if self.store?.path == launchStore?.path { self.errorMessage = reason }
+                    launchStore.markOrphaned(runId: activeRunId, message: reason)
+                    if self.store?.path == launchStore.path { self.errorMessage = reason }
                 }
                 self.activeRunId = nil
                 self.activeRunStore = nil

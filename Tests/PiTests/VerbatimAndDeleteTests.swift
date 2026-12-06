@@ -302,6 +302,51 @@ final class VerbatimAndDeleteTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeStopCannotBeStrandedByLaunchingWithoutAStore() async throws {
+        let fm = FileManager.default
+        let project = fm.temporaryDirectory.appendingPathComponent("pi-missing-store-\(UUID().uuidString)")
+        let database = project.appendingPathComponent("data/orchestrator.sqlite")
+        try fm.createDirectory(at: database, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: project) }
+        let trust = project.appendingPathComponent("fixture-trust.json")
+        let canonical = project.standardizedFileURL.resolvingSymlinksInPath().path
+        try JSONSerialization.data(withJSONObject: [canonical: true]).write(to: trust)
+        try installLauncherStub("""
+            #!/bin/sh
+            IFS= read -r request || exit 1
+            printf '%s' "$request" > .fixture-request
+            """, in: project)
+
+        let runner = PiRunner(trustFile: trust)
+        runner.attach(projectDirectory: project)
+        XCTAssertTrue(runner.storeUnavailable)
+        let workflow = WorkflowDefinition(id: "contract-review", title: "Synthetic", icon: "", description: "", groupId: "", status: .ready, launch: nil)
+        let requestFile = project.appendingPathComponent(".fixture-request")
+        runner.start(workflow: workflow, params: [:], sourceDocument: "fixture.md", model: "fixture")
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertNil(runner.selectedRunId)
+        XCTAssertEqual(runner.status, "Ready")
+        XCTAssertTrue(runner.errorMessage?.contains("run journal") == true)
+        guard !runner.isRunning else { return }
+        XCTAssertFalse(fm.fileExists(atPath: requestFile.path))
+        XCTAssertTrue(runner.stop())
+
+        try fm.removeItem(at: database)
+        runner.attach(projectDirectory: project)
+        XCTAssertFalse(runner.storeUnavailable)
+        runner.start(workflow: workflow, params: [:], sourceDocument: "fixture.md", model: "fixture")
+        XCTAssertTrue(runner.isRunning)
+        XCTAssertNil(runner.errorMessage)
+        XCTAssertNotNil(runner.selectedRunId)
+        for _ in 0..<200 where runner.isRunning {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(runner.isRunning)
+        let request = try String(contentsOf: requestFile, encoding: .utf8)
+        XCTAssertTrue(request.contains("/orchestrator start "))
+    }
+
+    @MainActor
     func testNativeStopCommitsTheInterruptionAndEndsPi() async throws {
         try await checkNativeStop(rejectFirst: false)
     }
