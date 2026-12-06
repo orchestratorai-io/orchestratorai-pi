@@ -1318,12 +1318,11 @@ struct ContentView: View {
         let suffix = displayedReportRevision.map { "-v\($0.version)" } ?? ""
         panel.nameFieldStringValue = "\(run.title.replacingOccurrences(of: " — ", with: "-").replacingOccurrences(of: " ", with: "-"))-Report\(suffix).md"
         let markdown = reportMarkdown
+        let protectedFiles = ReportExport.protectedFiles(for: run, launch: activeWorkflow?.launch, project: projectDirectory)
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            do {
-                try markdown.write(to: url, atomically: true, encoding: .utf8)
-            } catch {
-                runner.errorMessage = "Could not save the report: \(error.localizedDescription)"
+            if let problem = ReportExport.save(markdown, to: url, protecting: protectedFiles) {
+                runner.errorMessage = problem.rawValue
             }
         }
     }

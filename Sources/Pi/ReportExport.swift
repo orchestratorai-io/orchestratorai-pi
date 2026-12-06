@@ -1,0 +1,74 @@
+import Foundation
+import Darwin
+
+enum ReportExport {
+    enum Problem: String {
+        case sourceFile = "The report cannot replace a source document or the living matter record. Choose a different filename."
+        case destinationCheck = "Could not verify that the report destination is separate from the run’s source files. Choose a different filename."
+        case writeFailed = "Could not save the report. Check the destination permissions or choose a different folder."
+    }
+
+    struct FileIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    static func protectedFiles(for run: RunRecord, launch: WorkflowLaunchSpec?, project: URL) -> Set<URL> {
+        var paths: Set<String> = []
+        // The native app stores an absolute source path here. Runs without a
+        // file input may store a title fragment in the same column.
+        if launch?.inputKind != LaunchInputKind.none, let source = run.sourceDocument, source.hasPrefix("/") {
+            paths.insert(source)
+        }
+        if let launch, launch.inputKind != .none, let source = run.params[launch.fileParam], !source.isEmpty {
+            paths.insert(source)
+        }
+        if run.workflow == "persistent-case-team", let record = run.params["matter_record"], !record.isEmpty {
+            paths.insert(record)
+        }
+        return Set(paths.map { path in
+            path.hasPrefix("/") ? URL(fileURLWithPath: path) : project.appendingPathComponent(path)
+        })
+    }
+
+    static func save(
+        _ markdown: String, to destination: URL, protecting sources: Set<URL>,
+        identity: (URL) throws -> FileIdentity? = fileIdentity,
+        write: (String, URL) throws -> Void = writeAtomically
+    ) -> Problem? {
+        if !sources.isEmpty {
+            if sources.contains(where: { $0.standardizedFileURL.path == destination.standardizedFileURL.path }) {
+                return .sourceFile
+            }
+            do {
+                if let existing = try identity(destination) {
+                    // Compare file identity so a second name for the same file
+                    // is treated the same as the original name.
+                    if try sources.contains(where: { try identity($0) == existing }) { return .sourceFile }
+                }
+            } catch {
+                return .destinationCheck
+            }
+        }
+
+        do {
+            try write(markdown, destination)
+            return nil
+        } catch {
+            return .writeFailed
+        }
+    }
+
+    private static func fileIdentity(_ url: URL) throws -> FileIdentity? {
+        var info = stat()
+        if stat(url.path, &info) == 0 {
+            return FileIdentity(device: info.st_dev, inode: info.st_ino)
+        }
+        if errno == ENOENT { return nil }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    private static func writeAtomically(_ markdown: String, to url: URL) throws {
+        try markdown.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
