@@ -151,12 +151,23 @@ test("formatClaimVerificationBrief orders sources deterministically and respects
 
   const bounded = formatClaimVerificationBrief([docAlpha, { name: "room/03-huge.md", text: "X".repeat(2000) }], { maxBytes: 900 });
   assert.ok(bounded);
-  assert.match(bounded, /room\/01-msa\.md/);
-  assert.match(bounded, /0 source\(s\) excerpted, 1 omitted/);
+  assert.ok(bounded.includes(docAlpha.text));
+  assert.match(bounded, /1 source\(s\) excerpted, 0 omitted/);
   assert.ok(Buffer.byteLength(bounded) <= 900);
-  const allOmitted = formatClaimVerificationBrief([{ name: "room/03-huge.md", text: "X".repeat(2000) }], { maxBytes: 900 });
+  const deepPath = "room/" + "archive/".repeat(40) + "agreement.md";
+  const allOmitted = formatClaimVerificationBrief([{ name: deepPath, text: "X".repeat(2000) }], { maxBytes: 900 });
   assert.match(allOmitted ?? "", /0 source\(s\) excerpted, 1 omitted/);
   assert.doesNotMatch(allOmitted ?? "", /--- SOURCE:/);
+});
+
+test("OCR excerpt edges preserve UTF-8 when the byte window crosses a character", () => {
+  const name = "ocr.txt";
+  const text = "📄".repeat(1024);
+  for (let maxBytes = 512; maxBytes < 520; maxBytes++) {
+    const brief = formatClaimVerificationBrief([{ name, text }], { maxBytes });
+    assert.ok(brief && Buffer.byteLength(brief) <= maxBytes);
+    assert.match(brief, /--- SOURCE: ocr\.txt ---\n(?:📄)+\n\[Source text omitted by byte budget\.\]\n(?:📄)+\n--- END SOURCE: ocr\.txt ---/u);
+  }
 });
 
 test("oversized verification sources contribute complete early and late UTF-8 lines", () => {

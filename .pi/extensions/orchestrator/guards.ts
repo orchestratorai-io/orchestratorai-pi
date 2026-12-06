@@ -24,7 +24,7 @@ type ReportGuardName = GuardName | "checklist-evidence";
 const RANK: Record<Decision, number> = { pass: 0, review: 1, block: 2 };
 const worst = (ds: Decision[]): Decision => ds.reduce<Decision>((a, d) => (RANK[d] > RANK[a] ? d : a), "pass");
 
-export interface Doc { name: string; text: string }
+export interface Doc { name: string; text: string; sha256?: string }
 export interface ItemResult { item: string; decision: Decision; reason: string; result?: RubricResult; error?: string }
 export interface GuardResult { guard: ReportGuardName; rubric: string; decision: Decision; reason: string; items: ItemResult[] }
 
