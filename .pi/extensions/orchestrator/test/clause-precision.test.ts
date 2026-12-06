@@ -197,6 +197,39 @@ test("a condition introduced by only if, when, or while limits the categorical r
   assert.deepEqual(validateReportGrounding(`${claim}.`, docsFor(independent)), []);
 });
 
+test("provided always that limits the categorical rule it qualifies", () => {
+  const rule = "the licensee has exclusive access to the calibration chamber";
+  const claim = `Section 24.6 states that ${rule}`;
+  const condition = "the ventilation system remains operational";
+  const docsFor = (text: string) => [{
+    name: "facility-licence.md", text: `## Section 24.6 — Chamber access\n${text}`,
+  }];
+  for (const source of [
+    `${rule}, provided always that ${condition}.`,
+    `Provided always that ${condition}, ${rule}.`,
+    `${rule}; provided always that ${condition}.`,
+    `${rule}.\n(a) Provided always that ${condition}.`,
+  ]) {
+    const docs = docsFor(source);
+    const problems = exceptions(`${claim}.`, docs);
+    assert.equal(problems.length, 1, source);
+    assert.match(problems[0].message, /Section 24\.6 in `facility-licence\.md`/);
+    assert.ok(validateReportGrounding(`${claim}.`, docs).some(({ message }) => message === problems[0].message));
+    for (const qualified of [
+      `${claim}, provided always that ${condition}.`,
+      `${claim} only while ${condition}.`,
+      `${claim}. Provided always that ${condition}.`,
+    ]) {
+      assert.deepEqual(issuesFor(qualified, docs), [], qualified);
+      assert.deepEqual(validateReportGrounding(qualified, docs), [], qualified);
+    }
+  }
+
+  const independent = docsFor(`${rule}; the custodian may run a pressure test, provided always that ${condition}.`);
+  assert.deepEqual(issuesFor(`${claim}.`, independent), []);
+  assert.deepEqual(validateReportGrounding(`${claim}.`, independent), []);
+});
+
 test("retains scoped exceptions and avoids borrowing qualifications from adjacent rules", () => {
   const doc = { name: "access-protocols.md", text: `## Section 55.31 — Access
 Access to the service tunnel is unconditional.
