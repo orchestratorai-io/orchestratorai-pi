@@ -441,6 +441,34 @@ final class P3CleanupsTests: XCTestCase {
         XCTAssertEqual(missing, .unreadable)
     }
 
+    @MainActor
+    func testFolderSourcePreviewDistinguishesReadFailureFromEmptyAndRecovers() async throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("pi-folder-\(UUID().uuidString)")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? fm.removeItem(at: folder)
+        }
+        let empty = await SourcePreview.load(folder)
+        XCTAssertEqual(empty, .folder(entries: [], more: 0))
+
+        let document = folder.appendingPathComponent("notes.md")
+        try "Notes".write(to: document, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o100], ofItemAtPath: folder.path)
+        guard (try? fm.contentsOfDirectory(atPath: folder.path)) == nil else {
+            throw XCTSkip("Current user can list folders without read permission")
+        }
+        let unavailable = await SourcePreview.load(folder)
+        if case .folder = unavailable {
+            XCTFail("An unavailable folder should show a preview error")
+        }
+
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        let recovered = await SourcePreview.load(folder)
+        XCTAssertEqual(recovered, .folder(entries: ["notes.md"], more: 0))
+    }
+
     // MARK: helpers
 
     private func makeStore() throws -> (RunStore, URL) {

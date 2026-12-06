@@ -23,6 +23,7 @@ enum SourcePreview: Equatable, Sendable {
     case text(String)
     /// A folder's visible entries, sorted, subfolders ending in "/"; `more` counts those not listed.
     case folder(entries: [String], more: Int)
+    case unreadableFolder
     case unreadable
 
     static func load(_ url: URL, maxEntries: Int = 200) async -> SourcePreview {
@@ -36,9 +37,9 @@ enum SourcePreview: Equatable, Sendable {
     private static func read(_ url: URL, maxEntries: Int) -> SourcePreview {
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            let urls = (try? FileManager.default.contentsOfDirectory(
+            guard let urls = try? FileManager.default.contentsOfDirectory(
                 at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-            )) ?? []
+            ) else { return .unreadableFolder }
             let names = urls.map { entry in
                 let folder = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
                 return entry.lastPathComponent + (folder ? "/" : "")
@@ -92,6 +93,10 @@ private struct SourcePreviewContent: View {
                 .frame(minHeight: 120, maxHeight: 300)
                 .background(Color(nsColor: .textBackgroundColor))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
+            case .unreadableFolder:
+                Text("This folder could not be listed. Check that it is accessible, then reopen the preview.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             case .unreadable:
                 Text("This file could not be previewed as UTF-8 text (binary/PDF previews are not shown). The workflow can still use the path if the runtime supports it.")
                     .font(.caption)
