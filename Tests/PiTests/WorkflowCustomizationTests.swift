@@ -21,6 +21,34 @@ final class WorkflowCustomizationTests: XCTestCase {
         project.appendingPathComponent(".pi/workflows/\(id).yaml")
     }
 
+    @MainActor
+    func testPrepareDraftReflectsSavedWorkflowsAndRecoversAfterMissingRecipe() async throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let draft = try await customizer.prepareDraft(editing: nil)
+        let saved = try customizer.save(draft)
+
+        let next = try await customizer.prepareDraft(editing: nil)
+        XCTAssertEqual(next.values.slug, "\(draft.values.slug)-2")
+        let revision = try await customizer.prepareDraft(editing: saved.id)
+        XCTAssertEqual(revision.previous, saved)
+
+        let recipeID = "contract-review"
+        let recipeURL = yaml(recipeID, in: project)
+        let recipe = try Data(contentsOf: recipeURL)
+        try FileManager.default.removeItem(at: recipeURL)
+        do {
+            _ = try await customizer.prepareDraft(editing: recipeID)
+            XCTFail("Preparing a copy requires the reviewed recipe")
+        } catch {
+            XCTAssertTrue(error is WorkflowCustomization.Problem)
+        }
+        try recipe.write(to: recipeURL)
+        let copy = try await customizer.prepareDraft(editing: recipeID)
+        XCTAssertEqual(copy.recipe.id, recipeID)
+        XCTAssertEqual(copy.values.slug, "contract-review-copy")
+    }
+
     func testOnlyReviewedTargetScopedWorkflowsCanBeDuplicated() throws {
         let eligible: Set<String> = [
             "adversarial-brief", "compliance-audit", "contract-review", "discovery-review",

@@ -5,7 +5,7 @@ import Yams
 
 /// The editor accepts launch metadata and literal defaults. Executable YAML is
 /// reconstructed from a reviewed recipe, including when checking a saved version.
-struct WorkflowCustomization {
+struct WorkflowCustomization: Sendable {
     static let prefix = "pi-custom-"
     static let group = "custom-workflows"
 
@@ -213,6 +213,19 @@ struct WorkflowCustomization {
     let projectDirectory: URL
 
     static func owns(_ id: String) -> Bool { id.lowercased().hasPrefix(prefix) }
+
+    func prepareDraft(editing id: String?) async throws -> sending Draft {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let draft = try id.map { try edit(id: $0) } ?? newDraft()
+                    continuation.resume(returning: draft)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
 
     func newDraft() throws -> Draft {
         try makeDraft(recipe: loadRecipe(Self.templateID), titleSuffix: "", slug: "document-intake")

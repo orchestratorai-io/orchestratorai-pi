@@ -147,7 +147,14 @@ struct ContentView: View {
     @State private var projectTrusted = false
     @State private var workflows: [WorkflowDefinition] = []
     @State private var customizationDraft: WorkflowCustomization.Draft?
+    @State private var customizationRequest: CustomizationRequest?
     @State private var copyPendingRemoval: WorkflowCustomization.RemovalTicket?
+
+    private struct CustomizationRequest: Equatable {
+        let id = UUID()
+        let workflowID: String?
+        let project: URL
+    }
 
     private var customizer: WorkflowCustomization { WorkflowCustomization(projectDirectory: projectDirectory) }
 
@@ -229,6 +236,19 @@ struct ContentView: View {
         .sheet(item: $customizationDraft) { draft in
             WorkflowCustomizerView(customizer: customizer, onSave: openSavedWorkflow, draft: draft)
         }
+        .task(id: customizationRequest) { [request = customizationRequest] in
+            guard !Task.isCancelled, let request, request.project == projectDirectory else { return }
+            let customizer = WorkflowCustomization(projectDirectory: request.project)
+            do {
+                let draft = try await customizer.prepareDraft(editing: request.workflowID)
+                guard !Task.isCancelled, customizationRequest == request, projectDirectory == request.project else { return }
+                customizationDraft = draft
+            } catch {
+                guard !Task.isCancelled, customizationRequest == request, projectDirectory == request.project else { return }
+                runner.errorMessage = error.localizedDescription
+            }
+            customizationRequest = nil
+        }
         .onAppear {
             reloadProject()
             if let firstReady = workflows.first(where: \.isReady) {
@@ -240,6 +260,9 @@ struct ContentView: View {
         .onChange(of: displayedRun?.id) { _, _ in selectedReportVersion = nil }
         .onChange(of: displayedFollowUpStage) { _, _ in selectedReportVersion = nil }
         .onChange(of: projectDirectory, initial: true) { _, project in
+            if let request = customizationRequest, request.project != project {
+                customizationRequest = nil
+            }
             followUpDrafts = [:]
             selectedReportVersion = nil
             Task {
@@ -327,11 +350,7 @@ struct ContentView: View {
     }
 
     private func openCustomizer(for workflow: WorkflowDefinition? = nil) {
-        do {
-            customizationDraft = try workflow.map { try customizer.edit(id: $0.id) } ?? customizer.newDraft()
-        } catch {
-            runner.errorMessage = error.localizedDescription
-        }
+        customizationRequest = CustomizationRequest(workflowID: workflow?.id, project: projectDirectory)
     }
 
     /// Pins the file the confirmation names, so only that file can be removed.
