@@ -51,6 +51,33 @@ final class OverridesStopResumeTests: XCTestCase {
         XCTAssertTrue(reverted[0].valueText.contains("original"))
     }
 
+    func testStepCardRendersLatestHistoricalValuesWithoutChangingTheJournal() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seedRun(store.path, id: "history", status: "stopped")
+        try seedRun(store.path, id: "other", status: "stopped")
+        try seed(store.path, sql: """
+        INSERT INTO run_events (run_id, at, type, label, summary, value_json, step_index) VALUES
+          ('history', '2026-11-23T18:00:00Z', 'node_completed', 'obsolete', '', 'true', 0),
+          ('history', '2026-11-23T18:00:01Z', 'node_completed', 'incomplete JSON', '', '{"notes":', 1),
+          ('history', '2026-11-23T18:00:02Z', 'node_completed', 'current', '', '"Recovered notes"', 0),
+          ('history', '2026-11-23T18:00:03Z', 'node_completed', 'scalar', '', 'null', 2),
+          ('history', '2026-11-23T18:00:04Z', 'node_completed', 'child', '', '"Child output"', NULL),
+          ('history', '2026-11-23T18:00:05Z', 'node_failed', 'failed attempt', '', '"Failed attempt"', 0),
+          ('other',   '2026-11-23T18:00:06Z', 'node_completed', 'other run', '', '"Other output"', 0);
+        """)
+        let historySQL = "SELECT label || '|' || value_json FROM run_events WHERE run_id = 'history' ORDER BY seq"
+        let history = try rows(store.path, historySQL)
+        XCTAssertEqual(history.count, 6)
+
+        let outputs = store.stepOutputs(runId: "history")
+        XCTAssertEqual(outputs.map(\.stepIndex), [0, 1, 2])
+        XCTAssertEqual(outputs.map(\.label), ["current", "incomplete JSON", "scalar"])
+        XCTAssertEqual(outputs.map(\.valueText), ["Recovered notes", #"{"notes":"#, "null"])
+        XCTAssertEqual(outputs.map(\.isOverridden), [false, false, false])
+        XCTAssertEqual(try rows(store.path, historySQL), history)
+    }
+
     // MARK: 8. Stop
 
     func testStopByUserStopsTheRunAndCancelsItsWaitingGatesOnly() throws {

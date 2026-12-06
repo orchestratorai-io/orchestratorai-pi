@@ -672,21 +672,27 @@ final class RunStore: @unchecked Sendable {
         }
         for (index, json) in saved { overrides[index] = json }
         return query(
-            "SELECT step_index, label, value_json FROM run_events WHERE run_id = ? AND type = 'node_completed' AND step_index IS NOT NULL ORDER BY seq",
+            """
+            SELECT step_index, label, value_json FROM run_events WHERE seq IN (
+                SELECT MAX(seq) FROM run_events
+                WHERE run_id = ? AND type = 'node_completed' AND step_index IS NOT NULL
+                GROUP BY step_index
+            ) ORDER BY step_index
+            """,
             bind: [runId]
         ) { stmt in
             let index = Int(sqlite3_column_int64(stmt, 0))
             let raw = overrides[index] ?? Self.text(stmt, 2) ?? ""
             return StepOutput(stepIndex: index, label: Self.text(stmt, 1) ?? "step \(index + 1)", valueText: Self.displayText(json: raw), isOverridden: overrides[index] != nil)
         }
-        .reduce(into: [Int: StepOutput]()) { $0[$1.stepIndex] = $1 }   // latest completion per step wins
-        .values.sorted { $0.stepIndex < $1.stepIndex }
     }
 
-    /// A stored JSON value as the step card shows it: strings as themselves, anything else as pretty JSON.
+    /// Decode strings and format containers, keeping scalar or malformed values as stored.
     static func displayText(json raw: String) -> String {
         guard let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: [.fragmentsAllowed]) else { return raw }
         if let str = obj as? String { return str }
+        // Foundation's JSON writer requires an object or array without fragment writing enabled.
+        guard obj is [String: Any] || obj is [Any] else { return raw }
         guard let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return raw }
         return String(data: pretty, encoding: .utf8) ?? raw
     }
