@@ -49,6 +49,7 @@ final class PiRunner: ObservableObject {
 
     private(set) var store: RunStore?
     private let trustFile: URL?
+    private let followUpTimeoutDuration: Duration
     private var projectDirectory: URL?
     private var storeOpenID: UUID?
     private let storeOpenQueue = DispatchQueue(label: "ai.orchestrator.pi.store-open", qos: .userInitiated)
@@ -75,8 +76,9 @@ final class PiRunner: ObservableObject {
     private var fallbackTimer: Timer?
     private var refreshCoalescer: DispatchWorkItem?
 
-    init(trustFile: URL? = nil) {
+    init(trustFile: URL? = nil, followUpTimeoutDuration: Duration = .seconds(150)) {
         self.trustFile = trustFile
+        self.followUpTimeoutDuration = followUpTimeoutDuration
     }
 
     var selectedRun: RunRecord? {
@@ -512,30 +514,43 @@ final class PiRunner: ObservableObject {
             data.append(0x0A)
             try process.run()
             try input.fileHandleForWriting.write(contentsOf: data)
-            followUpTimeout = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(150))
+            followUpTimeout = Task { @MainActor [weak self, followUpTimeoutDuration] in
+                try? await Task.sleep(for: followUpTimeoutDuration)
                 guard !Task.isCancelled, let self, self.followUpProcess === process, self.projectDirectory == projectDirectory else { return }
-                self.finishFollowUp(runId: run.id, requestID: requestID, stage: stage, error: "Pi did not confirm the result in time. Retry this request.")
+                self.finishFollowUp(
+                    runId: run.id, requestID: requestID, stage: stage,
+                    error: "Pi did not confirm the result in time. Retry this request.", timedOut: true
+                )
             }
         } catch {
             finishFollowUp(runId: run.id, requestID: requestID, stage: stage, error: "Could not send follow-up to Pi. \(error.localizedDescription)")
         }
     }
 
-    private func tearDownFollowUp() {
+    private func tearDownFollowUp(timedOut: Bool = false) {
         followUpTimeout?.cancel()
         followUpTimeout = nil
         followUpOutput?.fileHandleForReading.readabilityHandler = nil
-        if let followUpProcess, followUpProcess.isRunning { followUpProcess.terminate() }
+        if let followUpProcess, followUpProcess.isRunning {
+            if timedOut {
+                // At the hard deadline, the launcher or its workers may be stuck handling SIGTERM.
+                let pid = followUpProcess.processIdentifier
+                if ProcessTree.ownsGroup(pid: pid) { killpg(pid, SIGKILL) }
+                else { kill(pid, SIGKILL) }
+            } else {
+                followUpProcess.terminate()
+            }
+        }
         followUpProcess = nil
         followUpOutput = nil
         followUpRunId = nil
     }
 
     private func finishFollowUp(
-        runId: String, requestID: UUID, stage: String, version: Int? = nil, historical: Bool = false, error: String? = nil
+        runId: String, requestID: UUID, stage: String, version: Int? = nil, historical: Bool = false, error: String? = nil,
+        timedOut: Bool = false
     ) {
-        tearDownFollowUp()
+        tearDownFollowUp(timedOut: timedOut)
         followUpResults[runId] = FollowUpResult(
             requestID: requestID, stage: stage, historical: historical, version: version,
             error: error ?? (version == nil ? "Pi returned an incomplete follow-up reply. Retry this request." : nil)

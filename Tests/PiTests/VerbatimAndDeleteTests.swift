@@ -244,6 +244,61 @@ final class VerbatimAndDeleteTests: XCTestCase {
     }
 
     @MainActor
+    func testFollowUpTimeoutTerminatesDelegatedSubprocess() async throws {
+        let (store, project) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: project) }
+        try seed(store.path, sql: """
+            INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at, source_manifest_json)
+            VALUES ('run', 'contract-review', 'Synthetic review', '{}', 'completed',
+                    '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z', '{}');
+            """)
+        let trust = project.appendingPathComponent("fixture-trust.json")
+        let canonical = project.standardizedFileURL.resolvingSymlinksInPath().path
+        try JSONSerialization.data(withJSONObject: [canonical: true]).write(to: trust)
+        let pidFile = project.appendingPathComponent("subprocess.pid")
+        try installLauncherStub("""
+            #!/bin/sh
+            IFS= read -r request || exit 1
+            trap '' TERM
+            /bin/sh -c '
+                /bin/sleep 30 &
+                printf "%s %s" "$1" "$!" > subprocess.pid.tmp
+                /bin/mv subprocess.pid.tmp subprocess.pid
+                wait
+            ' delegate "$$" &
+            wait
+            """, in: project)
+
+        let runner = PiRunner(trustFile: trust, followUpTimeoutDuration: .seconds(1))
+        await runner.attach(projectDirectory: project)
+        let run = try XCTUnwrap(runner.selectedRun)
+        let requestID = UUID()
+        runner.followUp(run: run, project: project, stage: "completed", topics: "Fees",
+                        requestID: requestID, model: "fixture")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: pidFile.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let pids = try String(contentsOf: pidFile, encoding: .utf8).split(separator: " ").compactMap { Int32($0) }
+        let launcher = try XCTUnwrap(pids.first)
+        let subprocess = try XCTUnwrap(pids.dropFirst().first)
+        defer {
+            if ProcessTree.ownsGroup(pid: launcher) { killpg(launcher, SIGKILL) }
+            if kill(subprocess, 0) == 0 { kill(subprocess, SIGKILL) }
+        }
+        XCTAssertTrue(ProcessTree.ownsGroup(pid: launcher))
+        XCTAssertEqual(kill(subprocess, 0), 0, "The delegated subprocess must start before the timeout")
+
+        for _ in 0..<300 where runner.followUpRunId != nil || kill(launcher, 0) == 0 || kill(subprocess, 0) == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(runner.followUpRunId)
+        XCTAssertEqual(runner.followUpResults[run.id]?.requestID, requestID)
+        XCTAssertEqual(runner.followUpResults[run.id]?.error, "Pi did not confirm the result in time. Retry this request.")
+        XCTAssertNotEqual(kill(launcher, 0), 0, "The launcher survived the follow-up timeout")
+        XCTAssertNotEqual(kill(subprocess, 0), 0, "The delegated subprocess survived the follow-up timeout")
+    }
+
+    @MainActor
     func testDeletingDeselectedRunDiscardsItsPendingFollowUp() async throws {
         let (store, project) = try makeStore()
         defer { try? FileManager.default.removeItem(at: project) }
