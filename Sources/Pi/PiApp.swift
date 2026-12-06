@@ -126,7 +126,7 @@ struct ContentView: View {
                 }
             )
         } detail: {
-            if sidebarSelection == .inbox, runner.selectedRun == nil {
+            if sidebarSelection == .inbox, runner.selectedRun == nil, !runner.storeUnavailable {
                 inboxPlaceholder
             } else {
                 VStack(alignment: .leading, spacing: 0) {
@@ -418,10 +418,17 @@ struct ContentView: View {
 
     private var storeCard: some View {
         GroupBox {
-            Label("Could not open data/orchestrator.sqlite in \(projectDirectory.path)", systemImage: "externaldrive.badge.xmark")
-                .font(.callout)
-                .foregroundStyle(.red)
-                .padding(8)
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Could not open data/orchestrator.sqlite in \(projectDirectory.path)", systemImage: "externaldrive.badge.xmark")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                Button("Retry") {
+                    runner.retryOpeningStore()
+                    if !runner.storeUnavailable, let run = runner.selectedRun { openRun(run) }
+                }
+                .accessibilityIdentifier("journal.retry")
+            }
+            .padding(8)
         }
     }
 

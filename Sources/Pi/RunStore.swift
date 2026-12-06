@@ -250,6 +250,9 @@ final class RunStore: @unchecked Sendable {
         path = url.path
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            // SQLite can return a connection even when the open fails.
+            if let db { sqlite3_close(db) }
+            db = nil
             return nil
         }
         // Install the busy handler before WAL negotiation: journal_mode itself

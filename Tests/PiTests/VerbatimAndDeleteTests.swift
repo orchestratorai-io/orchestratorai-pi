@@ -450,7 +450,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertTrue(runner.stop())
 
         try fm.removeItem(at: database)
-        runner.attach(projectDirectory: project)
+        runner.retryOpeningStore()
         XCTAssertFalse(runner.storeUnavailable)
         runner.start(workflow: workflow, params: [:], sourceDocument: "fixture.md", model: "fixture")
         XCTAssertTrue(runner.isRunning)

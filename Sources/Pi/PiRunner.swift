@@ -137,6 +137,11 @@ final class PiRunner: ObservableObject {
         schedulePolling()
     }
 
+    func retryOpeningStore() {
+        guard storeUnavailable, let projectDirectory else { return }
+        attach(projectDirectory: projectDirectory)
+    }
+
     /// Re-reads the store off the main thread and publishes it. A run streaming text
     /// asks for this several times a second; at most one read is in flight and one
     /// more queued, so bursts collapse instead of piling up.
@@ -289,7 +294,7 @@ final class PiRunner: ObservableObject {
         guard let projectDirectory else { return }
         // A launched process needs its own journal for a durable native Stop.
         guard let launchStore = store else {
-            errorMessage = "Could not open the run journal. Restore access and reopen Pi before starting a workflow."
+            errorMessage = "Could not open the run journal. Restore access and use Retry in the journal card before starting a workflow."
             return
         }
         let transport: (Process, Pipe, Pipe)

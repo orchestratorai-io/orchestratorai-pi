@@ -92,6 +92,36 @@ final class P3CleanupsTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testJournalRetryAfterStartupLockOpensTheExistingRun() throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(store.path, sql: """
+        INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+        VALUES ('saved', 'contract-review', 'Saved run', '{}', 'completed', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        """)
+
+        var blocker: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(store.path, &blocker), SQLITE_OK)
+        defer { sqlite3_close(blocker) }
+        XCTAssertEqual(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        let files = [store.path, store.path + "-wal"].map { URL(fileURLWithPath: $0) }
+        let original = try files.map { try Data(contentsOf: $0) }
+
+        let runner = PiRunner()
+        runner.attach(projectDirectory: dir)
+        XCTAssertTrue(runner.storeUnavailable)
+        XCTAssertNil(runner.store)
+        XCTAssertTrue(runner.runs.isEmpty)
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, original)
+
+        XCTAssertEqual(sqlite3_exec(blocker, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        runner.retryOpeningStore()
+        XCTAssertFalse(runner.storeUnavailable)
+        XCTAssertEqual(runner.runs.map(\.id), ["saved"])
+        XCTAssertEqual(runner.selectedRun?.title, "Saved run")
+    }
+
     func testMigrationListMatchesStoreTs() throws {
         let storeTs = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
