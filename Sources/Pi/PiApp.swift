@@ -809,7 +809,8 @@ struct ContentView: View {
 
     private var gateCard: some View {
         Group {
-            if let run = displayedRun, case .awaitingGate(let gate) = runner.reviewState(for: run) {
+            if let run = displayedRun, case .awaitingGate(let gate) = runner.reviewState(for: run),
+               let selection = runner.journalSelection(for: run.id) {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
@@ -847,14 +848,14 @@ struct ContentView: View {
 
                         HStack {
                             Button("Approve and continue") {
-                                if runner.decide(checkpoint: gate, approved: true, comment: gateDecisionComment) {
+                                if runner.decideGate(selection, checkpoint: gate, approved: true, comment: gateDecisionComment) {
                                     gateDecisionComment = ""
                                 }
                             }
                             .buttonStyle(.borderedProminent)
                             .accessibilityIdentifier("gate.approve")
                             Button("Request changes and continue") {
-                                if runner.decide(checkpoint: gate, approved: false, comment: gateDecisionComment) {
+                                if runner.decideGate(selection, checkpoint: gate, approved: false, comment: gateDecisionComment) {
                                     gateDecisionComment = ""
                                 }
                             }
@@ -1035,7 +1036,7 @@ struct ContentView: View {
 
     private var attorneyReviewCard: some View {
         let items = attorneyReviewItems
-        let reviewSelection = displayedRun.flatMap { runner.finalReviewSelection(for: $0.id) }
+        let reviewSelection = displayedRun.flatMap { runner.journalSelection(for: $0.id) }
         // Ticks are saved in the store per run, so they survive opening another run or quitting.
         let reviewedIssueIDs = AttorneyReviewItem.reviewedIDs(items, saved: runner.reviewChecks)
         let reviewedCount = reviewedIssueIDs.count
@@ -1135,7 +1136,7 @@ struct ContentView: View {
 
         return Group {
             if let run = displayedRun, let state = displayedState,
-               let reviewSelection = runner.finalReviewSelection(for: run.id) {
+               let reviewSelection = runner.journalSelection(for: run.id) {
                 let pendingFinal = runner.checkpoints(for: run.id).last(where: { $0.kind == "final_review" && $0.isPending })
                 if let pendingFinal {
                     GroupBox {

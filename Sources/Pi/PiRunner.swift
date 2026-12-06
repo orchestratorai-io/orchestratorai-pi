@@ -626,38 +626,38 @@ final class PiRunner: ObservableObject {
 
     // MARK: Attorney decisions
 
-    func decide(checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
-        // A gate action can still hold the checkpoint from the previously selected run.
-        guard checkpoint.isGate, checkpoint.runId == selectedRunId else { return false }
-        return saveDecision(in: store, checkpoint: checkpoint, approved: approved, comment: comment)
+    func decideGate(_ selection: JournalSelection, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
+        guard checkpoint.isGate, checkpoint.runId == selection.runId,
+              let journal = selectedJournal(for: selection) else { return false }
+        return saveDecision(in: journal, checkpoint: checkpoint, approved: approved, comment: comment)
     }
 
-    struct FinalReviewSelection {
+    struct JournalSelection {
         fileprivate let runId: String
         fileprivate let journal: RunStore
     }
 
-    func finalReviewSelection(for runId: String) -> FinalReviewSelection? {
+    func journalSelection(for runId: String) -> JournalSelection? {
         guard runId == selectedRunId, let store else { return nil }
-        return FinalReviewSelection(runId: runId, journal: store)
+        return JournalSelection(runId: runId, journal: store)
     }
 
-    private func finalReviewJournal(for selection: FinalReviewSelection) -> RunStore? {
+    private func selectedJournal(for selection: JournalSelection) -> RunStore? {
         // An action belongs to the journal that rendered it, even if another
         // project has the same run ID. Returning to a run in this journal is valid.
         guard selection.runId == selectedRunId, store === selection.journal else { return nil }
         return selection.journal
     }
 
-    func decideFinalReview(_ selection: FinalReviewSelection, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
+    func decideFinalReview(_ selection: JournalSelection, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
         guard checkpoint.kind == "final_review", checkpoint.runId == selection.runId,
-              let journal = finalReviewJournal(for: selection) else { return false }
+              let journal = selectedJournal(for: selection) else { return false }
         return saveDecision(in: journal, checkpoint: checkpoint, approved: approved, comment: comment)
     }
 
-    private func saveDecision(in journal: RunStore?, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
+    private func saveDecision(in journal: RunStore, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
         let decision = Self.decision(approved: approved, comment: comment)
-        let saved = journal?.decide(checkpointId: checkpoint.id, status: decision.status, comment: decision.comment) == true
+        let saved = journal.decide(checkpointId: checkpoint.id, status: decision.status, comment: decision.comment)
         if !saved { errorMessage = "Could not save the attorney decision. If the checkpoint is still pending, try again." }
         refresh()
         return saved
@@ -672,8 +672,8 @@ final class PiRunner: ObservableObject {
     }
 
     /// The attorney ticked or unticked a checklist item; shown at once, saved in the store.
-    func setReviewed(_ selection: FinalReviewSelection, itemId: String, reviewed: Bool) {
-        guard let journal = finalReviewJournal(for: selection) else { return }
+    func setReviewed(_ selection: JournalSelection, itemId: String, reviewed: Bool) {
+        guard let journal = selectedJournal(for: selection) else { return }
         if journal.setReviewCheck(runId: selection.runId, itemId: itemId, checked: reviewed) {
             reviewChecks[itemId] = reviewed
         }
@@ -690,8 +690,8 @@ final class PiRunner: ObservableObject {
         refresh()
     }
 
-    func reopenReview(_ selection: FinalReviewSelection) {
-        guard let journal = finalReviewJournal(for: selection) else { return }
+    func reopenReview(_ selection: JournalSelection) {
+        guard let journal = selectedJournal(for: selection) else { return }
         journal.reopenFinalReview(runId: selection.runId)
         refresh()
     }

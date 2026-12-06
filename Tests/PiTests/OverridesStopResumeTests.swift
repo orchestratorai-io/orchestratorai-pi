@@ -101,11 +101,12 @@ final class OverridesStopResumeTests: XCTestCase {
         guard case .awaitingGate(let gate) = runner.reviewState(for: first) else {
             return XCTFail("Expected a pending gate for the first run")
         }
+        let selection = try XCTUnwrap(runner.journalSelection(for: first.id))
 
         runner.select(runId: "second")
-        XCTAssertFalse(runner.decide(checkpoint: gate, approved: true, comment: "Continue."))
+        XCTAssertFalse(runner.decideGate(selection, checkpoint: gate, approved: true, comment: "Continue."))
         runner.select(runId: nil)
-        XCTAssertFalse(runner.decide(checkpoint: gate, approved: false, comment: "Revise the draft."))
+        XCTAssertFalse(runner.decideGate(selection, checkpoint: gate, approved: false, comment: "Revise the draft."))
         XCTAssertEqual(store.checkpoints(runId: "first"), [gate])
         XCTAssertTrue(store.events(runId: "first").isEmpty)
         XCTAssertEqual(store.checkpoints(runId: "second").map(\.status), ["pending"])
@@ -114,10 +115,68 @@ final class OverridesStopResumeTests: XCTestCase {
 
         runner.select(runId: "first")
         let note = "Review the term.\nKeep the existing definition."
-        XCTAssertTrue(runner.decide(checkpoint: gate, approved: false, comment: note))
+        XCTAssertTrue(runner.decideGate(selection, checkpoint: gate, approved: false, comment: note))
         XCTAssertEqual(store.checkpoints(runId: "first").map(\.status), ["changes_requested"])
         XCTAssertEqual(store.checkpoints(runId: "first").first?.decisionComment, note)
         XCTAssertEqual(store.events(runId: "first").map(\.type), ["checkpoint_decided"])
+    }
+
+    @MainActor
+    func testGateDecisionFromPreviousProjectLeavesCurrentJournalAndErrorStateAlone() async throws {
+        let (firstStore, firstDir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: firstDir) }
+        let (secondStore, secondDir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: secondDir) }
+        let runId = "review"
+        let now = RunStore.timestamp()
+        for (store, gateId) in [(firstStore, "first-gate"), (secondStore, "second-gate")] {
+            try seedRun(store.path, id: runId, status: "running")
+            try seed(store.path, sql: """
+            UPDATE runs SET updated_at = '\(now)';
+            INSERT INTO checkpoints (id, run_id, kind, title, status, requested_at)
+            VALUES ('\(gateId)', '\(runId)', 'gate', 'Review the draft', 'pending', '\(now)');
+            """)
+        }
+
+        let runner = PiRunner()
+        let attachedFirst = await runner.attach(projectDirectory: firstDir)
+        XCTAssertTrue(attachedFirst)
+        let firstRun = try XCTUnwrap(runner.selectedRun)
+        guard case .awaitingGate(let firstGate) = runner.reviewState(for: firstRun) else {
+            return XCTFail("Expected a pending gate in the first journal")
+        }
+        let firstSelection = try XCTUnwrap(runner.journalSelection(for: firstRun.id))
+
+        let attachedSecond = await runner.attach(projectDirectory: secondDir)
+        XCTAssertTrue(attachedSecond)
+        let secondRun = try XCTUnwrap(runner.selectedRun)
+        guard case .awaitingGate(let secondGate) = runner.reviewState(for: secondRun) else {
+            return XCTFail("Expected a pending gate in the second journal")
+        }
+        let secondSelection = try XCTUnwrap(runner.journalSelection(for: secondRun.id))
+        XCTAssertFalse(runner.decideGate(firstSelection, checkpoint: firstGate, approved: true, comment: "Continue."))
+        XCTAssertFalse(runner.decideGate(firstSelection, checkpoint: firstGate, approved: false, comment: "Revise the draft."))
+        XCTAssertEqual(firstStore.checkpoints(runId: runId), [firstGate])
+        XCTAssertEqual(secondStore.checkpoints(runId: runId), [secondGate])
+        XCTAssertTrue(firstStore.events(runId: runId).isEmpty)
+        XCTAssertTrue(secondStore.events(runId: runId).isEmpty)
+        XCTAssertNil(runner.errorMessage)
+
+        XCTAssertTrue(runner.decideGate(secondSelection, checkpoint: secondGate, approved: true, comment: "Continue."))
+        XCTAssertEqual(secondStore.checkpoints(runId: runId).map(\.status), ["approved"])
+        XCTAssertEqual(secondStore.checkpoints(runId: runId).first?.decisionComment, "Continue.")
+        XCTAssertEqual(secondStore.events(runId: runId).map(\.type), ["checkpoint_decided"])
+
+        let reattachedFirst = await runner.attach(projectDirectory: firstDir)
+        XCTAssertTrue(reattachedFirst)
+        XCTAssertFalse(runner.decideGate(firstSelection, checkpoint: firstGate, approved: false, comment: "Revise the draft."))
+        XCTAssertEqual(firstStore.checkpoints(runId: runId), [firstGate])
+        XCTAssertNil(runner.errorMessage)
+        let reselected = try XCTUnwrap(runner.journalSelection(for: firstRun.id))
+        XCTAssertTrue(runner.decideGate(reselected, checkpoint: firstGate, approved: false, comment: "Revise the draft."))
+        XCTAssertEqual(firstStore.checkpoints(runId: runId).map(\.status), ["changes_requested"])
+        XCTAssertEqual(firstStore.checkpoints(runId: runId).first?.decisionComment, "Revise the draft.")
+        XCTAssertEqual(firstStore.events(runId: runId).map(\.type), ["checkpoint_decided"])
     }
 
     func testCheckpointDecisionJournalFailureRollsBackAndAllowsRetry() throws {
@@ -235,7 +294,7 @@ final class OverridesStopResumeTests: XCTestCase {
         let attached = await runner.attach(projectDirectory: dir)
         XCTAssertTrue(attached)
         runner.select(runId: "first")
-        let selection = try XCTUnwrap(runner.finalReviewSelection(for: "first"))
+        let selection = try XCTUnwrap(runner.journalSelection(for: "first"))
 
         runner.select(runId: "second")
         runner.reopenReview(selection)
@@ -291,11 +350,11 @@ final class OverridesStopResumeTests: XCTestCase {
         let runner = PiRunner()
         let attachedFirst = await runner.attach(projectDirectory: firstDir)
         XCTAssertTrue(attachedFirst)
-        let firstSelection = try XCTUnwrap(runner.finalReviewSelection(for: runId))
+        let firstSelection = try XCTUnwrap(runner.journalSelection(for: runId))
 
         let attachedSecond = await runner.attach(projectDirectory: secondDir)
         XCTAssertTrue(attachedSecond)
-        let secondSelection = try XCTUnwrap(runner.finalReviewSelection(for: runId))
+        let secondSelection = try XCTUnwrap(runner.journalSelection(for: runId))
         runner.reopenReview(firstSelection)
         runner.setReviewed(firstSelection, itemId: "issue", reviewed: true)
         XCTAssertFalse(runner.decideFinalReview(firstSelection, checkpoint: firstCheckpoint, approved: true, comment: "Approved."))
@@ -315,7 +374,7 @@ final class OverridesStopResumeTests: XCTestCase {
 
         let reattachedFirst = await runner.attach(projectDirectory: firstDir)
         XCTAssertTrue(reattachedFirst)
-        let reselected = try XCTUnwrap(runner.finalReviewSelection(for: runId))
+        let reselected = try XCTUnwrap(runner.journalSelection(for: runId))
         runner.setReviewed(reselected, itemId: "issue", reviewed: true)
         XCTAssertEqual(firstStore.reviewChecks(runId: runId), ["issue": true])
         XCTAssertTrue(runner.decideFinalReview(reselected, checkpoint: firstCheckpoint, approved: true, comment: "Approved."))
