@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
+import { userInfo } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openEvidence } from './evidence.mjs';
@@ -245,11 +246,11 @@ try {
     }
     assert.fail('Timed out waiting for ' + description);
   };
-  const rpc = async (op, params) => {
+  const rpc = async (op, params, ok = true) => {
     replies.delete(op);
     child.stdin.write(JSON.stringify({ type: 'prompt', id: randomUUID(), message: '/orchestrator ' + op + ' ' + JSON.stringify(params) }) + '\n');
     const reply = await until(op, () => replies.get(op));
-    assert.equal(reply.ok, true, JSON.stringify(reply));
+    assert.equal(reply.ok, ok, JSON.stringify(reply));
     return reply;
   };
 
@@ -258,12 +259,42 @@ try {
   db = new DatabaseSync(dbPath);
   db.exec('PRAGMA busy_timeout = 5000');
   const getRun = db.prepare('SELECT * FROM runs WHERE id = ?');
-  const gates = db.prepare("SELECT id, title FROM checkpoints WHERE run_id = ? AND kind = 'gate' AND status = 'pending'");
+  const gates = db.prepare("SELECT id, title, summary_markdown FROM checkpoints WHERE run_id = ? AND kind = 'gate' AND status = 'pending'");
   const approve = db.prepare("UPDATE checkpoints SET status = 'approved', decision_comment = ?, decided_at = ? WHERE id = ? AND status = 'pending'");
+  const reportRevisions = db.prepare('SELECT version, stage, markdown, pass_json FROM report_revisions WHERE run_id = ? ORDER BY version');
+  const storedRequest = db.prepare('SELECT stage, result_version, lease_until FROM follow_up_requests WHERE run_id = ? AND request_id = ?');
   for (const drift of [false, true]) {
     run = { id: randomUUID(), drift, turns: {} };
     await rpc('start', { runId: run.id, workflow: 'deal-memo', model,
       params: { target, parent_run_id: parentId, transaction: 'Synthetic acquisition' }, sourceDocument: target });
+    let gateRequest, gateRevisions, interruptedRequest;
+    if (!drift) {
+      const gate = await until('pending partner review gate', () => gates.get(run.id));
+      assert.equal(gate.title, gateTitle);
+      gateRequest = { runId: run.id, requestId: randomUUID(), stage: gate.id, topics };
+      const firstPass = await rpc('follow-up', gateRequest);
+      assert.equal(firstPass.version, 2);
+      assert.equal(firstPass.stage, gate.id);
+      assert.deepEqual(gates.get(run.id), gate);
+      gateRevisions = reportRevisions.all(run.id);
+      assert.equal(gateRevisions.length, 2);
+      assert.equal(gateRevisions[0].markdown, gate.summary_markdown);
+
+      // Model a reviewer process exiting after reserving another pass. The persisted lease
+      // remains unexpired when the attorney approves and the workflow finishes.
+      interruptedRequest = randomUUID();
+      const reviewer = new RunStore(project);
+      try {
+        const attempt = reviewer.reserveFollowUp(run.id, interruptedRequest, userInfo().username, topics, gate.id);
+        assert.ok(attempt.token);
+      } finally {
+        reviewer.close();
+      }
+      const blocked = await rpc('follow-up', { ...gateRequest, requestId: randomUUID() }, false);
+      assert.match(blocked.error, /already in progress/u);
+      assert.deepEqual(reportRevisions.all(run.id), gateRevisions);
+      assert.equal(approve.run('Approved without substantive revisions.', new Date().toISOString(), gate.id).changes, 1);
+    }
     const row = await until('terminal Deal Memo run', () => {
       const row = getRun.get(run.id);
       if (row && ['completed', 'failed', 'stopped'].includes(row.status)) return row;
@@ -292,13 +323,30 @@ try {
       assert.equal(handoff.inputSha256, hash(parentExport));
       assert.deepEqual(handoff.parent, { id: parentId, exportSha256: hash(parentExport), format: 'export' });
       assert.ok(guardCalls > 0, 'Expected the installed report guard to reach the scripted decision endpoint');
+      const interrupted = storedRequest.get(run.id, interruptedRequest);
+      assert.equal(interrupted.stage, gateRequest.stage);
+      assert.equal(interrupted.result_version, null);
+      assert.ok(interrupted.lease_until > Date.now(), 'The interrupted lease must still be active before final follow-up');
       const response = await rpc('follow-up', { runId: run.id, requestId: randomUUID(), stage: 'completed', topics });
-      assert.equal(response.version, 2);
-      const revisions = db.prepare('SELECT markdown, pass_json FROM report_revisions WHERE run_id = ? ORDER BY version').all(run.id);
-      assert.equal(revisions.length, 2);
-      assert.equal(revisions[0].markdown, row.result_markdown);
+      assert.equal(response.version, 4);
+      assert.equal(response.stage, 'completed');
+      const historical = await rpc('follow-up', gateRequest);
+      assert.equal(historical.version, 2);
+      assert.equal(historical.stage, gateRequest.stage);
+      assert.equal(historical.historical, true);
+      assert.deepEqual(storedRequest.get(run.id, interruptedRequest), interrupted);
+      const revisions = reportRevisions.all(run.id);
+      assert.equal(revisions.length, 4);
+      assert.deepEqual(revisions.slice(0, 2), gateRevisions);
+      assert.equal(revisions[2].stage, 'completed');
+      assert.equal(revisions[2].pass_json, null);
+      const [title, ...body] = row.result_markdown.split('\n');
+      assert.ok(revisions[2].markdown.startsWith(title + '\n'));
+      assert.ok(revisions[2].markdown.includes(body.join('\n').trim()));
+      assert.match(revisions[2].markdown, /Pass #1/u);
+      assert.match(revisions[3].markdown, /Pass #2/u);
       assert.equal(getRun.get(run.id).result_markdown, row.result_markdown);
-      const [clipped, complete] = JSON.parse(revisions[1].pass_json).findings;
+      const [clipped, complete] = JSON.parse(revisions[3].pass_json).findings;
       assert.equal(clipped.status, 'partial');
       assert.equal(clipped.severity, 'INFO');
       assert.deepEqual(clipped.verbatim_quotes, []);
@@ -308,11 +356,11 @@ try {
       assert.deepEqual(complete.verbatim_quotes.map(({ document, start, end, text }) => ({ document, start, end, text })), [
         { document: target, start, end: start + intact.length, text: intact },
       ]);
-      run.followUp = { version: response.version, clipped, complete };
+      run.followUp = { gateVersion: historical.version, version: response.version, interrupted, clipped, complete };
     }
     reportRuns.push(run);
   }
-  assert.equal(followUpCalls, 1);
+  assert.equal(followUpCalls, 2);
   await evidence.write(path.join(evidence.root, 'deal-memo-rpc.json'), JSON.stringify({
     revision, versions, model, guardCalls, followUpCalls, runs: reportRuns,
   }, null, 2) + '\n');

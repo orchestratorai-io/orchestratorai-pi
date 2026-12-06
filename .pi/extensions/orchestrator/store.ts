@@ -564,7 +564,10 @@ export class RunStore {
         throw new Error("Follow-up requires the current attorney review gate or a completed run.");
       }
 
-      if (this.db.prepare("SELECT 1 FROM follow_up_requests WHERE run_id = ? AND lease_until > ?").get(runId, Date.now())) {
+      // An attempt can only save to its own stage. A closed gate's lease may
+      // remain after the reviewing process is interrupted.
+      if (this.db.prepare("SELECT 1 FROM follow_up_requests WHERE run_id = ? AND stage = ? AND lease_until > ?")
+        .get(runId, scope.stage, Date.now())) {
         throw new Error("A follow-up is already in progress for this run. Retry shortly.");
       }
       const token = randomUUID();

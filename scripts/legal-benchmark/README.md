@@ -113,7 +113,10 @@ retry, a compound sentence with supported and unsupported market assertions, ori
 source delivery to the independent auditor, and the audit-to-verifier handoff. A second
 run changes the selected input during the audit turn and must fail there. Follow-Up
 must reject a quote clipped from a compound and retain the full quote from an overlapping
-passage. Both the chat and decision services are scripted on the same loopback port.
+passage. It also checks that an interrupted follow-up reservation blocks another request
+at the same gate and allows a new pass after the workflow completes. The earlier saved
+pass remains available as a historical revision. Both the chat and decision services
+are scripted on the same loopback port.
 
 ```sh
 scratch=$(mktemp -d)

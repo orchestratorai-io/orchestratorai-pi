@@ -870,6 +870,50 @@ test("concurrent requests are fenced across connections and a closed gate does n
   await assert.rejects(runFollowUp(other, request, fake(t)), /requires the current attorney review gate/);
 });
 
+test("an interrupted follow-up at a closed gate does not block the next review round", async (t) => {
+  const { db, root, sql, request, revisions } = fixture(t, { gate: true });
+  const ctx = fake(t);
+  await runFollowUp(db, request, ctx);
+  const firstRound = revisions();
+  const interrupted = { ...request, requestId: randomUUID() };
+  const sent = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const lateReply = assert.rejects(runFollowUp(db, interrupted, fake(t, async (_input, answers) => {
+    sent.resolve();
+    await proceed.promise;
+    return { answers };
+  })), /The run changed during follow-up/);
+  await sent.promise;
+
+  const other = new RunStore(root);
+  t.after(() => other.close());
+  try {
+    await assert.rejects(runFollowUp(other, { ...request, requestId: randomUUID() }, ctx), /already in progress/);
+    sql.exec("UPDATE checkpoints SET status = 'approved' WHERE id = 'gate'");
+    const nextGate = other.createCheckpoint({
+      id: "next-gate", runId: "run", kind: "gate", title: "Review revised draft", summaryMarkdown: "Revised draft for review.",
+    });
+    assert.deepEqual(await runFollowUp(other, { ...request, requestId: randomUUID(), stage: nextGate.id }, ctx),
+      { version: 3, stage: nextGate.id, historical: false });
+    assert.deepEqual(other.getCheckpoint(nextGate.id), nextGate);
+  } finally {
+    proceed.resolve();
+    await lateReply;
+  }
+
+  assert.equal(revisions().length, 3);
+  assert.deepEqual(revisions().slice(0, 2), firstRound);
+  assert.match(revisions()[2].markdown, /Revised draft for review/);
+  assert.match(revisions()[2].markdown, /Pass #2/);
+  assert.deepEqual(await runFollowUp(other, request, ctx), { version: 2, stage: "gate", historical: true });
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM run_events WHERE type = 'partner_follow_up'").get()?.n, 2);
+  const abandoned = sql.prepare("SELECT stage, result_version, lease_until FROM follow_up_requests WHERE request_id = ?")
+    .get(interrupted.requestId);
+  assert.equal(abandoned?.stage, "gate");
+  assert.equal(abandoned?.result_version, null);
+  assert.equal(abandoned?.lease_until, 0);
+});
+
 test("an expired attempt cannot consume or release a subsequent reservation", async (t) => {
   const { db, root, sql, request, revisions } = fixture(t);
   let proceed!: () => void;
