@@ -112,9 +112,8 @@ function verifyOnDiskContainment(file: string, matterRoot: string): boolean {
     const realFile = fs.realpathSync.native(file);
     const realRoot = fs.realpathSync.native(matterRoot);
     return isWithinRoot(realFile, realRoot);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    return code === "ENOENT";
+  } catch {
+    return false;
   }
 }
 
@@ -125,7 +124,7 @@ function verifyOnDiskContainment(file: string, matterRoot: string): boolean {
  *    `./room/01-doc.md`, `../external-room/01-doc.md`, or `/path/to/external-room/01-doc.md`).
  * 2. Safe unprefixed relative paths inside the pinned matter root (e.g. `01-doc.md` or
  *    `sub/01-doc.md`), only when strictly relative without traversal segments, staying within
- *    the pinned matter root (with on-disk symlink/realpath containment checks when present), and
+ *    the pinned matter root (verified on disk), and
  *    uniquely matching exactly one pinned readable source (ambiguous names fail closed).
  */
 export function resolvePinnedSourcePath(

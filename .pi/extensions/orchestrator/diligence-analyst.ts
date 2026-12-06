@@ -292,7 +292,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
         if (source.state !== "searched") throw new Error("No verified readable source is available.");
         const resolved = resolvePinnedSourcePath(event.input.path, ctx.cwd, project, [source], roots);
         if (resolved !== file) {
-          throw new Error(`Read only the requested pinned source "${source.document}" (${file}).`);
+          throw new Error(`Read only the requested pinned source ${JSON.stringify(source.document)}.`);
         }
         if (!validReadRange(event.input)) throw new Error("Use a positive integer offset and limit when paging.");
         event.input.path = file;
