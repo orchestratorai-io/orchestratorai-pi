@@ -30,6 +30,15 @@ endpoint and its bearer token together in `.env` or export both before launching
 A connection setting in the launch environment takes precedence for the pair. In a terminal,
 export the settings before you run `pi`.
 
+For a new workspace, copy `.env.example` to `.env.draft`. For an update, start with a copy of
+your existing `.env` instead. Edit `.env.draft` and save it from the workspace root:
+
+```sh
+node scripts/save-local-settings.mjs .env.draft
+```
+
+The command replaces `.env` after the full draft has been written. Both files are gitignored.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `DECISION_BASE_URL` | none (required) | The endpoint. Locally it is `http://127.0.0.1:11434`. From another machine on your private network it is `http://<ollama-host>:11434`. If it is not set, `jev_check` returns an error, never a decision. |
