@@ -152,6 +152,46 @@ final class WorkflowsAndModelsTests: XCTestCase {
         }
     }
 
+    func testInvalidLaunchInputKindIsUnavailableUntilCorrected() throws {
+        let dir = try project([
+            "due-diligence.yaml": workflowYAML(name: "due-diligence", launch: """
+                ```orchestrator-launch
+                file: { kind: foler, param: document }
+                ```
+                """),
+            "contract-review.yaml": workflowYAML(name: "contract-review", launch: """
+                ```orchestrator-launch
+                file: { kind: [file], param: document }
+                ```
+                """),
+            "deal-memo.yaml": workflowYAML(name: "deal-memo", launch: """
+                ```orchestrator-launch
+                file: { label: report, param: document }
+                ```
+                """),
+        ])
+        let catalog = LegalWorkflowCatalog.workflows(projectDirectory: dir)
+        for id in ["due-diligence", "contract-review"] {
+            let entry = try XCTUnwrap(catalog.first { $0.id == id })
+            XCTAssertNil(entry.launch, id)
+            XCTAssertFalse(entry.isReady, id)
+        }
+        let defaultEntry = try XCTUnwrap(catalog.first { $0.id == "deal-memo" })
+        XCTAssertTrue(defaultEntry.isReady)
+        XCTAssertEqual(defaultEntry.launch?.inputKind, .file)
+
+        let corrected = workflowYAML(name: "due-diligence", launch: """
+            ```orchestrator-launch
+            file: { kind: folder, param: document }
+            ```
+            """)
+        try corrected.write(to: dir.appendingPathComponent(".pi/workflows/due-diligence.yaml"),
+                            atomically: true, encoding: .utf8)
+        let reloaded = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: "due-diligence", projectDirectory: dir))
+        XCTAssertTrue(reloaded.isReady)
+        XCTAssertEqual(reloaded.launch?.inputKind, .folder)
+    }
+
     func testEveryShippedWorkflowStillLoadsAsReady() throws {
         // The stricter launch-block parsing must not take any shipped workflow off the list.
         let catalog = LegalWorkflowCatalog.workflows(projectDirectory: repoRoot)

@@ -108,7 +108,10 @@ struct WorkflowLaunchSpec: Hashable {
         if let icon = launch["icon"] as? String { spec.icon = icon }
         if let group = launch["group"] as? String { spec.groupId = group }
         if let file = launch["file"] as? [String: Any] {
-            if let kind = (file["kind"] as? String).flatMap(LaunchInputKind.init(rawValue:)) { spec.inputKind = kind }
+            if let rawKind = file["kind"] {
+                guard let name = rawKind as? String, let kind = LaunchInputKind(rawValue: name) else { return nil }
+                spec.inputKind = kind
+            }
             if let label = file["label"] as? String { spec.fileLabel = label }
             if let param = file["param"] as? String { spec.fileParam = param }
         } else if let none = launch["file"] as? String, none == "none" {
