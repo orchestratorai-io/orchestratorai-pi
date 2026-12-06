@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { RunStore } from "../store.ts";
 import { HEARTBEAT_STALE_MS, Journal, LEGACY_STALE_MS, stillRunningReason, type AgentsApi } from "../journal.ts";
 
@@ -77,6 +78,84 @@ function stoppedRun(db: RunStore, ownerPid: number | undefined) {
 function allRuns(db: RunStore): Array<{ id: string; workflow: string; title: string }> {
   return (db as any).db.prepare("SELECT id, workflow, title FROM runs ORDER BY created_at").all();
 }
+
+test("stop leaves the run and gate intact when SQLite rejects the interruption event", async () => {
+  const { db, journal, cleanup } = setup();
+  const reader = new DatabaseSync(db.path);
+  try {
+    const { piRunId } = await journal.start(db, { runId: "review", workflow: "contract-review" }, undefined);
+    const gate = db.createCheckpoint({ id: "gate", runId: "review", kind: "gate", title: "Review this step" });
+    const events = reader.prepare("SELECT type FROM run_events WHERE run_id = ? ORDER BY seq");
+    const before = events.all("review");
+    reader.exec(`CREATE TRIGGER reject_interruption BEFORE INSERT ON run_events
+      WHEN NEW.type = 'run_interrupted' BEGIN SELECT RAISE(ABORT, 'interruption failed'); END;`);
+    const stopEngine = async (id: string) => {
+      assert.equal(id, piRunId);
+      journal.onRunEvent({ type: "run_completed", runId: id, status: "stopped" });
+    };
+    await assert.rejects(journal.stop(db, { runId: "review" }, async () => {
+      assert.fail("Stop reached the engine before SQLite committed");
+    }), /interruption failed/);
+    assert.equal(db.getRun("review")?.status, "running");
+    assert.deepEqual(db.getCheckpoint("gate"), gate);
+    assert.deepEqual(events.all("review"), before);
+
+    reader.exec("DROP TRIGGER reject_interruption");
+    // The app can mark the row stopped while its engine is still running.
+    db.markFinished("review", { status: "stopped" });
+    assert.deepEqual(await journal.stop(db, { runId: "review" }, stopEngine), { ok: true, op: "stop", runId: "review" });
+    assert.equal(db.getCheckpoint("gate")?.status, "cancelled");
+    assert.deepEqual(events.all("review").slice(-2).map(event => event.type), ["run_interrupted", "run_completed"]);
+  } finally {
+    reader.close();
+    cleanup();
+  }
+});
+
+test("stop commits the checkpoint and journal event before the engine can report completion", async () => {
+  const { db, journal, cleanup } = setup();
+  const reader = new DatabaseSync(db.path);
+  try {
+    const { piRunId } = await journal.start(db, { runId: "review", workflow: "contract-review" }, undefined);
+    db.createCheckpoint({ id: "gate", runId: "review", kind: "gate", title: "Review this step" });
+    const checkpoint = reader.prepare("SELECT status, decision_comment FROM checkpoints WHERE id = ?");
+    const events = reader.prepare("SELECT type, detail FROM run_events WHERE run_id = ? ORDER BY seq");
+    const reply = await journal.stop(db, { runId: "review" }, async id => {
+      assert.equal(id, piRunId);
+      assert.deepEqual({ ...checkpoint.get("gate") }, { status: "cancelled", decision_comment: "Stopped by the user." });
+      assert.deepEqual({ ...events.all("review").at(-1) }, { type: "run_interrupted", detail: "Stopped by the user." });
+      journal.onRunEvent({ type: "run_completed", runId: id, status: "stopped" });
+    });
+    assert.deepEqual(reply, { ok: true, op: "stop", runId: "review" });
+    assert.equal(db.getRun("review")?.status, "stopped");
+    assert.deepEqual(events.all("review").slice(-2).map(event => event.type), ["run_interrupted", "run_completed"]);
+    assert.equal(checkpoint.get("gate")?.decision_comment, "Stopped by the user.");
+  } finally {
+    reader.close();
+    cleanup();
+  }
+});
+
+test("stop preserves checkpoints belonging to another Pi or a completed run", async () => {
+  const { db, journal, cleanup } = setup();
+  const reader = new DatabaseSync(db.path);
+  try {
+    const foreign = db.createRun({ id: "foreign", workflow: "review", title: "Review", params: {} });
+    db.markStarted(foreign.id, "another-pi-run", OTHER_PID);
+    const gate = db.createCheckpoint({ id: "foreign-gate", runId: foreign.id, kind: "gate", title: "Review this step" });
+    const { piRunId } = await journal.start(db, { runId: "review", workflow: "contract-review" }, undefined);
+    journal.onRunEvent({ type: "run_completed", runId: piRunId, status: "completed", value: "Report" });
+    const stopEngine = async () => assert.fail("Stop reached the engine for a run that is not live here");
+    await assert.rejects(journal.stop(db, { runId: foreign.id }, stopEngine), /no live run/);
+    await assert.rejects(journal.stop(db, { runId: "review" }, stopEngine), /no live run/);
+    assert.deepEqual(db.getCheckpoint(gate.id), gate);
+    const reviews = reader.prepare("SELECT kind, status FROM checkpoints WHERE run_id = ?").all("review");
+    assert.deepEqual(reviews.map(row => [row.kind, row.status]), [["final_review", "pending"]]);
+  } finally {
+    reader.close();
+    cleanup();
+  }
+});
 
 // ---- 1. Resume creates junk runs
 

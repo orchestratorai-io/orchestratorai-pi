@@ -1,5 +1,5 @@
 /**
- * The run journal and the start/resume commands, kept apart from index.ts so
+ * The run journal and the start/resume/stop commands, kept apart from index.ts so
  * they can be tested without Pi (see test/journal.test.ts). index.ts wires
  * them to Pi's event bus and the `/orchestrator` command.
  *
@@ -506,6 +506,26 @@ export class Journal {
     } else {
       db.appendEvent(entry);
     }
+  }
+
+  async stop(db: RunStore, input: Record<string, unknown>, stopEngine: (piRunId: string) => Promise<unknown>): Promise<Reply> {
+    const runId = typeof input.runId === "string" ? input.runId : "";
+    const piRunId = db.transaction(() => {
+      const row = db.getRun(runId);
+      // The app can mark a row stopped while this Pi still drives the engine run.
+      if (!row?.pi_run_id || row.status === "completed" || row.status === "failed"
+        || this.piToLocal.get(row.pi_run_id) !== runId) {
+        throw new Error(`no live run '${runId}'`);
+      }
+      const reason = "Stopped by the user.";
+      if (db.cancelPendingCheckpoints(runId, reason) > 0) {
+        db.appendEvent({ runId, type: "run_interrupted", summary: "Pending checkpoints cancelled", detail: reason });
+      }
+      return row.pi_run_id;
+    });
+    // The abort can immediately produce a terminal event. Commit the user interruption first.
+    await stopEngine(piRunId);
+    return { ok: true, op: "stop", runId };
   }
 
   async start(db: RunStore, input: Record<string, unknown>, fallbackModel: string | undefined): Promise<Reply> {
