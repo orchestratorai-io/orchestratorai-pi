@@ -116,13 +116,19 @@ enum LegalWorkflowCatalog {
             let launch = WorkflowLaunchSpec.load(from: yamlURL).flatMap {
                 WorkflowCustomization.owns($0.workflowName) ? nil : $0
             }
+            let status: WorkflowInstallStatus
+            if launch != nil {
+                status = .ready
+            } else {
+                status = FileManager.default.fileExists(atPath: yamlURL.path) ? .launchBlocked : .comingSoon
+            }
             return WorkflowDefinition(
                 id: launch?.workflowName ?? entry.id,
                 title: launch?.title ?? entry.title,
                 icon: launch?.icon ?? entry.icon,
                 description: launch.map { $0.description.isEmpty ? entry.description : $0.description } ?? entry.description,
                 groupId: launch.flatMap { $0.groupId.isEmpty ? nil : $0.groupId } ?? entry.groupId,
-                status: launch == nil ? .comingSoon : .ready,
+                status: status,
                 launch: launch,
                 customization: launch.map { customizer.duplicationAvailability(id: $0.workflowName) } ?? .hidden
             )

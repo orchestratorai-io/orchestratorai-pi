@@ -133,6 +133,39 @@ final class WorkflowsAndModelsTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(catalog.first { $0.id == "kb-query" }).isReady)
     }
 
+    func testTruncatedWorkflowBodiesCannotAdvertiseReady() throws {
+        let metadata = """
+            name: contract-review
+            description: Review the document.
+            doc: |-
+              ```orchestrator-launch
+              group: document-management
+              ```
+
+            """
+        let dir = try project([
+            "contract-review.yaml": metadata,
+            "local-review.yaml": metadata.replacingOccurrences(of: "contract-review", with: "local-review") + "flow:\n",
+        ])
+        let file = dir.appendingPathComponent(".pi/workflows/contract-review.yaml")
+        for truncatedBody in ["", "flow:\n", "flow: {}\n", "profile: reviewer\n", "task:\n"] {
+            try (metadata + truncatedBody).write(to: file, atomically: true, encoding: .utf8)
+            let catalog = LegalWorkflowCatalog.workflows(projectDirectory: dir)
+            let entry = try XCTUnwrap(catalog.first { $0.id == "contract-review" })
+            XCTAssertEqual(entry.status, .launchBlocked, truncatedBody)
+            XCTAssertNil(entry.launch, truncatedBody)
+            XCTAssertFalse(entry.isReady, truncatedBody)
+            XCTAssertNil(catalog.first { $0.id == "local-review" })
+            XCTAssertEqual(catalog.first { $0.id == "due-diligence" }?.status, .comingSoon)
+        }
+
+        for body in ["flow: { kind: agent, task: Review }\n", "profile: reviewer\ntask: Review\n", "task: Review\n"] {
+            try (metadata + body).write(to: file, atomically: true, encoding: .utf8)
+            let repaired = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: "contract-review", projectDirectory: dir))
+            XCTAssertTrue(repaired.isReady, body)
+        }
+    }
+
     func testRequiredFieldsAreCheckedForFileAndFolderWorkflowsToo() throws {
         let params = "  - { name: document }\n  - { name: matter, required: true }\n"
         for kind in ["file", "folder"] {

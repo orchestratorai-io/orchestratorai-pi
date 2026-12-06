@@ -52,13 +52,27 @@ struct WorkflowLaunchSpec: Hashable {
     static let fenceName = "orchestrator-launch"
 
     static func load(from yamlURL: URL) -> WorkflowLaunchSpec? {
-        guard let text = try? String(contentsOf: yamlURL, encoding: .utf8) else { return nil }
-        return parse(yaml: text)
+        guard let text = try? String(contentsOf: yamlURL, encoding: .utf8),
+              let root = try? Yams.load(yaml: text) as? [String: Any] else { return nil }
+
+        // A file can end after its launch metadata and still parse as YAML.
+        // Require the start of an executable workflow before offering it in the catalog.
+        if let flow = root["flow"] {
+            guard let node = flow as? [String: Any],
+                  let kind = node["kind"] as? String, !kind.isEmpty else { return nil }
+        } else {
+            guard let task = root["task"] as? String, !task.isEmpty else { return nil }
+        }
+        return parse(root: root)
     }
 
     static func parse(yaml: String) -> WorkflowLaunchSpec? {
-        guard let root = try? Yams.load(yaml: yaml) as? [String: Any],
-              let name = root["name"] as? String else { return nil }
+        guard let root = try? Yams.load(yaml: yaml) as? [String: Any] else { return nil }
+        return parse(root: root)
+    }
+
+    private static func parse(root: [String: Any]) -> WorkflowLaunchSpec? {
+        guard let name = root["name"] as? String else { return nil }
 
         var defaults: [String: String] = [:]
         var required: Set<String> = []

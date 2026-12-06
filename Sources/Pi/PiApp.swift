@@ -694,7 +694,7 @@ struct ContentView: View {
                     } else if let launch = workflow.launch {
                         launchControls(workflow: workflow, launch: launch)
                     } else {
-                        notInstalled(workflow: workflow)
+                        unavailableWorkflow(workflow: workflow)
                     }
                 } else if let run = displayedRun {
                     Label("Workflow \u{201C}\(run.workflow)\u{201D}", systemImage: "doc.text")
@@ -865,13 +865,21 @@ struct ContentView: View {
         .accessibilityIdentifier("customizer.unverified")
     }
 
-    private func notInstalled(workflow: WorkflowDefinition) -> some View {
+    private func unavailableWorkflow(workflow: WorkflowDefinition) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Not installed yet", systemImage: "hourglass")
-                .font(.subheadline.weight(.semibold))
-            Text("No `.pi/workflows/\(workflow.id).yaml` in this project. Add the workflow YAML with an `orchestrator-launch` block in its `doc:` and it appears here with its own launch UI — no app change needed.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            if workflow.status == .launchBlocked {
+                Label("Workflow could not be loaded", systemImage: "exclamationmark.circle")
+                    .font(.subheadline.weight(.semibold))
+                Text("Check `.pi/workflows/\(workflow.id).yaml` or restore a complete copy, then reopen Pi.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                Label("Not installed yet", systemImage: "hourglass")
+                    .font(.subheadline.weight(.semibold))
+                Text("No `.pi/workflows/\(workflow.id).yaml` in this project. Add the workflow YAML with an `orchestrator-launch` block in its `doc:` and it appears here with its own launch UI — no app change needed.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             Button {
                 // Intentionally disabled — do not fake a run.
             } label: {
