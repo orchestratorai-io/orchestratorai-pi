@@ -418,7 +418,8 @@ final class P3CleanupsTests: XCTestCase {
 
     // MARK: 23. Folder preview
 
-    func testFolderSourcePreviewListsTheFolder() throws {
+    @MainActor
+    func testFolderSourcePreviewListsTheFolder() async throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("pi-folder-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: dir) }
@@ -426,11 +427,18 @@ final class P3CleanupsTests: XCTestCase {
         for name in ["b.md", "a.pdf", "doc10.md", "doc2.md", ".DS_Store"] {
             try Data("x".utf8).write(to: dir.appendingPathComponent(name))
         }
-        XCTAssertEqual(SourcePreview.load(dir), .folder(entries: ["a.pdf", "b.md", "doc2.md", "doc10.md", "exhibits/"], more: 0))
-        XCTAssertEqual(SourcePreview.load(dir, maxEntries: 2), .folder(entries: ["a.pdf", "b.md"], more: 3))
-        XCTAssertEqual(SourcePreview.load(dir.appendingPathComponent("b.md")), .text("x"))
-        try Data([0xFF, 0xFE, 0x00, 0xD8]).write(to: dir.appendingPathComponent("bin.dat"))
-        XCTAssertEqual(SourcePreview.load(dir.appendingPathComponent("bin.dat")), .unreadable)
+        let folder = await SourcePreview.load(dir)
+        XCTAssertEqual(folder, .folder(entries: ["a.pdf", "b.md", "doc2.md", "doc10.md", "exhibits/"], more: 0))
+        let limited = await SourcePreview.load(dir, maxEntries: 2)
+        XCTAssertEqual(limited, .folder(entries: ["a.pdf", "b.md"], more: 3))
+        let text = await SourcePreview.load(dir.appendingPathComponent("b.md"))
+        XCTAssertEqual(text, .text("x"))
+        let binaryURL = dir.appendingPathComponent("bin.dat")
+        try Data([0xFF, 0xFE, 0x00, 0xD8]).write(to: binaryURL)
+        let binary = await SourcePreview.load(binaryURL)
+        XCTAssertEqual(binary, .unreadable)
+        let missing = await SourcePreview.load(dir.appendingPathComponent("missing.md"))
+        XCTAssertEqual(missing, .unreadable)
     }
 
     // MARK: helpers

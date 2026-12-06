@@ -19,13 +19,21 @@ struct AttorneyReviewItem: Identifiable, Hashable {
 }
 
 /// What the launch card's source box shows for the chosen file or folder.
-enum SourcePreview: Equatable {
+enum SourcePreview: Equatable, Sendable {
     case text(String)
     /// A folder's visible entries, sorted, subfolders ending in "/"; `more` counts those not listed.
     case folder(entries: [String], more: Int)
     case unreadable
 
-    static func load(_ url: URL, maxEntries: Int = 200) -> SourcePreview {
+    static func load(_ url: URL, maxEntries: Int = 200) async -> SourcePreview {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: read(url, maxEntries: maxEntries))
+            }
+        }
+    }
+
+    private static func read(_ url: URL, maxEntries: Int) -> SourcePreview {
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
             let urls = (try? FileManager.default.contentsOfDirectory(
@@ -40,6 +48,63 @@ enum SourcePreview: Equatable {
         }
         if let text = try? String(contentsOf: url, encoding: .utf8) { return .text(text) }
         return .unreadable
+    }
+}
+
+private struct SourcePreviewContent: View {
+    let url: URL
+    @State private var preview: SourcePreview?
+
+    var body: some View {
+        Group {
+            switch preview {
+            case .text(let source):
+                ScrollView {
+                    Text(source)
+                        .font(.system(.body, design: .serif))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+                .frame(minHeight: 120, maxHeight: 300)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            case .folder(let entries, let more):
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if entries.isEmpty {
+                            Text("This folder is empty.")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(entries, id: \.self) { name in
+                            Label(name, systemImage: name.hasSuffix("/") ? "folder" : "doc")
+                        }
+                        if more > 0 {
+                            Text("… and \(more) more")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                }
+                .frame(minHeight: 120, maxHeight: 300)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            case .unreadable:
+                Text("This file could not be previewed as UTF-8 text (binary/PDF previews are not shown). The workflow can still use the path if the runtime supports it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case nil:
+                ProgressView("Loading preview…")
+            }
+        }
+        .task {
+            let result = await SourcePreview.load(url)
+            guard !Task.isCancelled else { return }
+            preview = result
+        }
     }
 }
 
@@ -67,6 +132,7 @@ struct ContentView: View {
     @State private var model = ContentView.defaultModel
     @State private var selectedWorkflow = "contract-review"
     @State private var showingActivity = false
+    @State private var showingSourcePreview = false
     @State private var reviewDecisionComment = ""
     @State private var gateDecisionComment = ""
     @State private var followUpDrafts: [String: PartnerFollowUpDraft] = [:]
@@ -1276,48 +1342,16 @@ struct ContentView: View {
 
     private var sourceDocumentBox: some View {
         GroupBox {
-            DisclosureGroup {
-                switch selectedFile.map({ SourcePreview.load($0) }) {
-                case .text(let source):
-                    ScrollView {
-                        Text(source)
-                            .font(.system(.body, design: .serif))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
+            DisclosureGroup(isExpanded: $showingSourcePreview) {
+                if showingSourcePreview {
+                    if let selectedFile {
+                        SourcePreviewContent(url: selectedFile)
+                            .id(selectedFile)
+                    } else {
+                        Text("Choose a readable text or Markdown \(activeWorkflow?.fileLabel ?? "document") to preview it here.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .frame(minHeight: 120, maxHeight: 300)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                case .folder(let entries, let more):
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 3) {
-                            if entries.isEmpty {
-                                Text("This folder is empty.")
-                                    .foregroundStyle(.secondary)
-                            }
-                            ForEach(entries, id: \.self) { name in
-                                Label(name, systemImage: name.hasSuffix("/") ? "folder" : "doc")
-                            }
-                            if more > 0 {
-                                Text("… and \(more) more")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .font(.callout)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
-                    }
-                    .frame(minHeight: 120, maxHeight: 300)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                case .unreadable, nil:
-                    Text(selectedFile == nil
-                         ? "Choose a readable text or Markdown \(activeWorkflow?.fileLabel ?? "document") to preview it here."
-                         : "This file could not be previewed as UTF-8 text (binary/PDF previews are not shown). The workflow can still use the path if the runtime supports it.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             } label: {
                 let isFolder = activeWorkflow?.launch?.inputKind == .folder
