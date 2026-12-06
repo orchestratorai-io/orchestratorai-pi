@@ -1035,6 +1035,7 @@ struct ContentView: View {
 
     private var attorneyReviewCard: some View {
         let items = attorneyReviewItems
+        let reviewSelection = displayedRun.flatMap { runner.finalReviewSelection(for: $0.id) }
         // Ticks are saved in the store per run, so they survive opening another run or quitting.
         let reviewedIssueIDs = AttorneyReviewItem.reviewedIDs(items, saved: runner.reviewChecks)
         let reviewedCount = reviewedIssueIDs.count
@@ -1083,8 +1084,8 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(items) { item in
                             Button {
-                                if let run = displayedRun {
-                                    runner.setReviewed(runId: run.id, itemId: item.id, reviewed: !reviewedIssueIDs.contains(item.id))
+                                if let reviewSelection {
+                                    runner.setReviewed(reviewSelection, itemId: item.id, reviewed: !reviewedIssueIDs.contains(item.id))
                                 }
                             } label: {
                                 HStack(alignment: .top, spacing: 8) {
@@ -1133,7 +1134,8 @@ struct ContentView: View {
         let copy = activeWorkflow?.launch?.review ?? LaunchReviewCopy()
 
         return Group {
-            if let run = displayedRun, let state = displayedState {
+            if let run = displayedRun, let state = displayedState,
+               let reviewSelection = runner.finalReviewSelection(for: run.id) {
                 let pendingFinal = runner.checkpoints(for: run.id).last(where: { $0.kind == "final_review" && $0.isPending })
                 if let pendingFinal {
                     GroupBox {
@@ -1182,7 +1184,7 @@ struct ContentView: View {
 
                             HStack {
                                 Button("Approve review") {
-                                    if runner.decide(checkpoint: pendingFinal, approved: true, comment: reviewDecisionComment) {
+                                    if runner.decideFinalReview(reviewSelection, checkpoint: pendingFinal, approved: true, comment: reviewDecisionComment) {
                                         reviewDecisionComment = ""
                                     }
                                 }
@@ -1190,7 +1192,7 @@ struct ContentView: View {
                                 .accessibilityIdentifier("review.approve")
 
                                 Button("Request changes") {
-                                    if runner.decide(checkpoint: pendingFinal, approved: false, comment: reviewDecisionComment) {
+                                    if runner.decideFinalReview(reviewSelection, checkpoint: pendingFinal, approved: false, comment: reviewDecisionComment) {
                                         reviewDecisionComment = ""
                                     }
                                 }
@@ -1218,7 +1220,7 @@ struct ContentView: View {
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                             Button("Start final review") {
-                                runner.reopenReview(runId: run.id)
+                                runner.reopenReview(reviewSelection)
                             }
                             .buttonStyle(.borderedProminent)
                             .accessibilityIdentifier("review.start")
@@ -1250,7 +1252,7 @@ struct ContentView: View {
                                 }
                             }
                             Button("Reopen for review") {
-                                runner.reopenReview(runId: run.id)
+                                runner.reopenReview(reviewSelection)
                             }
                             .buttonStyle(.bordered)
                             .accessibilityIdentifier("review.reopen")

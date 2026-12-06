@@ -628,9 +628,36 @@ final class PiRunner: ObservableObject {
 
     func decide(checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
         // A gate action can still hold the checkpoint from the previously selected run.
-        if checkpoint.isGate, checkpoint.runId != selectedRunId { return false }
+        guard checkpoint.isGate, checkpoint.runId == selectedRunId else { return false }
+        return saveDecision(in: store, checkpoint: checkpoint, approved: approved, comment: comment)
+    }
+
+    struct FinalReviewSelection {
+        fileprivate let runId: String
+        fileprivate let journal: RunStore
+    }
+
+    func finalReviewSelection(for runId: String) -> FinalReviewSelection? {
+        guard runId == selectedRunId, let store else { return nil }
+        return FinalReviewSelection(runId: runId, journal: store)
+    }
+
+    private func finalReviewJournal(for selection: FinalReviewSelection) -> RunStore? {
+        // An action belongs to the journal that rendered it, even if another
+        // project has the same run ID. Returning to a run in this journal is valid.
+        guard selection.runId == selectedRunId, store === selection.journal else { return nil }
+        return selection.journal
+    }
+
+    func decideFinalReview(_ selection: FinalReviewSelection, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
+        guard checkpoint.kind == "final_review", checkpoint.runId == selection.runId,
+              let journal = finalReviewJournal(for: selection) else { return false }
+        return saveDecision(in: journal, checkpoint: checkpoint, approved: approved, comment: comment)
+    }
+
+    private func saveDecision(in journal: RunStore?, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
         let decision = Self.decision(approved: approved, comment: comment)
-        let saved = store?.decide(checkpointId: checkpoint.id, status: decision.status, comment: decision.comment) == true
+        let saved = journal?.decide(checkpointId: checkpoint.id, status: decision.status, comment: decision.comment) == true
         if !saved { errorMessage = "Could not save the attorney decision. If the checkpoint is still pending, try again." }
         refresh()
         return saved
@@ -645,9 +672,11 @@ final class PiRunner: ObservableObject {
     }
 
     /// The attorney ticked or unticked a checklist item; shown at once, saved in the store.
-    func setReviewed(runId: String, itemId: String, reviewed: Bool) {
-        if runId == selectedRunId { reviewChecks[itemId] = reviewed }
-        store?.setReviewCheck(runId: runId, itemId: itemId, checked: reviewed)
+    func setReviewed(_ selection: FinalReviewSelection, itemId: String, reviewed: Bool) {
+        guard let journal = finalReviewJournal(for: selection) else { return }
+        if journal.setReviewCheck(runId: selection.runId, itemId: itemId, checked: reviewed) {
+            reviewChecks[itemId] = reviewed
+        }
         refresh()
     }
 
@@ -661,8 +690,9 @@ final class PiRunner: ObservableObject {
         refresh()
     }
 
-    func reopenReview(runId: String) {
-        store?.reopenFinalReview(runId: runId)
+    func reopenReview(_ selection: FinalReviewSelection) {
+        guard let journal = finalReviewJournal(for: selection) else { return }
+        journal.reopenFinalReview(runId: selection.runId)
         refresh()
     }
 

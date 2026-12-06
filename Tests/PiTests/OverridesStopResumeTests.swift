@@ -225,6 +225,104 @@ final class OverridesStopResumeTests: XCTestCase {
 
     // MARK: 11. Completed run with no final review
 
+    @MainActor
+    func testFinalReviewActionsFollowRunSelectionAndAllowReselection() async throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seedRun(store.path, id: "first", status: "completed", result: "# First report")
+        try seedRun(store.path, id: "second", status: "completed", result: "# Second report")
+        let runner = PiRunner()
+        let attached = await runner.attach(projectDirectory: dir)
+        XCTAssertTrue(attached)
+        runner.select(runId: "first")
+        let selection = try XCTUnwrap(runner.finalReviewSelection(for: "first"))
+
+        runner.select(runId: "second")
+        runner.reopenReview(selection)
+        runner.setReviewed(selection, itemId: "issue", reviewed: true)
+        XCTAssertTrue(store.checkpoints(runId: "first").isEmpty)
+        XCTAssertTrue(store.reviewChecks(runId: "first").isEmpty)
+
+        runner.select(runId: "first")
+        runner.reopenReview(selection)
+        runner.setReviewed(selection, itemId: "issue", reviewed: true)
+        let checkpoint = try XCTUnwrap(store.checkpoints(runId: "first").first)
+        XCTAssertEqual(checkpoint.summaryMarkdown, "# First report")
+        XCTAssertEqual(store.reviewChecks(runId: "first"), ["issue": true])
+
+        runner.select(runId: "second")
+        XCTAssertFalse(runner.decideFinalReview(selection, checkpoint: checkpoint, approved: true, comment: "Approved."))
+        runner.select(runId: nil)
+        XCTAssertFalse(runner.decideFinalReview(selection, checkpoint: checkpoint, approved: false, comment: "Revise."))
+        XCTAssertEqual(store.checkpoints(runId: "first"), [checkpoint])
+        XCTAssertTrue(store.events(runId: "first").isEmpty)
+        XCTAssertNil(runner.errorMessage)
+
+        runner.select(runId: "first")
+        let note = "Review the term.\nKeep the existing definition."
+        XCTAssertTrue(runner.decideFinalReview(selection, checkpoint: checkpoint, approved: false, comment: note))
+        runner.select(runId: "second")
+        runner.reopenReview(selection)
+        XCTAssertEqual(store.checkpoints(runId: "first").map(\.status), ["changes_requested"])
+        XCTAssertEqual(store.checkpoints(runId: "first").first?.decisionComment, note)
+        XCTAssertTrue(store.checkpoints(runId: "second").isEmpty)
+        XCTAssertTrue(store.reviewChecks(runId: "second").isEmpty)
+
+        runner.select(runId: "first")
+        runner.reopenReview(selection)
+        runner.reopenReview(selection)
+        let reopened = store.checkpoints(runId: "first").filter(\.isPending)
+        XCTAssertEqual(reopened.count, 1)
+        XCTAssertTrue(runner.decideFinalReview(selection, checkpoint: try XCTUnwrap(reopened.first), approved: true, comment: "Approved."))
+        XCTAssertEqual(store.events(runId: "first").map(\.type), ["checkpoint_decided", "checkpoint_decided"])
+    }
+
+    @MainActor
+    func testFinalReviewActionsStayWithTheirJournalAcrossProjectSwitch() async throws {
+        let (firstStore, firstDir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: firstDir) }
+        let (secondStore, secondDir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: secondDir) }
+        let runId = "review"
+        try seedRun(firstStore.path, id: runId, status: "completed", result: "# First report")
+        try seedRun(secondStore.path, id: runId, status: "completed", result: "# Second report")
+        XCTAssertTrue(firstStore.reopenFinalReview(runId: runId))
+        let firstCheckpoint = try XCTUnwrap(firstStore.checkpoints(runId: runId).first)
+        let runner = PiRunner()
+        let attachedFirst = await runner.attach(projectDirectory: firstDir)
+        XCTAssertTrue(attachedFirst)
+        let firstSelection = try XCTUnwrap(runner.finalReviewSelection(for: runId))
+
+        let attachedSecond = await runner.attach(projectDirectory: secondDir)
+        XCTAssertTrue(attachedSecond)
+        let secondSelection = try XCTUnwrap(runner.finalReviewSelection(for: runId))
+        runner.reopenReview(firstSelection)
+        runner.setReviewed(firstSelection, itemId: "issue", reviewed: true)
+        XCTAssertFalse(runner.decideFinalReview(firstSelection, checkpoint: firstCheckpoint, approved: true, comment: "Approved."))
+        XCTAssertEqual(firstStore.checkpoints(runId: runId), [firstCheckpoint])
+        XCTAssertTrue(firstStore.reviewChecks(runId: runId).isEmpty)
+        XCTAssertTrue(firstStore.events(runId: runId).isEmpty)
+        XCTAssertTrue(secondStore.checkpoints(runId: runId).isEmpty)
+        XCTAssertTrue(secondStore.reviewChecks(runId: runId).isEmpty)
+        XCTAssertTrue(secondStore.events(runId: runId).isEmpty)
+        XCTAssertTrue(runner.reviewChecks.isEmpty)
+        XCTAssertNil(runner.errorMessage)
+
+        runner.reopenReview(secondSelection)
+        let secondCheckpoint = try XCTUnwrap(secondStore.checkpoints(runId: runId).first)
+        XCTAssertEqual(secondCheckpoint.summaryMarkdown, "# Second report")
+        XCTAssertTrue(runner.decideFinalReview(secondSelection, checkpoint: secondCheckpoint, approved: true, comment: "Approved."))
+
+        let reattachedFirst = await runner.attach(projectDirectory: firstDir)
+        XCTAssertTrue(reattachedFirst)
+        let reselected = try XCTUnwrap(runner.finalReviewSelection(for: runId))
+        runner.setReviewed(reselected, itemId: "issue", reviewed: true)
+        XCTAssertEqual(firstStore.reviewChecks(runId: runId), ["issue": true])
+        XCTAssertTrue(runner.decideFinalReview(reselected, checkpoint: firstCheckpoint, approved: true, comment: "Approved."))
+        XCTAssertEqual(firstStore.events(runId: runId).map(\.type), ["checkpoint_decided"])
+        XCTAssertEqual(secondStore.events(runId: runId).map(\.type), ["checkpoint_decided"])
+    }
+
     func testCompletedRunWithoutFinalReviewOffersStartFinalReview() throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }
