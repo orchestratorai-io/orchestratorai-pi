@@ -110,6 +110,58 @@ test("a resume after a step with no `as:` files only the new step, and leaves th
   }
 });
 
+test("resume uses the latest completion without rewriting a damaged historical value or a pending gate", async () => {
+  const dir = tempDir("resume-history");
+  const db = new RunStore(dir);
+  const runId = "interrupted-review";
+  const review = { kind: "agent", profile: "reviewer", label: "review", task: "Request attorney review of {notes}" };
+  const started: unknown[] = [];
+  const journal = new Journal(() => db, {
+    async start(params) {
+      started.push(params.flow);
+      return { runId: "pi-recovered" };
+    },
+  }, { pid: SELF_PID, pidAlive: () => false, ownerExitWaitMs: 0 });
+  try {
+    db.createRun({ id: runId, workflow: "review", title: "Document review", params: {} });
+    db.setFlow(runId, { kind: "sequence", steps: [
+      { kind: "value", as: "notes", value: "Source notes" },
+      review,
+    ] }, undefined);
+    db.markFinished(runId, { status: "stopped" });
+    const gate = db.createCheckpoint({ id: "pending-review", runId, kind: "gate", title: "Review notes" });
+    db.appendEvent({ runId, type: "node_completed", summary: "Initial notes", stepIndex: 0, value: "Initial notes" });
+    const damaged = '{"notes":';
+    const raw = new DatabaseSync(db.path);
+    try {
+      raw.prepare("UPDATE run_events SET value_json = ? WHERE run_id = ? AND step_index = 0").run(damaged, runId);
+    } finally {
+      raw.close();
+    }
+    const history = stepEvents(db, runId);
+    assert.equal(history[0].value_json, damaged);
+
+    await assert.rejects(journal.resume(db, { runId }), SyntaxError);
+    assert.deepEqual(started, []);
+    assert.equal(db.getRun(runId)?.resume_claim_token, null);
+    assert.equal(db.getRun(runId)?.status, "stopped");
+    assert.deepEqual(db.getCheckpoint(gate.id), gate);
+
+    db.appendEvent({ runId, type: "node_completed", summary: "Recovered notes", stepIndex: 0, value: "Recovered notes" });
+    const reply = await journal.resume(db, { runId });
+    assert.equal(reply.resumeAt, 1);
+    assert.deepEqual(started, [{ kind: "sequence", steps: [
+      { kind: "value", as: "notes", label: "resume:notes", value: "Recovered notes" },
+      review,
+    ] }]);
+    assert.deepEqual(stepEvents(db, runId).slice(0, 1), history);
+    assert.deepEqual(db.getCheckpoint(gate.id), gate);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---- 10. Transactions
 
 test("transaction() rolls back everything when its body throws, and nests by joining", () => {

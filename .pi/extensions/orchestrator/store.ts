@@ -653,8 +653,14 @@ export class RunStore {
 
   /** Values of completed top-level steps, by original step index (latest wins). */
   completedStepValues(runId: string): Map<number, unknown> {
+    // Select the authoritative events before decoding. A superseded, malformed
+    // value must not prevent resume, but a malformed latest value still fails.
     const rows = this.db
-      .prepare("SELECT step_index, value_json FROM run_events WHERE run_id = ? AND type = 'node_completed' AND step_index IS NOT NULL ORDER BY seq")
+      .prepare(`SELECT step_index, value_json FROM run_events WHERE seq IN (
+                  SELECT MAX(seq) FROM run_events
+                  WHERE run_id = ? AND type = 'node_completed' AND step_index IS NOT NULL
+                  GROUP BY step_index
+                ) ORDER BY seq`)
       .all(runId) as Array<{ step_index: number; value_json: string | null }>;
     const out = new Map<number, unknown>();
     for (const r of rows) out.set(r.step_index, r.value_json === null ? null : JSON.parse(r.value_json));
