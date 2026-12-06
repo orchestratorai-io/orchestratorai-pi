@@ -122,10 +122,12 @@ final class PiRunner: ObservableObject {
     @discardableResult
     func attach(projectDirectory: URL) async -> Bool {
         let project = projectDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        guard self.projectDirectory != project || !isOpeningStore else { return false }
+        let switchingWorkspace = self.projectDirectory != project
+        guard switchingWorkspace || !isOpeningStore else { return false }
 
         let openID = UUID()
         storeOpenID = openID
+        if switchingWorkspace { failedRunDeletions.removeAll() }
         isOpeningStore = true
         stopWatching()
         refreshCoalescer?.cancel()
@@ -133,13 +135,12 @@ final class PiRunner: ObservableObject {
         reader = nil
         readInFlight = false
         readQueued = false
-        if self.projectDirectory != project {
+        if switchingWorkspace {
             tearDownFollowUp()
             followUpResults = [:]
             selectedRunId = nil
             status = "Ready"
             errorMessage = nil
-            failedRunDeletions = []
             storeUnavailable = false
             apply(RunSnapshot())
         }
@@ -715,11 +716,12 @@ final class PiRunner: ObservableObject {
     }
 
     func deleteRun(_ run: RunRecord) {
-        if run.id == activeRunId, store?.path == activeRunStore?.path, !stop() { return }
+        guard let store else { return }
+        if run.id == activeRunId, store.path == activeRunStore?.path, !stop() { return }
         // Collect the session files before the journal that names them is deleted.
-        let files = store?.sessionFiles(runId: run.id) ?? []
+        let files = store.sessionFiles(runId: run.id)
         defer { refresh() }
-        guard store?.deleteRun(id: run.id) == true else {
+        guard store.deleteRun(id: run.id) else {
             failedRunDeletions.insert(run.id)
             return
         }

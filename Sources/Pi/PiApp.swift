@@ -368,6 +368,10 @@ struct ContentView: View {
             }
             followUpDrafts = [:]
             selectedReportVersion = nil
+            showingDeleteConfirmation = false
+            runPendingDeletion = nil
+            showingClearApprovedConfirmation = false
+            runsPendingClear = []
             Task {
                 guard project == projectDirectory,
                       await runner.attach(projectDirectory: project),

@@ -107,6 +107,52 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertTrue(store.events(runId: run.id).isEmpty)
     }
 
+    @MainActor
+    func testWorkspaceSwitchClearsDeletionRetryBeforePublishingTheOpeningState() async throws {
+        let (firstStore, firstProject) = try makeStore()
+        let (secondStore, secondProject) = try makeStore()
+        defer {
+            try? FileManager.default.removeItem(at: firstProject)
+            try? FileManager.default.removeItem(at: secondProject)
+        }
+        for store in [firstStore, secondStore] {
+            try seed(store.path, sql: """
+                INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+                VALUES ('finished', 'contract-review', 'Completed review', '{}', 'completed',
+                        '2026-01-01T12:00:00Z', '2026-01-01T12:00:00Z');
+                """)
+        }
+        try seed(firstStore.path, sql: """
+            CREATE TRIGGER reject_delete BEFORE DELETE ON runs
+              BEGIN SELECT RAISE(ABORT, 'journal write failed'); END;
+            """)
+
+        let runner = PiRunner()
+        let firstOpened = await runner.attach(projectDirectory: firstProject)
+        XCTAssertTrue(firstOpened)
+        let run = try XCTUnwrap(runner.selectedRun)
+        runner.deleteRun(run)
+        XCTAssertEqual(runner.failedRunDeletions, [run.id])
+
+        let reopened = await runner.attach(projectDirectory: firstProject)
+        XCTAssertTrue(reopened)
+        XCTAssertEqual(runner.failedRunDeletions, [run.id])
+
+        var retryStatesAtOpen: [Set<String>] = []
+        let observation = runner.$isOpeningStore.sink { isOpeningStore in
+            if isOpeningStore { retryStatesAtOpen.append(runner.failedRunDeletions) }
+        }
+        defer { observation.cancel() }
+
+        let secondOpened = await runner.attach(projectDirectory: secondProject)
+        XCTAssertTrue(secondOpened)
+        XCTAssertEqual(retryStatesAtOpen, [Set<String>()])
+        XCTAssertEqual(runner.selectedRunId, run.id)
+        XCTAssertTrue(runner.failedRunDeletions.isEmpty)
+        XCTAssertNotNil(firstStore.run(id: run.id))
+        XCTAssertNotNil(secondStore.run(id: run.id))
+    }
+
     func testReportHistoryUsesCurrentStageAndRetainsTheOriginalDraft() throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }
