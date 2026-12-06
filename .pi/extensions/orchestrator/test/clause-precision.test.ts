@@ -170,6 +170,33 @@ test("an express unless condition qualifies the source rule it belongs to", () =
   assert.deepEqual(issuesFor(`${claim}.`, sourceWithClause(separateRule)), []);
 });
 
+test("a condition introduced by only if, when, or while limits the categorical rule", () => {
+  const rule = "the operator has exclusive access to the instrument cabinet";
+  const claim = `Section 46.8 states that ${rule}`;
+  const docsFor = (text: string) => [{
+    name: "instrument-access.md", text: `## Section 46.8 — Access\n${text}`,
+  }];
+  for (const [source, qualification] of [
+    [`${rule} only if the supervisor issues written clearance.`, "only if the supervisor issues written clearance"],
+    [`Only when the supervisory console displays a green indicator, ${rule}.`,
+      "only when the supervisory console displays a green indicator"],
+    [`${rule}; but only while the ventilation system is running.`, "only while the ventilation system is running"],
+    [`${rule}.\n(a) Only while the ventilation system is running.`, "only while the ventilation system is running"],
+  ]) {
+    const docs = docsFor(source);
+    const problems = exceptions(`${claim}.`, docs);
+    assert.equal(problems.length, 1, source);
+    assert.match(problems[0].message, /Section 46\.8 in `instrument-access\.md`/);
+    assert.ok(validateReportGrounding(`${claim}.`, docs).some(({ message }) => message === problems[0].message));
+    assert.deepEqual(issuesFor(`${claim} ${qualification}.`, docs), [], source);
+    assert.deepEqual(validateReportGrounding(`${claim} ${qualification}.`, docs), [], source);
+  }
+
+  const independent = `${rule}; the custodian may close the enclosure only if the supervisor issues written clearance.`;
+  assert.deepEqual(issuesFor(`${claim}.`, docsFor(independent)), []);
+  assert.deepEqual(validateReportGrounding(`${claim}.`, docsFor(independent)), []);
+});
+
 test("retains scoped exceptions and avoids borrowing qualifications from adjacent rules", () => {
   const doc = { name: "access-protocols.md", text: `## Section 55.31 — Access
 Access to the service tunnel is unconditional.
