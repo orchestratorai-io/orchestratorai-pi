@@ -31,8 +31,15 @@ enum PiEnvironment {
 
     /// Read the project’s gitignored settings for Finder-launched processes.
     static func dotEnv(projectDirectory: URL) -> [String: String] {
-        guard let text = try? String(contentsOf: projectDirectory.appendingPathComponent(".env"), encoding: .utf8) else { return [:] }
-        return parseDotEnv(text)
+        guard let bytes = try? Data(contentsOf: projectDirectory.appendingPathComponent(".env")) else { return [:] }
+        if let text = String(data: bytes, encoding: .utf8) {
+            return parseDotEnv(text)
+        }
+        // A partial write can leave an undecodable final line. Only parse the
+        // completed lines if that entire prefix still decodes as UTF-8.
+        guard let lineEnd = bytes.lastIndex(where: { $0 == 0x0A || $0 == 0x0D }),
+              let completeLines = String(data: bytes[...lineEnd], encoding: .utf8) else { return [:] }
+        return parseDotEnv(completeLines)
     }
 
     /// `KEY=VALUE` lines as a shell would read them: an optional leading `export`,

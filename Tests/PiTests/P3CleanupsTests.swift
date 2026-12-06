@@ -392,6 +392,32 @@ final class P3CleanupsTests: XCTestCase {
         XCTAssertEqual(env.count, 9)
     }
 
+    func testProjectEnvironmentRecoversCompleteSettingsBeforeTruncatedUTF8() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let settings = directory.appendingPathComponent(".env")
+        let executable = directory.appendingPathComponent("pi").path
+
+        let complete = Data("DECISION_MODEL=review-model\r\nDECISION_TIMEOUT_MS=2500\r\n".utf8)
+        let truncated = Data("# Draft note: café".utf8.dropLast())
+        try (complete + truncated).write(to: settings, options: .atomic)
+        let recovered = PiEnvironment.processEnvironment(
+            piExecutable: executable, projectDirectory: directory, inherited: [:]
+        )
+        XCTAssertEqual(recovered["DECISION_MODEL"], "review-model")
+        XCTAssertEqual(recovered["DECISION_TIMEOUT_MS"], "2500")
+
+        try (truncated + Data("\n".utf8) + complete).write(to: settings, options: .atomic)
+        XCTAssertTrue(PiEnvironment.dotEnv(projectDirectory: directory).isEmpty)
+
+        try (complete + Data("DECISION_MODEL=updated-model".utf8)).write(to: settings, options: .atomic)
+        let valid = PiEnvironment.processEnvironment(
+            piExecutable: executable, projectDirectory: directory, inherited: [:]
+        )
+        XCTAssertEqual(valid["DECISION_MODEL"], "updated-model")
+    }
+
     func testProjectEnvironmentKeepsConnectionSettingsTogether() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
