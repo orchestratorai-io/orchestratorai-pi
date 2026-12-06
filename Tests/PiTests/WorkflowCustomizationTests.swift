@@ -364,6 +364,33 @@ final class WorkflowCustomizationTests: XCTestCase {
         XCTAssertEqual(typed.first?.detail, "Dates, numbers, and quotations in the report are checked against the target input.")
     }
 
+    func testReportChecksRejectMalformedRecordStepLists() throws {
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample"))
+        for value in ["notes", "null", "{ label: notes }", "[notes, 3]", "[notes, null]", "[\"\"]"] {
+            let doc = """
+            ```orchestrator-guards
+            checks:
+              - { guard: severity }
+              - { guard: citations, record_steps: \(value) }
+            ```
+            """
+            XCTAssertTrue(WorkflowCustomization.hasUnreadableGuards(doc: doc, launch: launch), value)
+            XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch), [], value)
+        }
+    }
+
+    func testReportChecksPreviewOptionalAndExplicitRecordStepLists() throws {
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample"))
+        for config in ["", ", record_steps: []"] {
+            let doc = "```orchestrator-guards\nchecks: [{ guard: citations\(config) }]\n```"
+            XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch).first?.detail,
+                           "Dates, numbers, and quotations in the report are checked against the record.")
+        }
+        let doc = "```orchestrator-guards\nchecks: [{ guard: citations, record_steps: [notes, 'review notes'] }]\n```"
+        XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch).first?.detail,
+                       "Dates, numbers, and quotations in the report are checked against the notes step's output and the review notes step's output.")
+    }
+
     func testBlankValuesReadAsEmptyInChangeSummary() {
         XCTAssertEqual(WorkflowCustomization.Change.display(""), "(empty)")
         XCTAssertEqual(WorkflowCustomization.Change.display("  \n\t "), "(empty)")

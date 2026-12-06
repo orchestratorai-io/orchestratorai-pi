@@ -838,7 +838,7 @@ export interface GuardCheck {
   guard: GuardName;
   record?: string[];
   record_text?: string;
-  /** Step outputs (by label) added to the record, e.g. a transcript the report summarises. */
+  /** Step outputs (by non-empty label) added to the record, e.g. a transcript the report summarises. */
   record_steps?: string[];
   portfolio?: string;
   privilege_holders?: string;
@@ -876,6 +876,11 @@ export function validateSpec(raw: unknown): GuardSpec {
   if (!Array.isArray(checks) || !checks.length) throw new Error("orchestrator-guards: checks must be a non-empty list");
   for (const c of checks) {
     if (!GUARDS.includes((c as GuardCheck).guard)) throw new Error(`orchestrator-guards: unknown guard '${(c as GuardCheck).guard}'`);
+    const recordSteps = (c as GuardCheck).record_steps;
+    if (recordSteps !== undefined && (!Array.isArray(recordSteps) ||
+      !recordSteps.every((label) => typeof label === "string" && label.length > 0))) {
+      throw new Error("orchestrator-guards: record_steps must be a list of non-empty step labels");
+    }
   }
   if (o.checklist_version !== undefined && o.checklist_version !== CHECKLIST_VERSION) {
     throw new Error("orchestrator-guards: unknown checklist_version");

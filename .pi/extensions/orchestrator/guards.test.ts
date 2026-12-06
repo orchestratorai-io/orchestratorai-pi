@@ -91,6 +91,22 @@ function checklistRun(workflow: string, body: string, sources: Doc[] = [pinnedTe
   });
 }
 
+test("report guard settings require record_steps to be a list of non-empty labels", () => {
+  for (const value of ["notes", "null", "{ label: notes }", "[notes, 3]", "[notes, null]", '[""]']) {
+    const raw = YAML.parse(`checks: [{ guard: citations, record_steps: ${value} }]`);
+    assert.throws(() => validateSpec(raw), /record_steps must be a list of non-empty step labels/, value);
+  }
+});
+
+test("report guard settings preserve optional and explicit record_steps lists", () => {
+  for (const [config, expected] of [
+    ["", undefined], [", record_steps: []", []], [", record_steps: [notes, 'review notes']", ["notes", "review notes"]],
+  ] as const) {
+    const raw = YAML.parse(`checks: [{ guard: citations${config} }]`);
+    assert.deepEqual(validateSpec(raw).checks[0].record_steps, expected);
+  }
+});
+
 test("the saved Deal Memo and Due Diligence checklists re-grade and flag missing evidence", async () => {
   for (const [workflow, item] of [["deal-memo", savedMemoItem], ["due-diligence", savedDiligenceItem]]) {
     const out = await checklistRun(workflow, "## Attorney Review Focus\r\n" + item + "\r\n");

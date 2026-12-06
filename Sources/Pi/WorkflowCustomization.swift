@@ -715,15 +715,20 @@ struct WorkflowCustomization: Sendable {
     }
 
     /// Whether `validateSpec` in guards.ts accepts the parsed fence: a mapping
-    /// whose `checks` is a non-empty list of known guards, and whose
+    /// whose `checks` is a non-empty list of known guards with valid `record_steps`, and whose
     /// `checklist_version`, when present at all, is the number 1.
     /// Returns the step the runtime reads, or nil when it rejects the fence.
     private static func runtimeStep(_ raw: Any?) -> String? {
         guard let root = raw as? [AnyHashable: Any],
               let checks = root["checks"] as? [Any], !checks.isEmpty else { return nil }
-        for check in checks {
-            guard let name = (check as? [AnyHashable: Any])?["guard"] as? String,
+        for rawCheck in checks {
+            guard let check = rawCheck as? [AnyHashable: Any],
+                  let name = check["guard"] as? String,
                   runtimeGuards.contains(name) else { return nil }
+            if let recordSteps = check["record_steps"] {
+                guard let labels = recordSteps as? [String],
+                      labels.allSatisfy({ !$0.isEmpty }) else { return nil }
+            }
         }
         if let version = root["checklist_version"] {
             // A YAML boolean can bridge to a number, so rule it out first.
