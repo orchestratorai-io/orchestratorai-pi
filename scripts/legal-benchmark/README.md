@@ -104,6 +104,38 @@ argument containing a private JSON file with the original `source` and rejected
 `result` object. Pass `-` in the prose replay position to run only the P&L controls
 and the built-in scenarios.
 
+## Installed Deal Memo regression
+
+Run the saved Deal Memo workflow and Partner Targeted Follow-Up through the pinned Pi
+RPC launcher on macOS. The harness seeds one completed synthetic diligence parent with
+the normal journal API, then executes the full memo workflow. It checks a native section
+retry, a compound sentence with supported and unsupported market assertions, original
+source delivery to the independent auditor, and the audit-to-verifier handoff. A second
+run changes the selected input during the audit turn and must fail there. Follow-Up
+must reject a quote clipped from a compound and retain the full quote from an overlapping
+passage. Both the chat and decision services are scripted on the same loopback port.
+
+```sh
+scratch=$(mktemp -d)
+scratch=$(cd "$scratch" && pwd -P)
+chmod 700 "$scratch"
+mkdir -m 700 "$scratch/evidence"
+cat > "$scratch/mock.sb" <<'EOF'
+(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:61294"))
+(allow network-inbound (local ip "localhost:61294"))
+(allow network-outbound (remote ip "localhost:61294"))
+EOF
+npm_config_cache="$(npm config get cache)" \
+  sandbox-exec -f "$scratch/mock.sb" node scripts/legal-benchmark/deal-memo-rpc.mjs \
+  "$(git rev-parse HEAD)" "$scratch/evidence"
+```
+
+The harness installs only the committed locks from the npm cache. Keep its JSON receipt,
+sessions, report revisions, and journal in the private evidence directory.
+
 ## Replay
 
 Review each prepared packet and approve its exact digest through the authorized judging flow. Replay consumes that flow’s saved `judge.json` and requires the exact expected judge model ID. The command checks the canonical source text, saved record and rebuilt prompt against the receipt. The saved verdict must identify the same prompt and model. Historical records can replay from a scratch copy with the record, receipt, prompt and verdict. Preparing a new packet also requires the completed SQLite journal.
