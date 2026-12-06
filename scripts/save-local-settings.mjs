@@ -15,7 +15,7 @@ try {
   const staging = await mkdtemp(join(workspace, '.env.save-'));
   try {
     const stagedSettings = join(staging, '.env');
-    await pipeline(createReadStream(source), createWriteStream(stagedSettings, { mode: 0o600 }));
+    await pipeline(createReadStream(source), createWriteStream(stagedSettings, { mode: 0o600, flush: true }));
     await rename(stagedSettings, join(workspace, '.env'));
   } finally {
     await rm(staging, { recursive: true, force: true });

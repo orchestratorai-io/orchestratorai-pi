@@ -37,7 +37,7 @@ your existing `.env` instead. Edit `.env.draft` and save it from the workspace r
 node scripts/save-local-settings.mjs .env.draft
 ```
 
-The command replaces `.env` after the full draft has been written. Both files are gitignored.
+The command writes and flushes the full draft to disk before replacing `.env`. Both files are gitignored.
 
 | Variable | Default | Meaning |
 |---|---|---|
