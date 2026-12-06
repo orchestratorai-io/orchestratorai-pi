@@ -103,4 +103,56 @@ final class ReportExportTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "Report")
         XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "Source")
     }
+
+    func testExportSessionRetainsTheReportAfterAFailedSaveAndCancelledRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.md")
+        let missing = root.appendingPathComponent("missing/report.md")
+        let recovered = root.appendingPathComponent("recovered.md")
+        try "Source".write(to: source, atomically: true, encoding: .utf8)
+        let report = ReportExport.Request(markdown: "Historical revision", filename: "report-v1.md",
+                                          protectedFiles: [source])
+        let session = ReportExport.Session()
+
+        await session.save(report) { filename in
+            XCTAssertEqual(filename, "report-v1.md")
+            XCTAssertTrue(session.isBusy)
+            // Another click while the destination picker is up cannot start a save.
+            await session.save(report) { _ in
+                XCTFail("Only one destination picker may be open")
+                return recovered
+            }
+            return missing
+        }
+        XCTAssertEqual(session.problem, .writeFailed)
+        XCTAssertFalse(session.isBusy)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recovered.path))
+
+        await session.retry { _ in nil }
+        XCTAssertEqual(session.problem, .writeFailed)
+        await session.retry { _ in source }
+        XCTAssertEqual(session.problem, .sourceFile)
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "Source")
+
+        await session.retry { filename in
+            XCTAssertEqual(filename, "report-v1.md")
+            return recovered
+        }
+        XCTAssertNil(session.problem)
+        XCTAssertFalse(session.isBusy)
+        XCTAssertEqual(try String(contentsOf: recovered, encoding: .utf8), "Historical revision")
+
+        await session.save(report) { _ in missing }
+        XCTAssertEqual(session.problem, .writeFailed)
+        session.dismiss()
+        XCTAssertNil(session.problem)
+        await session.retry { _ in
+            XCTFail("A dismissed failure must release its export request")
+            return nil
+        }
+    }
 }

@@ -113,6 +113,57 @@ private struct SourcePreviewContent: View {
     }
 }
 
+private struct ReportExportControl: View {
+    struct Scope: Hashable {
+        let project: URL
+        let runID: String
+        let revision: Int?
+    }
+
+    let request: ReportExport.Request
+    @State private var session = ReportExport.Session()
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            Button {
+                Task { await session.save(request, chooseDestination: chooseDestination) }
+            } label: {
+                Label("Save Markdown", systemImage: "square.and.arrow.down")
+            }
+            .disabled(request.markdown.isEmpty)
+            .accessibilityIdentifier("report.save")
+
+            if let problem = session.problem {
+                Text(problem.rawValue)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 260, alignment: .trailing)
+                HStack {
+                    Button("Choose Destination…") {
+                        Task { await session.retry(chooseDestination: chooseDestination) }
+                    }
+                    .accessibilityIdentifier("report.retry")
+                    Button("Dismiss") { session.dismiss() }
+                }
+            }
+        }
+        .buttonStyle(.borderless)
+        .disabled(session.isBusy)
+    }
+
+    private func chooseDestination(filename: String) async -> URL? {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = filename
+        return await withCheckedContinuation { continuation in
+            panel.begin { response in
+                continuation.resume(returning: response == .OK ? panel.url : nil)
+            }
+        }
+    }
+}
+
 @main
 struct PiApp: App {
     var body: some Scene {
@@ -1025,7 +1076,7 @@ struct ContentView: View {
     private var resultCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
+                HStack(alignment: .top) {
                     Text(displayedReportRevision?.title ?? "Final report")
                         .font(.headline)
                     Spacer()
@@ -1039,14 +1090,17 @@ struct ContentView: View {
                         .fixedSize()
                         .accessibilityIdentifier("report.revision")
                     }
-                    Button {
-                        saveReport()
-                    } label: {
-                        Label("Save Markdown", systemImage: "square.and.arrow.down")
+                    if let run = displayedRun {
+                        let revision = displayedReportRevision?.version
+                        let suffix = revision.map { "-v\($0)" } ?? ""
+                        let title = run.title.replacingOccurrences(of: " — ", with: "-").replacingOccurrences(of: " ", with: "-")
+                        ReportExportControl(request: .init(
+                            markdown: reportMarkdown,
+                            filename: "\(title)-Report\(suffix).md",
+                            protectedFiles: ReportExport.protectedFiles(for: run, launch: activeWorkflow?.launch, project: projectDirectory)
+                        ))
+                        .id(ReportExportControl.Scope(project: projectDirectory, runID: run.id, revision: revision))
                     }
-                    .buttonStyle(.borderless)
-                    .disabled(reportMarkdown.isEmpty)
-                    .accessibilityIdentifier("report.save")
                 }
 
                 if let run = displayedRun, let state = displayedState {
@@ -1392,24 +1446,6 @@ struct ContentView: View {
                 .font(.headline)
             }
             .padding(8)
-        }
-    }
-
-    private func saveReport() {
-        guard !reportMarkdown.isEmpty, let run = displayedRun else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.plainText]
-        let suffix = displayedReportRevision.map { "-v\($0.version)" } ?? ""
-        panel.nameFieldStringValue = "\(run.title.replacingOccurrences(of: " — ", with: "-").replacingOccurrences(of: " ", with: "-"))-Report\(suffix).md"
-        let markdown = reportMarkdown
-        let protectedFiles = ReportExport.protectedFiles(for: run, launch: activeWorkflow?.launch, project: projectDirectory)
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            Task { @MainActor in
-                if let problem = await ReportExport.save(markdown, to: url, protecting: protectedFiles) {
-                    runner.errorMessage = problem.rawValue
-                }
-            }
         }
     }
 

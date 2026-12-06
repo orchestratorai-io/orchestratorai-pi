@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Observation
 
 enum ReportExport {
     enum Problem: String, Sendable {
@@ -11,6 +12,38 @@ enum ReportExport {
     struct FileIdentity: Equatable, Sendable {
         let device: dev_t
         let inode: ino_t
+    }
+
+    struct Request {
+        let markdown: String
+        let filename: String
+        let protectedFiles: Set<URL>
+    }
+
+    @MainActor @Observable
+    final class Session {
+        private var failure: (request: Request, problem: Problem)?
+        private(set) var isBusy = false
+        var problem: Problem? { failure?.problem }
+
+        func save(_ request: Request, chooseDestination: (String) async -> URL?) async {
+            guard !isBusy else { return }
+            isBusy = true
+            defer { isBusy = false }
+            guard let destination = await chooseDestination(request.filename) else { return }
+
+            let problem = await ReportExport.save(request.markdown, to: destination, protecting: request.protectedFiles)
+            failure = problem.map { (request, $0) }
+        }
+
+        func retry(chooseDestination: (String) async -> URL?) async {
+            guard let failure else { return }
+            await save(failure.request, chooseDestination: chooseDestination)
+        }
+
+        func dismiss() {
+            failure = nil
+        }
     }
 
     static func protectedFiles(for run: RunRecord, launch: WorkflowLaunchSpec?, project: URL) -> Set<URL> {
