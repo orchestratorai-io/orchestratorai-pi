@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, unsupportedQuotes } from "./guards.ts";
+import { hasVerbatimQuoteBoundaries, MIN_QUOTE_WORDS, missingDates, quoteWords, unsupportedQuotes } from "./guards.ts";
 import { unsupportedNumbers } from "./quantities.ts";
 import type { Source, SourceAudit } from "./follow-up-sources.ts";
 
@@ -200,12 +200,18 @@ export const MAX_QUOTE_LENGTH = 900;
 
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
   if (text.length > MAX_QUOTE_LENGTH || quoteWords(text).length < MIN_QUOTE_WORDS) return;
-  // A second whole-word occurrence makes the quote ambiguous; a partial-word one does not.
-  const match = locateVerbatimQuote(passage.text, text);
-  if (!match || locateVerbatimQuote(passage.text, text, match.start + 1)) return;
-  const start = passage.start + match.start;
-  const end = passage.start + match.end;
-  const before = passage.source.text.slice(0, start).split(/\r\n|\r|\n/);
+  const original = passage.source.text;
+  let start: number | undefined;
+  for (let at = passage.text.indexOf(text); at >= 0; at = passage.text.indexOf(text, at + 1)) {
+    const offset = passage.start + at;
+    // Only count whole-word occurrences in the cited passage. Its edges can cut through a word.
+    if (!hasVerbatimQuoteBoundaries(original, offset, offset + text.length)) continue;
+    if (start !== undefined) return;
+    start = offset;
+  }
+  if (start === undefined) return;
+  const end = start + text.length;
+  const before = original.slice(0, start).split(/\r\n|\r|\n/);
   const startLine = before.length;
   const endLine = startLine + text.trimEnd().split(/\r\n|\r|\n/).length - 1;
   before.pop(); // The current line may end in the middle of a heading.

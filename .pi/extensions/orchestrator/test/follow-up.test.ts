@@ -766,6 +766,63 @@ test("completed run saves verified quotes, scoped no-match, audit and immutable 
   assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM run_events WHERE type = 'partner_follow_up'").get()?.n, 2);
 });
 
+test("Deal Memo follow-up verifies quote edges against the pinned document", async (t) => {
+  const target = "diligence-export.md";
+  const heading = "# Synthetic diligence export\n\n";
+  const licence = "exclusive licence is granted";
+  const reimbursement = "The seller will reimburse overpayment";
+  // The first window ends at offset 1400 and the second starts at offset 900.
+  const start = heading.padEnd(895, " ") + "\n";
+  const clippedStart = start + "non-" + licence + ".\n";
+  const clippedEnd = heading.padEnd(1399 - reimbursement.length, " ") + "\n" + reimbursement + "s.\n";
+  const cases = [
+    { name: "discard a missing compound prefix", source: clippedStart, passageId: 2, quote: licence, verified: false },
+    { name: "discard a truncated word at the end", source: clippedEnd, passageId: 1, quote: reimbursement, verified: false },
+    { name: "keep the intact compound from the overlapping window", source: clippedStart, passageId: 1, quote: "non-" + licence, verified: true },
+    { name: "keep a whole word at a window edge", source: start + "    " + licence + ".\n", passageId: 2, quote: licence, verified: true },
+  ];
+
+  for (const { name, source: document, passageId, quote, verified } of cases) {
+    await t.test(name, async (t) => {
+      const source = document.padEnd(1450, " ");
+      const { db, request, revisions } = fixture(t, {
+        workflow: "deal-memo", params: { target },
+        seed: (root) => fs.writeFileSync(path.join(root, target), source),
+      });
+      assert.equal(db.verifyDealMemoHandoff(db.getRun("run")!).source.text, source);
+      const analysis = "Confirm this term before signing";
+      let passage: string | undefined;
+      const ctx = fake(t, (input) => {
+        passage = input.passages.find(({ id }: { id: number }) => id === passageId)?.text;
+        return { answers: [{
+          number: 1, status: "found", quotes: [{ passage_id: passageId, text: quote }],
+          analysis, suggested_action: "Review the clause.", severity: "HIGH",
+        }] };
+      });
+      assert.deepEqual(await runFollowUp(db, { ...request, topics: ["Licence and reimbursement"] }, ctx),
+        { version: 2, stage: "completed", historical: false });
+      assert.ok(passage?.includes(quote));
+      const [base, revision] = revisions();
+      assert.equal(base.markdown, BASE);
+      const [finding] = JSON.parse(revision.pass_json!).findings;
+      assert.equal(finding.status, verified ? "found" : "partial");
+      assert.equal(finding.severity, verified ? "HIGH" : "INFO");
+      if (verified) {
+        const start = source.indexOf(quote);
+        assert.deepEqual(finding.verbatim_quotes, [{
+          document: target, location: "Synthetic diligence export · line 4",
+          start, end: start + quote.length, text: quote,
+        }]);
+        assert.ok(revision.markdown.includes(analysis));
+      } else {
+        assert.deepEqual(finding.verbatim_quotes, []);
+        assert.ok(!revision.markdown.includes(quote));
+        assert.ok(!revision.markdown.includes(analysis));
+      }
+    });
+  }
+});
+
 test("a gate pass neither decides nor advances the workflow and carries forward when it completes", async (t) => {
   const { db, sql, request, revisions } = fixture(t, { gate: true });
   const original = db.getRun("run");
