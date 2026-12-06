@@ -344,7 +344,7 @@ final class PiRunner: ObservableObject {
             self.process = process
             inputPipe = input
             outputPipe = output
-            send(["type": "prompt", "message": "/orchestrator \(command) \(jsonText)"])
+            send(["type": "prompt", "id": runId, "message": "/orchestrator \(command) \(jsonText)"])
             status = command == "resume" ? "Resuming workflow…" : "Launching workflow…"
             armLaunchWatchdog(command: command, runId: runId)
         } catch {
@@ -409,6 +409,7 @@ final class PiRunner: ObservableObject {
 
         let (process, input, output) = transport
         let buffer = LineBuffer()
+        let rpcID = requestID.uuidString.lowercased()
         followUpProcess = process
         followUpOutput = output
         followUpRunId = run.id
@@ -418,9 +419,14 @@ final class PiRunner: ObservableObject {
             for line in buffer.append(data) {
                 Task { @MainActor in
                     guard let self, self.followUpProcess === process, self.projectDirectory == projectDirectory,
-                          let reply = Self.orchestratorReply(line), reply["op"] as? String == "follow-up",
+                          let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+                    if let error = Self.promptRejection(event, id: rpcID) {
+                        self.finishFollowUp(runId: run.id, requestID: requestID, stage: stage, error: error)
+                        return
+                    }
+                    guard let reply = Self.orchestratorReply(event), reply["op"] as? String == "follow-up",
                           reply["runId"] as? String == run.id,
-                          reply["requestId"] as? String == requestID.uuidString.lowercased() else { return }
+                          reply["requestId"] as? String == rpcID else { return }
                     self.finishFollowUp(
                         runId: run.id, requestID: requestID, stage: stage,
                         version: reply["stage"] as? String == stage ? reply["version"] as? Int : nil,
@@ -441,10 +447,10 @@ final class PiRunner: ObservableObject {
 
         do {
             let request: [String: String] = [
-                "runId": run.id, "stage": stage, "topics": topics, "requestId": requestID.uuidString.lowercased()
+                "runId": run.id, "stage": stage, "topics": topics, "requestId": rpcID
             ]
             let json = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
-            var data = try JSONSerialization.data(withJSONObject: ["type": "prompt", "message": "/orchestrator follow-up \(json)"])
+            var data = try JSONSerialization.data(withJSONObject: ["type": "prompt", "id": rpcID, "message": "/orchestrator follow-up \(json)"])
             data.append(0x0A)
             try process.run()
             try input.fileHandleForWriting.write(contentsOf: data)
@@ -628,9 +634,12 @@ final class PiRunner: ObservableObject {
         }
     }
 
-    private static func orchestratorReply(_ line: Data) -> [String: Any]? {
-        guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
-        return orchestratorReply(event)
+    /// Pi can reject a prompt during preflight, before the extension produces a reply.
+    /// A successful prompt response only acknowledges dispatch.
+    private static func promptRejection(_ event: [String: Any], id: String) -> String? {
+        guard event["type"] as? String == "response", event["command"] as? String == "prompt",
+              event["id"] as? String == id, event["success"] as? Bool == false else { return nil }
+        return event["error"] as? String ?? "Pi rejected the request."
     }
 
     private static func orchestratorReply(_ event: [String: Any]) -> [String: Any]? {
@@ -646,6 +655,14 @@ final class PiRunner: ObservableObject {
               let type = event["type"] as? String else { return }
         let attachedToLaunch = activeRunStore?.path == store?.path
         switch type {
+        case "response":
+            guard !launchReplied, let activeRunId, let error = Self.promptRejection(event, id: activeRunId) else { return }
+            if attachedToLaunch {
+                errorMessage = error
+                status = "Could not launch"
+            }
+            finishActiveProcess()
+            refresh()
         case "message_start":
             guard let reply = Self.orchestratorReply(event) else { return }
             if ["start", "resume"].contains(reply["op"] as? String ?? "") {

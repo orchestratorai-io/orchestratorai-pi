@@ -243,6 +243,64 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertEqual(runner.reportRevisions.map(\.markdown), ["Second project"])
     }
 
+    @MainActor
+    func testPromptRejectionReleasesResumeAndFollowUpWithoutChangingSavedReview() async throws {
+        let (store, project) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: project) }
+        let trust = project.appendingPathComponent("fixture-trust.json")
+        let canonical = project.standardizedFileURL.resolvingSymlinksInPath().path
+        try JSONSerialization.data(withJSONObject: [canonical: true]).write(to: trust)
+        try seed(store.path, sql: """
+            INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+            VALUES ('interrupted', 'contract-review', 'Synthetic', '{}', 'stopped', '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z'),
+                   ('review', 'contract-review', 'Synthetic', '{}', 'completed', '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z');
+            INSERT INTO checkpoints (id, run_id, kind, title, status, requested_at, decision_comment)
+            VALUES ('prior', 'interrupted', 'gate', 'Prior decision', 'approved', '2026-11-23T18:00:00Z', 'Keep the original wording.'),
+                   ('review-gate', 'review', 'gate', 'Attorney review', 'pending', '2026-11-23T18:00:00Z', NULL);
+            INSERT INTO report_revisions (run_id, version, stage, created_at, markdown)
+            VALUES ('review', 1, 'review-gate', '2026-11-23T18:00:00Z', 'Original report'),
+                   ('review', 2, 'review-gate', '2026-11-23T18:00:00Z', 'Earlier follow-up');
+            """)
+        try installLauncherStub("""
+            #!/bin/sh
+            IFS= read -r request || exit 1
+            id=$(printf '%s\\n' "$request" | /usr/bin/sed -En 's/.*"id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\\1/p')
+            printf '%s\\n' '{"id":"another-request","type":"response","command":"prompt","success":false,"error":"Unrelated reply"}'
+            printf '{"id":"%s","type":"response","command":"other","success":false,"error":"Unrelated command"}\\n' "$id"
+            printf '{"id":"%s","type":"response","command":"prompt","success":true}\\n' "$id"
+            printf '{"id":"%s","type":"response","command":"prompt","success":false,"error":"Prompt rejected"}\\n' "$id"
+            while IFS= read -r hold; do :; done
+            """, in: project)
+        let runner = PiRunner(trustFile: trust)
+        runner.attach(projectDirectory: project)
+        defer {
+            runner.stop()
+            // Attaching elsewhere also releases a follow-up still waiting on its fixture.
+            runner.attach(projectDirectory: project.appendingPathComponent("cleanup"))
+        }
+        let interrupted = try XCTUnwrap(store.run(id: "interrupted"))
+        runner.resume(run: interrupted, project: project, model: "fixture", fallbackModel: "fixture")
+        for _ in 0..<100 where runner.isRunning { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertEqual(runner.errorMessage, "Prompt rejected")
+        XCTAssertEqual(runner.status, "Could not launch")
+        XCTAssertEqual(try rows(store.path, "SELECT status FROM runs WHERE id = 'interrupted'"), ["stopped"])
+        XCTAssertEqual(try rows(store.path, "SELECT status || '|' || decision_comment FROM checkpoints WHERE id = 'prior'"),
+                       ["approved|Keep the original wording."])
+
+        let review = try XCTUnwrap(store.run(id: "review"))
+        let requestID = UUID()
+        runner.followUp(run: review, project: project, stage: "review-gate", topics: "Fees",
+                        requestID: requestID, model: "fixture")
+        for _ in 0..<100 where runner.followUpResults[review.id] == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(runner.followUpRunId)
+        XCTAssertEqual(runner.followUpResults[review.id]?.error, "Prompt rejected")
+        XCTAssertEqual(runner.followUpResults[review.id]?.requestID, requestID)
+        XCTAssertNil(runner.followUpResults[review.id]?.version)
+        XCTAssertEqual(try rows(store.path, "SELECT status FROM checkpoints WHERE id = 'review-gate'"), ["pending"])
+        XCTAssertEqual(store.reportRevisions(runId: review.id).map(\.markdown), ["Original report", "Earlier follow-up"])
+    }
+
     private func installLauncherStub(_ script: String, in project: URL) throws {
         let launcher = project.appendingPathComponent(".pi/runtime/pi")
         try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
