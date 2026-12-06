@@ -641,7 +641,7 @@ function stripVerifiedVerbatimQuotes(line: string, foldedSources: readonly strin
   });
 }
 
-const MARKET_STANDARD_RE = /\b(?:(?:below|above|off|non)[- ]market(?:[- ]standard)?|market[- ]standard|industry[- ]standard|market\s+(?:practice|norms?|benchmarks?|expectations?|convention)|industry\s+(?:practice|norms?|benchmarks?)|commercially\s+standard)\b/i;
+const MARKET_STANDARD_RE = /\b(?:(?:below|above|off|non)[- ]market(?:[- ]standard)?|market[- ]standard|industry[- ]standard|market\s+(?:practice|norms?|benchmarks?|expectations?|convention)|industry\s+(?:practice|norms?|benchmarks?)|commercially\s+standard)\b/gi;
 
 const UNSTATED_MOTIVE_RE = new RegExp(
   [
@@ -771,9 +771,10 @@ function checkSemanticAbstentionLine(
   //     Only exempt operative contractual standard wording (e.g. "Vendor shall maintain industry-standard
   //     security controls") on genuinely proposed drafting lines — never evaluative market-benchmark claims
   //     (e.g. "The cap is below market standard").
-  const marketMatch = MARKET_STANDARD_RE.exec(plain);
-  if (marketMatch && (!isProposed || EVALUATIVE_MARKET_RE.test(plain))) {
-    const phrase = marketMatch[0].trim();
+  const marketMatches = !isProposed || EVALUATIVE_MARKET_RE.test(plain)
+    ? plain.matchAll(MARKET_STANDARD_RE)
+    : [];
+  for (const [phrase] of marketMatches) {
     const inRecord = new RegExp(`\\b${escapeRegex(phrase).replace(/\\ |-/g, "[-\\s]+")}\\b`, "i").test(fullRecord);
     if (!inRecord) {
       const key = `market:${phrase.toLowerCase()}`;

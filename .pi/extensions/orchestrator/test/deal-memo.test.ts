@@ -63,6 +63,38 @@ test("Deal Memo reviews the synthesis before finalization and guards the origina
   assert.equal(exportStep.as, "report");
 });
 
+test("Deal Memo synthesis checks every market assertion in a sentence", t => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-memo-market-"));
+  const db = new RunStore(cwd);
+  t.after(() => { db.close(); rmSync(cwd, { recursive: true, force: true }); });
+  const source = "The warranty terms follow industry practice and the insurance terms follow market practice.";
+  const unsupported = "the liability cap reflects market expectations";
+  const original = "agreement.md";
+  const exported = "export.md";
+  const parentExport = "# Due diligence - Synthetic transaction\n\nThe warranty and insurance terms were reviewed.";
+  writeFileSync(path.join(cwd, original), source);
+  writeFileSync(path.join(cwd, exported), parentExport);
+  db.createRun({ id: "parent", workflow: "due-diligence", title: "Diligence", params: { target: original } });
+  db.finishRun("parent", { status: "completed", resultMarkdown: parentExport }, { checkpointId: "parent-final" });
+  db.createRun({ id: "memo", workflow: "deal-memo", title: "Memo", params: { target: exported, parent_run_id: "parent" } });
+
+  const handlers = new Map<string, Function>();
+  registerReportGrounding({ on: (name: string, hook: Function) => handlers.set(name, hook) } as any, () => db);
+  const ctx = { cwd, sessionManager: { getSessionFile: () => undefined, getSessionDir: () => cwd } };
+  handlers.get("before_agent_start")!({ prompt: synthesis.task.replace("{params.run_id}", "memo") }, ctx);
+  const submit = (body: string) => handlers.get("tool_call")!({
+    toolName: "pi_agents_submit_result", input: { result: "## Executive summary\n\n" + body },
+  }, ctx);
+
+  assert.equal(submit(source), undefined);
+  const mixed = submit(`${source.slice(0, -1)}, but ${unsupported}.`);
+  assert.equal(mixed?.block, true);
+  assert.match(mixed.reason, /semantic abstention attempt 1\/2/);
+  assert.match(mixed.reason, /"market expectations"/);
+  assert.doesNotMatch(mixed.reason, /"industry practice"|"market practice"/);
+  assert.equal(submit(source), undefined);
+});
+
 test("Conditions Precedent prose uses the native submission tool only after structural checks", () => {
   const heading = "Conditions Precedent";
   const complete = "## Conditions Precedent\n\n**Material findings:**\n- Consent is outstanding. [R-1]";
