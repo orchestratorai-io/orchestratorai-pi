@@ -80,6 +80,46 @@ final class OverridesStopResumeTests: XCTestCase {
 
     // MARK: 8. Stop
 
+    @MainActor
+    func testDeselectedGateDecisionDoesNotWriteToJournal() async throws {
+        let (store, dir) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seedRun(store.path, id: "first", status: "running")
+        try seedRun(store.path, id: "second", status: "running")
+        let now = RunStore.timestamp()
+        try seed(store.path, sql: """
+        UPDATE runs SET updated_at = '\(now)';
+        INSERT INTO checkpoints (id, run_id, kind, title, status, requested_at) VALUES
+          ('first-gate', 'first', 'gate', 'Review the first draft', 'pending', '\(now)'),
+          ('second-gate', 'second', 'gate', 'Review the second draft', 'pending', '\(now)');
+        """)
+        let runner = PiRunner()
+        let attached = await runner.attach(projectDirectory: dir)
+        XCTAssertTrue(attached)
+        runner.select(runId: "first")
+        let first = try XCTUnwrap(runner.selectedRun)
+        guard case .awaitingGate(let gate) = runner.reviewState(for: first) else {
+            return XCTFail("Expected a pending gate for the first run")
+        }
+
+        runner.select(runId: "second")
+        XCTAssertFalse(runner.decide(checkpoint: gate, approved: true, comment: "Continue."))
+        runner.select(runId: nil)
+        XCTAssertFalse(runner.decide(checkpoint: gate, approved: false, comment: "Revise the draft."))
+        XCTAssertEqual(store.checkpoints(runId: "first"), [gate])
+        XCTAssertTrue(store.events(runId: "first").isEmpty)
+        XCTAssertEqual(store.checkpoints(runId: "second").map(\.status), ["pending"])
+        XCTAssertTrue(store.events(runId: "second").isEmpty)
+        XCTAssertNil(runner.errorMessage)
+
+        runner.select(runId: "first")
+        let note = "Review the term.\nKeep the existing definition."
+        XCTAssertTrue(runner.decide(checkpoint: gate, approved: false, comment: note))
+        XCTAssertEqual(store.checkpoints(runId: "first").map(\.status), ["changes_requested"])
+        XCTAssertEqual(store.checkpoints(runId: "first").first?.decisionComment, note)
+        XCTAssertEqual(store.events(runId: "first").map(\.type), ["checkpoint_decided"])
+    }
+
     func testCheckpointDecisionJournalFailureRollsBackAndAllowsRetry() throws {
         let (store, dir) = try makeStore()
         defer { try? FileManager.default.removeItem(at: dir) }
