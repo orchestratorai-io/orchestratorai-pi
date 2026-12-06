@@ -31,15 +31,24 @@ export interface GuardResult { guard: ReportGuardName; rubric: string; decision:
 // ------------------------------------------------------------------ text helpers
 
 const TEXT_EXT = /\.(md|markdown|txt|text)$/i;
+const recordDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/** Read files and folders (recursively) as plain-text documents. Names are relative to baseDir. */
+/** Read files and folders recursively as UTF-8 documents with names relative to baseDir. */
 export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[] {
   const out: Doc[] = [];
   const seen = new Set<string>();
   const add = (full: string) => {
     if (out.length >= maxFiles || seen.has(full)) return;
     seen.add(full);
-    out.push({ name: path.relative(baseDir, full) || path.basename(full), text: fs.readFileSync(full, "utf8") });
+    const name = path.relative(baseDir, full) || path.basename(full);
+    const bytes = fs.readFileSync(full);
+    let text: string;
+    try {
+      text = recordDecoder.decode(bytes);
+    } catch (cause) {
+      throw new Error(`Record document '${name}' is not valid UTF-8`, { cause });
+    }
+    out.push({ name, text });
   };
   const walk = (full: string) => {
     for (const e of fs.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {

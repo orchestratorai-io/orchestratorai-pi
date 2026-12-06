@@ -523,6 +523,35 @@ test("folders load recursively and skip READMEs", () => {
   assert.throws(() => loadDocs(["missing.md"], dir), /not found/);
 });
 
+test("citation guard requires review when a record document cannot be decoded as UTF-8", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guards-encoding-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "room"));
+  const report = "Counsel received the signed agreement on May 14, 2024.";
+  fs.writeFileSync(path.join(dir, "room", "agreement.md"), report);
+  const notes = path.join(dir, "room", "notes.txt");
+  fs.writeFileSync(notes, "Résumé of the meeting.", "latin1");
+
+  let calls = 0;
+  const client = stub(() => {
+    calls++;
+    return { asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 };
+  });
+  const check = () => runGuards({ client, rubrics }, { step: "report", checks: [{ guard: "citations", record: ["room"] }] }, {
+    report, params: {}, projectDir: dir,
+  });
+  const result = await check();
+  assert.equal(result.decision, "review");
+  assert.match(result.markdown, /Record document 'room\/notes.txt' is not valid UTF-8/);
+  assert.equal(calls, 0);
+
+  const text = "\uFEFFRésumé of the meeting.";
+  fs.writeFileSync(notes, text, "utf8");
+  assert.deepEqual(loadDocs(["room/notes.txt"], dir), [{ name: "room/notes.txt", text }]);
+  assert.equal((await check()).decision, "pass");
+  assert.equal(calls, 1);
+});
+
 test("citations: an invented date blocks even when the model calls it supported", async () => {
   const rubric = rubrics.get("citation-in-record")!;
   const client = stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 }));
