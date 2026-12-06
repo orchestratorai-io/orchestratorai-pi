@@ -342,6 +342,10 @@ struct ContentView: View {
 
     private func reloadProject() {
         projectDirectory = PiEnvironment.findProjectDirectory()
+        refreshProjectContents()
+    }
+
+    private func refreshProjectContents() {
         let seenGroups = Set(workflows.map(\.groupId))
         workflows = LegalWorkflowCatalog.workflows(projectDirectory: projectDirectory)
         // A group only a user's own workflow names starts expanded, like Legal's five.
@@ -389,7 +393,8 @@ struct ContentView: View {
     }
 
     private func openSavedWorkflow(_ version: WorkflowCustomization.Version) {
-        reloadProject()
+        // Select the saved version in the workspace where the sheet wrote it.
+        refreshProjectContents()
         expandedGroups.insert(WorkflowCustomization.group)
         sidebarSelection = .workflow(version.id)
         selectedWorkflow = version.id
