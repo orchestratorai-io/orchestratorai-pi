@@ -244,6 +244,68 @@ final class VerbatimAndDeleteTests: XCTestCase {
     }
 
     @MainActor
+    func testDelayedExitUpdatesTheOwningRunWithoutChangingTheOtherMatterView() async throws {
+        let (store, project) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: project) }
+        let trust = project.appendingPathComponent("fixture-trust.json")
+        let canonical = project.standardizedFileURL.resolvingSymlinksInPath().path
+        try JSONSerialization.data(withJSONObject: [canonical: true]).write(to: trust)
+        try seed(store.path, sql: """
+            INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+            VALUES ('interrupted', 'contract-review', 'First matter', '{}', 'stopped', '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z'),
+                   ('review', 'contract-review', 'Second matter', '{}', 'completed', '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z');
+            INSERT INTO report_revisions (run_id, version, stage, created_at, markdown)
+            VALUES ('review', 1, 'completed', '2026-11-23T18:00:00Z', 'Second matter report');
+            """)
+        try installLauncherStub("""
+            #!/bin/sh
+            IFS= read -r request || exit 1
+            : > .fixture-started
+            while test ! -f .fixture-finish; do /bin/sleep 0.01; done
+            exit 1
+            """, in: project)
+
+        let runner = PiRunner(trustFile: trust)
+        runner.attach(projectDirectory: project)
+        defer { runner.stop() }
+        let run = try XCTUnwrap(store.run(id: "interrupted"))
+        runner.resume(run: run, project: project, model: "fixture", fallbackModel: "fixture")
+        let marker = project.appendingPathComponent(".fixture-started").path
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: marker) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+        XCTAssertTrue(runner.isRunning)
+
+        try seed(store.path, sql: "UPDATE runs SET status = 'running' WHERE id = 'interrupted'")
+        runner.refresh()
+        for _ in 0..<200 where runner.selectedRun?.status != "running" {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(runner.selectedRun?.status, "running")
+
+        runner.select(runId: "review")
+        for _ in 0..<200 where runner.reportRevisions.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(runner.reportRevisions.map(\.markdown), ["Second matter report"])
+        XCTAssertEqual(runner.status, "Ready")
+        try Data().write(to: project.appendingPathComponent(".fixture-finish"), options: .atomic)
+        for _ in 0..<200 where runner.isRunning {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertEqual(runner.selectedRun?.id, "review")
+        XCTAssertEqual(runner.reportRevisions.map(\.markdown), ["Second matter report"])
+        XCTAssertEqual(runner.status, "Ready")
+        XCTAssertNil(runner.errorMessage)
+        let stopped = try XCTUnwrap(store.run(id: run.id))
+        XCTAssertEqual(stopped.status, "stopped")
+        XCTAssertTrue(stopped.error?.contains("exit 1") == true)
+    }
+
+    @MainActor
     func testPromptRejectionReleasesResumeAndFollowUpWithoutChangingSavedReview() async throws {
         let (store, project) = try makeStore()
         defer { try? FileManager.default.removeItem(at: project) }

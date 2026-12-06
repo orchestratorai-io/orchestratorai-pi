@@ -13,6 +13,7 @@ final class PiRunner: ObservableObject {
             // Reads are off the main thread now: until the new run's arrive, show
             // nothing rather than the previous run's journal under the new title.
             guard selectedRunId != oldValue else { return }
+            status = "Ready"
             events = []
             stepOutputs = []
             liveText = []
@@ -77,6 +78,11 @@ final class PiRunner: ObservableObject {
 
     var selectedRun: RunRecord? {
         runs.first { $0.id == selectedRunId }
+    }
+
+    private var isViewingActiveRun: Bool {
+        guard let activeRunId, let activeRunStore else { return false }
+        return selectedRunId == activeRunId && store?.path == activeRunStore.path
     }
 
     func checkpoints(for runId: String) -> [CheckpointRecord] {
@@ -181,7 +187,7 @@ final class PiRunner: ObservableObject {
         }
         if activeRunStore?.path == store?.path, let activeRunId, let run = runs.first(where: { $0.id == activeRunId }) {
             let state = reviewState(for: run)
-            status = state.label
+            if isViewingActiveRun { status = state.label }
             // Only tear the process down once the run has actually been live under it.
             // A resume launches Pi against a run the store still has as `stopped`, and
             // `launchPi` ends by refreshing — so this used to kill the Pi process it had
@@ -326,7 +332,7 @@ final class PiRunner: ObservableObject {
                 guard self.process === process else { return }
                 self.outputPipe?.fileHandleForReading.readabilityHandler = nil
                 self.isRunning = false
-                if process.terminationStatus == PiEnvironment.runtimePreflightExit && launchStore.path == self.store?.path {
+                if process.terminationStatus == PiEnvironment.runtimePreflightExit && self.isViewingActiveRun {
                     self.status = "Pi runtime unavailable"
                     self.errorMessage = PiEnvironment.runtimeSetupMessage + " Run .pi/runtime/pi --check for details."
                 }
@@ -335,7 +341,7 @@ final class PiRunner: ObservableObject {
                         ? "Pi exited before the workflow finished."
                         : "Pi stopped (exit \(process.terminationStatus)). Check that Ollama is running and the model is available."
                     launchStore.markOrphaned(runId: activeRunId, message: reason)
-                    if self.store?.path == launchStore.path { self.errorMessage = reason }
+                    if self.isViewingActiveRun { self.errorMessage = reason }
                 }
                 self.activeRunId = nil
                 self.activeRunStore = nil
@@ -505,7 +511,7 @@ final class PiRunner: ObservableObject {
                 let elapsed = LaunchWatchdog.seconds(clock.now - started)
                 switch LaunchWatchdog.verdict(elapsed: elapsed, replied: self.launchReplied, runWentLive: live, command: command) {
                 case .timedOut(let message):
-                    if self.activeRunStore?.path == self.store?.path {
+                    if self.isViewingActiveRun {
                         self.errorMessage = message
                         self.status = "Could not launch"
                     }
@@ -662,11 +668,13 @@ final class PiRunner: ObservableObject {
     private func handle(line: Data) {
         guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let type = event["type"] as? String else { return }
-        let attachedToLaunch = activeRunStore?.path == store?.path
+        // The process still owns its lifecycle when the attorney opens another matter.
+        // Only the selected run's transport may publish status and alerts into its view.
+        let showFeedback = isViewingActiveRun
         switch type {
         case "response":
             guard !launchReplied, let activeRunId, let error = Self.promptRejection(event, id: activeRunId) else { return }
-            if attachedToLaunch {
+            if showFeedback {
                 errorMessage = error
                 status = "Could not launch"
             }
@@ -680,24 +688,24 @@ final class PiRunner: ObservableObject {
                 launchWatchdog = nil
             }
             if reply["ok"] as? Bool == true {
-                if attachedToLaunch {
+                if showFeedback {
                     status = reply["op"] as? String == "resume" ? "Workflow resumed" : "Workflow running"
                     if let warnings = reply["warnings"] as? [String], !warnings.isEmpty {
                         errorMessage = "Pi warnings: " + warnings.joined(separator: " · ")
                     }
                 }
             } else {
-                if attachedToLaunch {
+                if showFeedback {
                     errorMessage = reply["error"] as? String ?? "The workflow could not be started."
                     status = "Failed"
                 }
                 finishActiveProcess()
             }
             refresh()
-        case "extension_error" where attachedToLaunch:
+        case "extension_error" where showFeedback:
             let detail = (event["error"] as? String) ?? (event["message"] as? String)
             errorMessage = detail.map { "Pi extension error: \($0)" } ?? "Pi extension error."
-        case "extension_ui_request" where attachedToLaunch:
+        case "extension_ui_request" where showFeedback:
             if event["method"] as? String == "notify",
                event["notifyType"] as? String == "error",
                let message = event["message"] as? String {
