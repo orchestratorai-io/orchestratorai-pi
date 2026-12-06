@@ -168,6 +168,30 @@ test("after a resume, a gate left pending for a different question is cancelled,
   }
 });
 
+test("a failed gate request event leaves no checkpoint and a retry records both", async () => {
+  const { db, run, app, cleanup } = setup();
+  try {
+    app.exec(`CREATE TRIGGER reject_gate_request BEFORE INSERT ON run_events
+      WHEN NEW.type = 'gate_requested' BEGIN
+        SELECT RAISE(ABORT, 'gate request event could not be written');
+      END;`);
+    const params = { title: TITLE, summary: "Which document did you review?" };
+    await assert.rejects(attorneyGate(db, run, params, undefined, OPTS), /gate request event could not be written/);
+    assert.deepEqual(app.prepare("SELECT id FROM checkpoints WHERE run_id = ?").all(run.id), []);
+
+    app.exec("DROP TRIGGER reject_gate_request");
+    const retry = attorneyGate(db, run, params, undefined, OPTS);
+    const checkpointId = decidePending(app, run.id, "approved", "The signed copy.");
+    assert.equal((await retry).details.checkpointId, checkpointId);
+    const requests = app.prepare(
+      "SELECT payload_json FROM run_events WHERE run_id = ? AND type = 'gate_requested'",
+    ).all(run.id) as Array<{ payload_json: string }>;
+    assert.deepEqual(requests.map(row => JSON.parse(row.payload_json)), [{ checkpointId }]);
+  } finally {
+    cleanup();
+  }
+});
+
 test("after a resume, a decision made while Pi was down is used, not asked again", async () => {
   const { db, run, app, cleanup } = setup();
   try {

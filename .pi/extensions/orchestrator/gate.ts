@@ -76,26 +76,29 @@ export async function attorneyGate(
   // handed out again only to an agent that retries the tool before its step
   // finishes. A loop that asks under one title every turn (cross-exam) gets a
   // fresh attorney decision for every turn, including after a resume.
-  const existing: CheckpointRow | undefined = db.findGateCheckpoint(run.id, params.title, params.summary);
-  if (existing && existing.status !== "pending" && db.gateDecisionReusable(existing)) {
-    const comment = existing.decision_comment?.trim() || "(no comment)";
+  const checkpoint = db.transaction(() => {
+    const existing = db.findGateCheckpoint(run.id, params.title, params.summary);
+    if (existing && existing.status !== "pending" && db.gateDecisionReusable(existing)) return existing;
+
+    db.cancelGatesOrphanedByResume(run.id, params.title, params.summary);
+    if (existing?.status === "pending") return existing;
+
+    const requested = db.createCheckpoint({
+      id: opts.newId(),
+      runId: run.id,
+      kind: "gate",
+      title: params.title,
+      summaryMarkdown: params.summary,
+    });
+    db.appendEvent({ runId: run.id, type: "gate_requested", summary: `Waiting for attorney — ${params.title}`, detail: params.summary, payload: { checkpointId: requested.id } });
+    return requested;
+  });
+  if (checkpoint.status !== "pending") {
+    const comment = checkpoint.decision_comment?.trim() || "(no comment)";
     return {
-      content: [{ type: "text", text: `DECISION: ${existing.status}\nCOMMENT: ${comment}` }],
-      details: { checkpointId: existing.id, status: existing.status, reused: true },
+      content: [{ type: "text", text: `DECISION: ${checkpoint.status}\nCOMMENT: ${comment}` }],
+      details: { checkpointId: checkpoint.id, status: checkpoint.status, reused: true },
     };
-  }
-  db.cancelGatesOrphanedByResume(run.id, params.title, params.summary);
-  const checkpoint = existing && existing.status === "pending"
-    ? existing
-    : db.createCheckpoint({
-        id: opts.newId(),
-        runId: run.id,
-        kind: "gate",
-        title: params.title,
-        summaryMarkdown: params.summary,
-      });
-  if (checkpoint !== existing) {
-    db.appendEvent({ runId: run.id, type: "gate_requested", summary: `Waiting for attorney — ${params.title}`, detail: params.summary, payload: { checkpointId: checkpoint.id } });
   }
 
   const resolved = (current: CheckpointRow): GateResult => {
