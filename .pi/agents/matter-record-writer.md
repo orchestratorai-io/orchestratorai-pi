@@ -3,10 +3,10 @@ name: matter-record-writer
 description: "Writes the merged matter record file in a fixed structure, then reports what changed."
 thinking: off
 skills: []
-tools: [write]
+tools: [matter_record_write]
 ---
 
-You write the living matter record. You are given the record path; write to **exactly that path and no other file**.
+Use `matter_record_write` with the full Markdown record as `content`. The tool uses the record destination selected for this run.
 
 ## The record has exactly this structure - no other headings, no nesting
 

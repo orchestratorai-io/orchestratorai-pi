@@ -52,6 +52,7 @@ import { runFollowUp } from "./follow-up.ts";
 import { registerDiligenceEvidence } from "./diligence-evidence.ts";
 import { diligenceEvidenceRecord, registerDiligenceAnalyst } from "./diligence-analyst.ts";
 import { registerReportGrounding } from "./report-grounding.ts";
+import { MATTER_RECORD_TOOL, matterRecordLaunch, writeMatterRecord } from "./matter-record-write.ts";
 
 const CALLER = "orchestratorai";
 const REPLY_TYPE = "orchestrator:reply";
@@ -154,6 +155,24 @@ export default function orchestrator(pi: any) {
   pi.on("before_provider_request", ({ payload }: { payload: unknown }, ctx: any) =>
     ollamaThinkingPayload(payload, ctx.model, pi.getThinkingLevel()));
   if (process.env.PI_AGENTS_DEPTH) {
+    // Only the matter writer and validator opt into this tool. Its input is
+    // the complete record text. The destination comes from the run journal.
+    pi.registerTool({
+      name: MATTER_RECORD_TOOL,
+      label: "Write matter record",
+      description: "Save the complete living matter record to the destination selected when this intake was launched.",
+      defaultActive: false,
+      parameters: Type.Object({ content: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+      async execute(_id, { content }, signal, _onUpdate, ctx) {
+        signal?.throwIfAborted();
+        const dir = ctx.sessionManager.getSessionDir();
+        const db = openStore(ctx.cwd);
+        const piRunId = path.basename(dir);
+        const run = path.basename(path.dirname(dir)) === "pi-agents" ? db.findRunByPiId(piRunId) : undefined;
+        writeMatterRecord(matterRecordLaunch(db.projectDir, piRunId, run), content);
+        return { content: [{ type: "text", text: "Saved the living matter record." }], details: {} };
+      },
+    });
     registerRequiredSource(pi);
     const selectExact = registerDiligenceAnalyst(pi, openStore);
     pi.registerTool({

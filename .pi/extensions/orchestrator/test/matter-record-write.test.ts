@@ -1,0 +1,89 @@
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+import {
+  DEFAULT_MATTER_RECORD, matterRecordDestination, matterRecordLaunch, writeMatterRecord,
+} from "../matter-record-write.ts";
+
+const launch = { project: "/workspace", batch: "incoming", record: "records/matter.md" };
+
+test("record authorization comes from the active matter launch and supports the workflow default", () => {
+  const piRunId = "current";
+  const run = {
+    workflow: "persistent-case-team", status: "running" as const,
+    pi_run_id: piRunId, params_json: JSON.stringify({ target: launch.batch, matter_record: launch.record }),
+  };
+  assert.deepEqual(matterRecordLaunch(launch.project, piRunId, run), launch);
+  assert.equal(matterRecordLaunch(launch.project, piRunId, {
+    ...run, params_json: JSON.stringify({ target: launch.batch }),
+  }).record, DEFAULT_MATTER_RECORD);
+  for (const unavailable of [
+    undefined,
+    { ...run, workflow: "document-onboarding" },
+    { ...run, pi_run_id: "previous" },
+    { ...run, status: "stopped" as const },
+    { ...run, params_json: JSON.stringify({ target: launch.batch, matter_record: "" }) },
+  ]) {
+    assert.throws(() => matterRecordLaunch(launch.project, piRunId, unavailable), /no active matter intake/);
+  }
+});
+
+test("record destination decision protects the input directory and requires a verified regular output", () => {
+  const entry = (ino: bigint, kind: "file" | "directory" | "link", nlink = 1n) => ({
+    dev: 1n, ino, nlink, mode: 0o640n,
+    isFile: () => kind === "file", isDirectory: () => kind === "directory",
+  });
+  const directories = new Map([
+    ["/", entry(1n, "directory")], [launch.project, entry(2n, "directory")],
+    ["/workspace/incoming", entry(3n, "directory")], ["/workspace/records", entry(4n, "directory")],
+    ["/workspace/INCOMING", entry(3n, "directory")],
+  ]);
+  const destination = path.join(launch.project, launch.record);
+  let existing = entry(5n, "file");
+  const files = {
+    lstat: (file: string) => file === destination ? existing : directories.get(file),
+    stat(file: string) {
+      const directory = directories.get(file);
+      if (!directory) throw new Error("Missing directory");
+      return directory;
+    },
+    realpath: (file: string) => file,
+  };
+  assert.deepEqual(matterRecordDestination(launch, files), { file: destination, mode: 0o640 });
+  assert.throws(() => matterRecordDestination({ ...launch, record: "incoming/source.md" }, files), /read-only/);
+  assert.throws(() => matterRecordDestination({ ...launch, record: "INCOMING/record.md" }, files), /read-only/);
+  assert.throws(() => matterRecordDestination(launch, {
+    ...files,
+    realpath: () => "/workspace/incoming",
+  }), /read-only/);
+  assert.throws(() => matterRecordDestination({ ...launch, batch: "missing" }, files), /Missing directory/);
+  for (const entryType of [entry(5n, "link"), entry(5n, "directory"), entry(5n, "file", 2n)]) {
+    existing = entryType;
+    assert.throws(() => matterRecordDestination(launch, files), /Could not verify/);
+  }
+});
+
+test("authorized record creation and replacement preserve the source and unrelated files", t => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "matter-record-test-"));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  const batch = path.join(project, launch.batch);
+  const source = path.join(batch, "source.md");
+  const sibling = path.join(project, "other.md");
+  const record = path.join(project, launch.record);
+  fs.mkdirSync(batch);
+  fs.writeFileSync(source, "Incoming source");
+  fs.writeFileSync(sibling, "Other matter");
+
+  writeMatterRecord({ ...launch, project }, "First record");
+  assert.equal(fs.readFileSync(record, "utf8"), "First record");
+  assert.equal(fs.statSync(record).mode & 0o777, 0o600);
+  fs.chmodSync(record, 0o640);
+  writeMatterRecord({ project, batch, record }, "Updated record");
+  assert.equal(fs.readFileSync(record, "utf8"), "Updated record");
+  assert.equal(fs.statSync(record).mode & 0o777, 0o640);
+  assert.equal(fs.readFileSync(source, "utf8"), "Incoming source");
+  assert.equal(fs.readFileSync(sibling, "utf8"), "Other matter");
+  assert.deepEqual(fs.readdirSync(path.dirname(record)), ["matter.md"]);
+});
