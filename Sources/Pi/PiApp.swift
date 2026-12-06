@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import SwiftUI
 import Textual
@@ -27,19 +28,48 @@ enum SourcePreview: Equatable, Sendable {
     case unreadable
 
     static func savedURL(for run: RunRecord, launch: WorkflowLaunchSpec?, project: URL) -> URL? {
+        guard launch?.inputKind != LaunchInputKind.none else { return nil }
         if let source = run.sourceDocument, source.hasPrefix("/") {
-            return URL(fileURLWithPath: source)
+            return workspaceURL(for: source, project: project)
         }
-        // A saved run can have its input in the workflow parameters alone.
-        guard let launch, launch.inputKind != .none,
-              let source = run.params[launch.fileParam], !source.isEmpty else { return nil }
-        return source.hasPrefix("/") ? URL(fileURLWithPath: source) : project.appendingPathComponent(source)
+        // The declared input parameter takes precedence over a relative journal
+        // label. Treat a relative sourceDocument as a path only for file/folder workflows.
+        guard let launch else { return nil }
+        let source = run.params[launch.fileParam].flatMap { $0.isEmpty ? nil : $0 } ?? run.sourceDocument
+        guard let source else { return nil }
+        return workspaceURL(for: source, project: project)
     }
 
-    static func load(_ url: URL, maxEntries: Int = 200) async -> SourcePreview {
+    private static func workspaceURL(for source: String, project: URL) -> URL? {
+        guard !source.isEmpty, !source.utf8.contains(0),
+              let root = canonicalPath(project.path) else { return nil }
+        let prefix = root == "/" ? root : root + "/"
+        let path = source.hasPrefix("/") ? source : prefix + source
+        guard let resolved = canonicalPath(path),
+              resolved.utf8.elementsEqual(root.utf8) || resolved.utf8.starts(with: prefix.utf8) else { return nil }
+        return URL(fileURLWithPath: resolved, isDirectory: false)
+    }
+
+    private static func canonicalPath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(validatingCString: resolved)
+    }
+
+    static func load(_ url: URL, inWorkspace project: URL? = nil, maxEntries: Int = 200) async -> SourcePreview {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: read(url, maxEntries: maxEntries))
+                let readableURL: URL
+                if let project {
+                    guard let contained = workspaceURL(for: url.path, project: project) else {
+                        continuation.resume(returning: .unreadable)
+                        return
+                    }
+                    readableURL = contained
+                } else {
+                    readableURL = url
+                }
+                continuation.resume(returning: read(readableURL, maxEntries: maxEntries))
             }
         }
     }
@@ -62,8 +92,13 @@ enum SourcePreview: Equatable, Sendable {
     }
 }
 
-private struct SourcePreviewContent: View {
+private struct SourceSelection: Hashable {
     let url: URL
+    var workspace: URL? = nil
+}
+
+private struct SourcePreviewContent: View {
+    let source: SourceSelection
     @State private var preview: SourcePreview?
 
     var body: some View {
@@ -116,7 +151,7 @@ private struct SourcePreviewContent: View {
             }
         }
         .task {
-            let result = await SourcePreview.load(url)
+            let result = await SourcePreview.load(source.url, inWorkspace: source.workspace)
             guard !Task.isCancelled else { return }
             preview = result
         }
@@ -192,7 +227,7 @@ struct ContentView: View {
     nonisolated static let defaultModel = "qwen3.6:35b-mlx"
 
     @StateObject private var runner = PiRunner()
-    @State private var selectedFile: URL?
+    @State private var sourceSelection: SourceSelection?
     @State private var showingImporter = false
     @State private var paramValues: [String: String] = [:]
     @State private var model = ContentView.defaultModel
@@ -223,6 +258,8 @@ struct ContentView: View {
     }
 
     private var customizer: WorkflowCustomization { WorkflowCustomization(projectDirectory: projectDirectory) }
+
+    private var selectedFile: URL? { sourceSelection?.url }
 
     private var activeWorkflow: WorkflowDefinition? {
         DetailSelection.activeWorkflow(selected: selectedWorkflow, openRun: runner.selectedRun, in: workflows)
@@ -356,7 +393,7 @@ struct ContentView: View {
             guard !DetailSelection.isOpening(runner.selectedRun, workflow: selectedWorkflow) else { return }
             reviewDecisionComment = ""
             gateDecisionComment = ""
-            selectedFile = nil
+            sourceSelection = nil
             runner.select(runId: nil)
             resetParams()
         }
@@ -366,7 +403,7 @@ struct ContentView: View {
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result {
-                selectedFile = urls.first
+                sourceSelection = urls.first.map { SourceSelection(url: $0) }
             }
         }
         .alert("OrchestratorAI - Pi", isPresented: Binding(
@@ -496,7 +533,7 @@ struct ContentView: View {
     private func startNewRun() {
         reviewDecisionComment = ""
         gateDecisionComment = ""
-        selectedFile = nil
+        sourceSelection = nil
         runner.select(runId: nil)
         resetParams()
     }
@@ -507,7 +544,8 @@ struct ContentView: View {
         selectedWorkflow = run.workflow
         runner.select(runId: run.id)
         let launch = workflows.first(where: { $0.id == run.workflow })?.launch
-        selectedFile = SourcePreview.savedURL(for: run, launch: launch, project: projectDirectory)
+        sourceSelection = SourcePreview.savedURL(for: run, launch: launch, project: projectDirectory)
+            .map { SourceSelection(url: $0, workspace: projectDirectory) }
         // The run's saved params over the defaults of its own workflow (not the one shown before).
         resetParams()
         // Show the run's own model, so Resume runs on it unless the attorney types another.
@@ -770,7 +808,7 @@ struct ContentView: View {
                             runner.errorMessage = "Demo sample missing: \(sample.relativePath)"
                             return
                         }
-                        selectedFile = url
+                        sourceSelection = SourceSelection(url: url)
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: selectedFile?.path == url.path ? "checkmark.circle.fill" : "doc.text")
@@ -1434,11 +1472,14 @@ struct ContentView: View {
         GroupBox {
             DisclosureGroup(isExpanded: $showingSourcePreview) {
                 if showingSourcePreview {
-                    if let selectedFile {
-                        SourcePreviewContent(url: selectedFile)
-                            .id(selectedFile)
+                    if let sourceSelection {
+                        SourcePreviewContent(source: sourceSelection)
+                            .id(sourceSelection)
+                            .id(displayedRun?.id)
                     } else {
-                        Text("Choose a readable text or Markdown \(activeWorkflow?.fileLabel ?? "document") to preview it here.")
+                        Text(displayedRun == nil
+                             ? "Choose a readable text or Markdown \(activeWorkflow?.fileLabel ?? "document") to preview it here."
+                             : "No saved source is available to preview inside this workspace.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

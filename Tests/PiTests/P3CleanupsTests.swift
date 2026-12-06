@@ -437,9 +437,69 @@ final class P3CleanupsTests: XCTestCase {
           - name: document
         """))
         let restored = try XCTUnwrap(SourcePreview.savedURL(for: run, launch: launch, project: project))
-        XCTAssertEqual(restored.path, source.path)
-        let preview = await SourcePreview.load(restored)
+        XCTAssertEqual(restored.resolvingSymlinksInPath().path, source.resolvingSymlinksInPath().path)
+        let preview = await SourcePreview.load(restored, inWorkspace: project)
         XCTAssertEqual(preview, .text("Draft for review"))
+    }
+
+    func testSavedSourcePreviewResolvesContainedJournalPathsForFileWorkflow() async throws {
+        let (store, project) = try makeStore()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: project) }
+        let file = project.appendingPathComponent("notes.md")
+        try Data("Local notes".utf8).write(to: file)
+        let alias = project.appendingPathComponent("draft.md")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: file)
+        try seed(store.path, sql: """
+        INSERT INTO runs (id, workflow, title, source_document, params_json, status, created_at, updated_at)
+        VALUES ('saved', 'document-review', 'Draft', 'draft.md', '{}', 'completed',
+          '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        """)
+        let run = try XCTUnwrap(store.run(id: "saved"))
+        var launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: document-review"))
+        let restored = try XCTUnwrap(SourcePreview.savedURL(for: run, launch: launch, project: project))
+        XCTAssertEqual(restored.lastPathComponent, file.lastPathComponent)
+        XCTAssertEqual(restored.resolvingSymlinksInPath().path, file.resolvingSymlinksInPath().path)
+        let preview = await SourcePreview.load(restored, inWorkspace: project)
+        XCTAssertEqual(preview, .text("Local notes"))
+
+        launch.inputKind = .none
+        XCTAssertNil(SourcePreview.savedURL(for: run, launch: launch, project: project))
+        XCTAssertNil(SourcePreview.savedURL(for: run, launch: nil, project: project))
+    }
+
+    func testSavedSourcePreviewRejectsCandidatesOutsideCanonicalWorkspace() throws {
+        let (store, project) = try makeStore()
+        let fm = FileManager.default
+        let sibling = URL(fileURLWithPath: project.path + "-sibling", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: project)
+            try? fm.removeItem(at: sibling)
+        }
+        try fm.createDirectory(at: sibling, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let otherFile = sibling.appendingPathComponent("notes.md")
+        try Data().write(to: otherFile)
+        try fm.createSymbolicLink(at: project.appendingPathComponent("alias.md"), withDestinationURL: otherFile)
+        let absolutePath = otherFile.path.replacingOccurrences(of: "'", with: "''")
+        try seed(store.path, sql: """
+        INSERT INTO runs (id, workflow, title, source_document, params_json, status, created_at, updated_at)
+        VALUES
+          ('absolute', 'document-review', 'Draft', '\(absolutePath)', '{}', 'completed',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+          ('relative', 'document-review', 'Draft', 'alias.md', '{}', 'completed',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+          ('parameter', 'document-review', 'Draft', NULL, '{"document":"alias.md"}', 'completed',
+            '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        """)
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: """
+        name: document-review
+        params:
+          - name: document
+        """))
+        for id in ["absolute", "relative", "parameter"] {
+            let run = try XCTUnwrap(store.run(id: id))
+            XCTAssertNil(SourcePreview.savedURL(for: run, launch: launch, project: project), id)
+        }
     }
 
     @MainActor
