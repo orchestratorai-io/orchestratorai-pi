@@ -288,7 +288,7 @@ final class PiRunner: ObservableObject {
             errorMessage = error.localizedDescription
             return
         }
-        stop()
+        guard stop() else { return }
         errorMessage = nil
         guard let json = try? JSONSerialization.data(withJSONObject: request),
               let jsonText = String(data: json, encoding: .utf8) else {
@@ -533,18 +533,21 @@ final class PiRunner: ObservableObject {
         }
     }
 
-    func stop() {
+    @discardableResult
+    func stop() -> Bool {
         if let activeRunId, process?.isRunning == true {
-            send(["type": "prompt", "message": "/orchestrator stop {\"runId\":\"\(activeRunId)\"}"])
-            // Pi is ended on the next line, before it can act on the stop command, so the
-            // app itself marks the run stopped and cancels its waiting gates. Otherwise a
-            // stopped run kept a pending gate card nobody could ever answer.
-            activeRunStore?.markStoppedByUser(runId: activeRunId)
+            // Native Stop owns both the journal transition and the process teardown.
+            // Keep Pi available for a retry if the run and its gates could not be saved.
+            guard activeRunStore?.markStoppedByUser(runId: activeRunId) == true else {
+                errorMessage = "Could not save the interruption. Retry Stop."
+                refresh()
+                return false
+            }
+            errorMessage = nil
         }
         finishActiveProcess()
-        activeRunId = nil
-        isRunning = false
         refresh()
+        return true
     }
 
     private func finishActiveProcess() {
@@ -605,7 +608,7 @@ final class PiRunner: ObservableObject {
     }
 
     func deleteRun(_ run: RunRecord) {
-        if run.id == activeRunId && store?.path == activeRunStore?.path { stop() }
+        if run.id == activeRunId, store?.path == activeRunStore?.path, !stop() { return }
         // Collect the session files before the journal that names them is deleted.
         let files = store?.sessionFiles(runId: run.id) ?? []
         if store?.deleteRun(id: run.id) == true { SessionFiles.remove(files) }

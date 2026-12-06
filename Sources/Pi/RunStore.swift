@@ -587,11 +587,8 @@ final class RunStore: @unchecked Sendable {
     }
 
     /// The attorney pressed Stop: the run is stopped and its waiting gates are
-    /// cancelled, in one transaction. Done here rather than left to the extension's
-    /// `/orchestrator stop`, because the app ends the Pi process right after asking
-    /// and that reply may never come. (`markOrphaned`, for a Pi that died, keeps
-    /// gates pending on purpose so a resume picks them back up.)
-    @discardableResult
+    /// cancelled, in one transaction before the app ends the Pi process.
+    /// `markOrphaned` keeps gates pending so a resume picks them back up.
     func markStoppedByUser(runId: String, message: String = "Stopped by the user.") -> Bool {
         markInterrupted(runId: runId, message: message, cancelCheckpoints: true)
     }

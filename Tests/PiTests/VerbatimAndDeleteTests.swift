@@ -301,6 +301,91 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertEqual(store.reportRevisions(runId: review.id).map(\.markdown), ["Original report", "Earlier follow-up"])
     }
 
+    @MainActor
+    func testNativeStopCommitsTheInterruptionAndEndsPi() async throws {
+        try await checkNativeStop(rejectFirst: false)
+    }
+
+    @MainActor
+    func testNativeStopKeepsPiAndThePendingGateWhenTheJournalWriteFails() async throws {
+        try await checkNativeStop(rejectFirst: true)
+    }
+
+    @MainActor
+    private func checkNativeStop(rejectFirst: Bool) async throws {
+        let (store, project) = try makeStore()
+        defer { try? FileManager.default.removeItem(at: project) }
+        let trust = project.appendingPathComponent("fixture-trust.json")
+        let canonical = project.standardizedFileURL.resolvingSymlinksInPath().path
+        try JSONSerialization.data(withJSONObject: [canonical: true]).write(to: trust)
+        try seed(store.path, sql: """
+            INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+            VALUES ('interrupted', 'contract-review', 'Synthetic', '{}', 'stopped', '2026-11-23T18:00:00Z', '2026-11-23T18:00:00Z');
+            INSERT INTO checkpoints (id, run_id, kind, title, status, requested_at)
+            VALUES ('gate', 'interrupted', 'gate', 'Attorney review', 'pending', '2026-11-23T18:00:00Z');
+            """)
+        try installLauncherStub("""
+            #!/bin/sh
+            IFS= read -r request || exit 1
+            printf '%s' "$$" > .fixture-pid
+            while IFS= read -r request; do :; done
+            """, in: project)
+
+        let runner = PiRunner(trustFile: trust)
+        runner.attach(projectDirectory: project)
+        defer {
+            try? seed(store.path, sql: "DROP TRIGGER IF EXISTS reject_interrupt")
+            runner.stop()
+        }
+        let run = try XCTUnwrap(store.run(id: "interrupted"))
+        runner.resume(run: run, project: project, model: "fixture", fallbackModel: "fixture")
+        let pidFile = project.appendingPathComponent(".fixture-pid")
+        var pid: Int32?
+        for _ in 0..<200 {
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8), let started = Int32(text), started > 0 {
+                pid = started
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let pi = try XCTUnwrap(pid)
+        XCTAssertTrue(runner.isRunning)
+        XCTAssertEqual(kill(pi, 0), 0)
+        try seed(store.path, sql: "UPDATE runs SET status = 'running' WHERE id = 'interrupted'")
+
+        if rejectFirst {
+            try seed(store.path, sql: """
+                CREATE TRIGGER reject_interrupt BEFORE INSERT ON run_events
+                  WHEN NEW.type = 'run_interrupted' BEGIN SELECT RAISE(ABORT, 'interrupt journal failed'); END;
+                """)
+            runner.stop()
+            XCTAssertTrue(runner.isRunning, "A rolled-back interruption must keep the active transport")
+            XCTAssertTrue(runner.errorMessage?.contains("Retry Stop") == true)
+            XCTAssertEqual(kill(pi, 0), 0)
+            XCTAssertEqual(store.run(id: run.id)?.status, "running")
+            XCTAssertEqual(store.checkpoints(runId: run.id).map(\.status), ["pending"])
+            XCTAssertTrue(store.events(runId: run.id).isEmpty)
+            guard runner.isRunning else { return }
+
+            let workflow = WorkflowDefinition(id: run.workflow, title: run.title, icon: "", description: "", groupId: "", status: .ready, launch: nil)
+            runner.start(workflow: workflow, params: [:], sourceDocument: "fixture.md", model: "fixture")
+            XCTAssertEqual(runner.selectedRunId, run.id)
+            runner.deleteRun(run)
+            XCTAssertEqual(store.run(id: run.id)?.status, "running")
+            XCTAssertTrue(runner.isRunning)
+            try seed(store.path, sql: "DROP TRIGGER reject_interrupt")
+        }
+
+        runner.stop()
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertNil(runner.errorMessage)
+        XCTAssertEqual(store.run(id: run.id)?.status, "stopped")
+        XCTAssertEqual(store.checkpoints(runId: run.id).map(\.status), ["cancelled"])
+        XCTAssertEqual(store.events(runId: run.id).map(\.type), ["run_interrupted"])
+        for _ in 0..<200 where kill(pi, 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotEqual(kill(pi, 0), 0, "Pi should exit after the interruption is saved")
+    }
+
     private func installLauncherStub(_ script: String, in project: URL) throws {
         let launcher = project.appendingPathComponent(".pi/runtime/pi")
         try FileManager.default.createDirectory(at: launcher.deletingLastPathComponent(), withIntermediateDirectories: true)
