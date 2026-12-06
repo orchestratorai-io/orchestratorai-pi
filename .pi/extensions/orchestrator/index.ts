@@ -109,7 +109,15 @@ function piAgentsBus(pi: any) {
   return {
     start: (params: { workflow?: string; flow?: unknown; params?: Record<string, string>; label?: string; display?: string }) =>
       request<{ runId: string; warnings?: string[] }>("start", params),
-    stop: (runId: string) => request("stop", { runId }),
+    async stop(runId: string): Promise<void | "not_live"> {
+      try {
+        await request("stop", { runId });
+      } catch (error) {
+        // pi-agents 0.21 reports a missing live controller through this RPC error.
+        if (error instanceof Error && error.message === `run '${runId}' is not live`) return "not_live";
+        throw error;
+      }
+    },
     onRunEvent: (handler: (event: unknown) => void) =>
       pi.events.on(RUN_EVENT_CHANNEL, (envelope: any) => {
         if (envelope?.event) handler(envelope.event);
@@ -276,7 +284,9 @@ export default function orchestrator(pi: any) {
             return;
           }
           case "stop": {
-            reply(await journal.stop(db, parseJsonArg(rawJson), agents.stop));
+            const input = parseJsonArg(rawJson);
+            correlation = { runId: input.runId };
+            reply(await journal.stop(db, input, agents.stop));
             return;
           }
           default:

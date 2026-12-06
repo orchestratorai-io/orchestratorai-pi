@@ -393,6 +393,14 @@ export class Journal {
     this.store()?.releaseOwnedRuns(this.pid);
   }
 
+  private retirePiRun(piRunId: string): void {
+    this.headers.delete(piRunId);
+    forgetNodeNames(piRunId);
+    this.piToLocal.delete(piRunId);
+    this.finishedPi.add(piRunId);
+    if (this.finishedPi.size > 1000) this.finishedPi.delete(this.finishedPi.values().next().value!);
+  }
+
   // Resolve (or lazily create) the local run row for a pi-agents run id.
   private localRunFor(event: TraceEvent, db: RunStore): RunRow | undefined {
     const piRunId = event.type === "run_created" ? event.run?.id : event.runId;
@@ -438,6 +446,8 @@ export class Journal {
     const db = this.store();
     if (!db || typeof event?.type !== "string") return;
 
+    const piRunId = event.type === "run_created" ? event.run?.id : event.runId;
+    if (piRunId && this.finishedPi.has(piRunId)) return;
     if (event.type === "run_created" && event.run) this.headers.set(event.run.id, event.run);
     const run = this.localRunFor(event, db);
     if (!run) return;
@@ -496,20 +506,15 @@ export class Journal {
           { checkpointId: randomUUID() },
         );
       });
-      this.headers.delete(event.runId ?? "");
-      forgetNodeNames(event.runId);
-      if (event.runId) {
-        this.piToLocal.delete(event.runId);
-        this.finishedPi.add(event.runId);
-        if (this.finishedPi.size > 1000) this.finishedPi.delete(this.finishedPi.values().next().value!);
-      }
+      if (event.runId) this.retirePiRun(event.runId);
     } else {
       db.appendEvent(entry);
     }
   }
 
-  async stop(db: RunStore, input: Record<string, unknown>, stopEngine: (piRunId: string) => Promise<unknown>): Promise<Reply> {
+  async stop(db: RunStore, input: Record<string, unknown>, stopEngine: (piRunId: string) => Promise<void | "not_live">): Promise<Reply> {
     const runId = typeof input.runId === "string" ? input.runId : "";
+    const reason = "Stopped by the user.";
     const piRunId = db.transaction(() => {
       const row = db.getRun(runId);
       // The app can mark a row stopped while this Pi still drives the engine run.
@@ -517,15 +522,52 @@ export class Journal {
         || this.piToLocal.get(row.pi_run_id) !== runId) {
         throw new Error(`no live run '${runId}'`);
       }
-      const reason = "Stopped by the user.";
       if (db.cancelPendingCheckpoints(runId, reason) > 0) {
         db.appendEvent({ runId, type: "run_interrupted", summary: "Pending checkpoints cancelled", detail: reason });
       }
       return row.pi_run_id;
     });
     // The abort can immediately produce a terminal event. Commit the user interruption first.
-    await stopEngine(piRunId);
-    return { ok: true, op: "stop", runId };
+    let notLive = false;
+    let detail: string;
+    try {
+      notLive = await stopEngine(piRunId) === "not_live";
+      if (!notLive) return { ok: true, op: "stop", runId };
+      detail = "Pi reports that the engine run is no longer live.";
+    } catch (error) {
+      detail = error instanceof Error ? error.message : String(error);
+    }
+
+    const failure = { ok: false, op: "stop", runId };
+    const row = db.getRun(runId);
+    if (this.piToLocal.get(piRunId) !== runId || row?.pi_run_id !== piRunId) {
+      const message = this.finishedPi.has(piRunId) ? "The run already finished." : "This Pi no longer drives that run.";
+      return { ...failure, error: `Pi did not confirm Stop. ${message} ${detail}` };
+    }
+    if (row.status === "completed" || row.status === "failed") {
+      this.retirePiRun(piRunId);
+      return { ...failure, error: `Pi did not confirm Stop. The run already finished. ${detail}` };
+    }
+
+    try {
+      db.transaction(() => {
+        db.appendEvent({ runId, type: "run_stop_failed", summary: "Pi did not confirm Stop", detail });
+        // An explicit "not live" response lets us release ownership even if a
+        // terminal event is missing. The journal has no result to recover.
+        if (notLive) {
+          db.cancelPendingCheckpoints(runId, reason);
+          db.markFinished(runId, { status: "stopped", error: detail });
+        }
+      });
+    } catch (error) {
+      const journalError = error instanceof Error ? error.message : String(error);
+      return { ...failure, error: `Pi did not confirm Stop. Retry Stop. ${detail} Could not record the Stop outcome. ${journalError}` };
+    }
+    if (notLive) {
+      this.retirePiRun(piRunId);
+      return { ...failure, error: `${detail} You can resume the run.` };
+    }
+    return { ...failure, error: `Pi did not confirm Stop. If the run is still active, retry Stop. ${detail}` };
   }
 
   async start(db: RunStore, input: Record<string, unknown>, fallbackModel: string | undefined): Promise<Reply> {
