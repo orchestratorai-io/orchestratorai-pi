@@ -44,11 +44,14 @@ final class PiRunner: ObservableObject {
     @Published var status = "Ready"
     @Published var isRunning = false
     @Published var errorMessage: String?
-    @Published var storeUnavailable = false
+    @Published private(set) var storeUnavailable = false
+    @Published private(set) var isOpeningStore = false
 
     private(set) var store: RunStore?
     private let trustFile: URL?
     private var projectDirectory: URL?
+    private var storeOpenID: UUID?
+    private let storeOpenQueue = DispatchQueue(label: "ai.orchestrator.pi.store-open", qos: .userInitiated)
     private var process: Process?
     private var inputPipe: Pipe?
     private var outputPipe: Pipe?
@@ -112,34 +115,74 @@ final class PiRunner: ObservableObject {
 
     // MARK: Store
 
-    func attach(projectDirectory: URL) {
+    @discardableResult
+    func attach(projectDirectory: URL) async -> Bool {
         let project = projectDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        guard self.projectDirectory != project || !isOpeningStore else { return false }
+
+        let openID = UUID()
+        storeOpenID = openID
+        isOpeningStore = true
+        stopWatching()
+        refreshCoalescer?.cancel()
+        store = nil
+        reader = nil
+        readInFlight = false
+        readQueued = false
         if self.projectDirectory != project {
             tearDownFollowUp()
             followUpResults = [:]
             selectedRunId = nil
             status = "Ready"
             errorMessage = nil
+            storeUnavailable = false
             apply(RunSnapshot())
         }
         self.projectDirectory = project
-        readInFlight = false
-        readQueued = false
-        store = RunStore(projectDirectory: project)
-        // Background reads get their own connection: the app's writes (decisions, Stop,
-        // Delete) run in transactions on `store`, and a read must not land inside one.
-        reader = store == nil ? nil : RunStore(projectDirectory: project)
-        storeUnavailable = store == nil
-        markOrphanedRuns()
-        // Once, synchronously, so the first selection below sees the runs.
-        if let store { apply(RunSnapshot.load(from: store, selectedRunId: selectedRunId)) }
-        if selectedRunId == nil, let first = runs.first?.id { select(runId: first) }
+
+        let selected = selectedRunId
+        let activeRunId = self.activeRunId
+        let activeStorePath = activeRunStore?.path
+        let opened: (RunStore, RunStore, RunSnapshot)? = await withCheckedContinuation { continuation in
+            storeOpenQueue.async {
+                // Use separate connections so refreshes cannot join the writer's transactions.
+                guard let store = RunStore(projectDirectory: project),
+                      let reader = RunStore(projectDirectory: project) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                Self.markOrphanedRuns(in: store, activeRunId: activeStorePath == store.path ? activeRunId : nil)
+                continuation.resume(returning: (store, reader, RunSnapshot.load(from: reader, selectedRunId: selected)))
+            }
+        }
+
+        // Another project can be attached while SQLite waits for a lock.
+        guard storeOpenID == openID else { return false }
+        defer {
+            storeOpenID = nil
+            isOpeningStore = false
+        }
+        guard let (store, reader, snapshot) = opened else {
+            apply(RunSnapshot(selectedRunId: selectedRunId))
+            storeUnavailable = true
+            return false
+        }
+        self.store = store
+        self.reader = reader
+        apply(snapshot)
+        if selectedRunId == nil, let first = runs.first?.id {
+            select(runId: first)
+        } else if selectedRunId != selected {
+            refresh()
+        }
         schedulePolling()
+        storeUnavailable = false
+        return true
     }
 
-    func retryOpeningStore() {
-        guard storeUnavailable, let projectDirectory else { return }
-        attach(projectDirectory: projectDirectory)
+    func retryOpeningStore() async -> Bool {
+        guard storeUnavailable, !isOpeningStore, let projectDirectory else { return false }
+        return await attach(projectDirectory: projectDirectory)
     }
 
     /// Re-reads the store off the main thread and publishes it. A run streaming text
@@ -291,7 +334,7 @@ final class PiRunner: ObservableObject {
 
     /// One Pi RPC process per launch; `/orchestrator <command> {json}` is the only thing sent.
     private func launchPi(command: String, request: [String: Any], runId: String, model: String) {
-        guard let projectDirectory else { return }
+        guard !isOpeningStore, let projectDirectory else { return }
         // A launched process needs its own journal for a durable native Stop.
         guard let launchStore = store else {
             errorMessage = "Could not open the run journal. Restore access and use Retry in the journal card before starting a workflow."
@@ -537,10 +580,9 @@ final class PiRunner: ObservableObject {
     /// A run left "running" with no live Pi behind it (the app quit, a script ended) can only be
     /// resumed, never finished on its own. Called on attach. Runs launched by scripts are not this
     /// process's children, so this asks whether the Pi that owns the run is still alive.
-    func markOrphanedRuns() {
-        guard let store else { return }
+    private nonisolated static func markOrphanedRuns(in store: RunStore, activeRunId: String?) {
         let now = Date()
-        for run in store.runs() where run.isLive && (run.id != activeRunId || store.path != activeRunStore?.path) {
+        for run in store.runs() where run.isLive && run.id != activeRunId {
             let lastEvent = store.events(runId: run.id).last.flatMap { RunLiveness.parseISO($0.at) }
             if RunLiveness.isOrphaned(run: run, lastEventAt: lastEvent, now: now, pidAlive: RunLiveness.processAlive) {
                 store.markOrphaned(runId: run.id, message: "No live Pi process behind this run (found at launch). Resume to finish it.")

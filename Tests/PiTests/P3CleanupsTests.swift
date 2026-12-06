@@ -93,13 +93,9 @@ final class P3CleanupsTests: XCTestCase {
     }
 
     @MainActor
-    func testJournalRetryAfterStartupLockOpensTheExistingRun() throws {
-        let (store, dir) = try makeStore()
+    func testJournalRetryAfterStartupLockOpensTheExistingRun() async throws {
+        let (store, dir) = try makeSavedJournal()
         defer { try? FileManager.default.removeItem(at: dir) }
-        try seed(store.path, sql: """
-        INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
-        VALUES ('saved', 'contract-review', 'Saved run', '{}', 'completed', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
-        """)
 
         var blocker: OpaquePointer?
         XCTAssertEqual(sqlite3_open(store.path, &blocker), SQLITE_OK)
@@ -109,17 +105,92 @@ final class P3CleanupsTests: XCTestCase {
         let original = try files.map { try Data(contentsOf: $0) }
 
         let runner = PiRunner()
-        runner.attach(projectDirectory: dir)
+        await runner.attach(projectDirectory: dir)
         XCTAssertTrue(runner.storeUnavailable)
         XCTAssertNil(runner.store)
         XCTAssertTrue(runner.runs.isEmpty)
         XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, original)
 
-        XCTAssertEqual(sqlite3_exec(blocker, "ROLLBACK", nil, nil, nil), SQLITE_OK)
-        runner.retryOpeningStore()
+        let release = Task { @MainActor in
+            XCTAssertTrue(runner.isOpeningStore)
+            XCTAssertTrue(runner.storeUnavailable)
+            XCTAssertNil(runner.store)
+            let duplicate = await runner.retryOpeningStore()
+            XCTAssertFalse(duplicate)
+            XCTAssertTrue(runner.isOpeningStore)
+            XCTAssertEqual(sqlite3_exec(blocker, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        }
+        let opened = await runner.retryOpeningStore()
+        await release.value
+        XCTAssertTrue(opened)
+        XCTAssertFalse(runner.isOpeningStore)
         XCTAssertFalse(runner.storeUnavailable)
         XCTAssertEqual(runner.runs.map(\.id), ["saved"])
         XCTAssertEqual(runner.selectedRun?.title, "Saved run")
+    }
+
+    @MainActor
+    func testLockedJournalAttachServicesMainActorBeforeLockRelease() async throws {
+        let (store, dir) = try makeSavedJournal()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var blocker: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(store.path, &blocker), SQLITE_OK)
+        defer { sqlite3_close(blocker) }
+        XCTAssertEqual(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+
+        let runner = PiRunner()
+        let release = Task { @MainActor in
+            XCTAssertFalse(runner.storeUnavailable)
+            XCTAssertNil(runner.store)
+            XCTAssertEqual(sqlite3_exec(blocker, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        }
+        await runner.attach(projectDirectory: dir)
+        await release.value
+        XCTAssertFalse(runner.storeUnavailable)
+        XCTAssertEqual(runner.selectedRun?.title, "Saved run")
+    }
+
+    @MainActor
+    func testSupersededJournalOpenCannotPublish() async throws {
+        let (first, firstDir) = try makeSavedJournal()
+        let (second, secondDir) = try makeSavedJournal()
+        defer {
+            try? FileManager.default.removeItem(at: firstDir)
+            try? FileManager.default.removeItem(at: secondDir)
+        }
+        try seed(second.path, sql: "UPDATE runs SET title = 'Second journal';")
+        var blocker: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(first.path, &blocker), SQLITE_OK)
+        defer { sqlite3_close(blocker) }
+        XCTAssertEqual(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+
+        let runner = PiRunner()
+        let switchProject = Task { @MainActor in
+            XCTAssertTrue(runner.isOpeningStore)
+            let release = Task { @MainActor in
+                XCTAssertEqual(sqlite3_exec(blocker, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+            }
+            let opened = await runner.attach(projectDirectory: secondDir)
+            await release.value
+            return opened
+        }
+        let firstPublished = await runner.attach(projectDirectory: firstDir)
+        let secondPublished = await switchProject.value
+        XCTAssertFalse(firstPublished)
+        XCTAssertTrue(secondPublished)
+        XCTAssertFalse(runner.isOpeningStore)
+        XCTAssertFalse(runner.storeUnavailable)
+        XCTAssertEqual(runner.store?.path, secondDir.resolvingSymlinksInPath().appendingPathComponent("data/orchestrator.sqlite").path)
+        XCTAssertEqual(runner.selectedRun?.title, "Second journal")
+    }
+
+    private func makeSavedJournal() throws -> (RunStore, URL) {
+        let (store, dir) = try makeStore()
+        try seed(store.path, sql: """
+        INSERT INTO runs (id, workflow, title, params_json, status, created_at, updated_at)
+        VALUES ('saved', 'contract-review', 'Saved run', '{}', 'completed', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+        """)
+        return (store, dir)
     }
 
     func testMigrationListMatchesStoreTs() throws {

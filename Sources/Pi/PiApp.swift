@@ -126,7 +126,7 @@ struct ContentView: View {
                 }
             )
         } detail: {
-            if sidebarSelection == .inbox, runner.selectedRun == nil, !runner.storeUnavailable {
+            if sidebarSelection == .inbox, runner.selectedRun == nil, !runner.storeUnavailable, !runner.isOpeningStore {
                 inboxPlaceholder
             } else {
                 VStack(alignment: .leading, spacing: 0) {
@@ -135,7 +135,11 @@ struct ContentView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 22) {
                             if !projectTrusted { trustCard }
-                            if runner.storeUnavailable { storeCard }
+                            if runner.storeUnavailable {
+                                storeCard
+                            } else if runner.isOpeningStore {
+                                ProgressView("Opening run journal…")
+                            }
                             taskCard
                             if activeWorkflow?.isReady == true || displayedRun != nil {
                                 contextCard
@@ -161,25 +165,25 @@ struct ContentView: View {
         }
         .onAppear {
             reloadProject()
-            runner.attach(projectDirectory: projectDirectory)
-            if let run = runner.selectedRun {
-                selectedWorkflow = run.workflow
-                // attach() opened the newest run; fill its model as openRun does, or Resume on it
-                // would quietly switch to the default model.
-                model = ResumeModel.boxValue(opening: run, current: model)
-            } else if let firstReady = workflows.first(where: \.isReady) {
+            if let firstReady = workflows.first(where: \.isReady) {
                 selectedWorkflow = firstReady.id
             }
-            // A run whose workflow has no catalog row (an `inline` TUI run) opens under Inbox.
             sidebarSelection = workflows.contains(where: { $0.id == selectedWorkflow }) ? .workflow(selectedWorkflow) : .inbox
             resetParams()
         }
         .onChange(of: displayedRun?.id) { _, _ in selectedReportVersion = nil }
         .onChange(of: displayedFollowUpStage) { _, _ in selectedReportVersion = nil }
-        .onChange(of: projectDirectory) { _, _ in
+        .onChange(of: projectDirectory, initial: true) { _, project in
             followUpDrafts = [:]
             selectedReportVersion = nil
-            runner.attach(projectDirectory: projectDirectory)
+            Task {
+                guard project == projectDirectory,
+                      await runner.attach(projectDirectory: project),
+                      project == projectDirectory, let run = runner.selectedRun else { return }
+                openRun(run)
+                // An inline TUI run has no catalog row and opens under Inbox.
+                sidebarSelection = workflows.contains(where: { $0.id == run.workflow }) ? .workflow(run.workflow) : .inbox
+            }
         }
         .onChange(of: displayedFollowUpResult?.version) { _, version in
             if version != nil { selectedReportVersion = nil }
@@ -423,10 +427,17 @@ struct ContentView: View {
                     .font(.callout)
                     .foregroundStyle(.red)
                 Button("Retry") {
-                    runner.retryOpeningStore()
-                    if !runner.storeUnavailable, let run = runner.selectedRun { openRun(run) }
+                    let project = projectDirectory
+                    Task {
+                        guard project == projectDirectory,
+                              await runner.retryOpeningStore(),
+                              project == projectDirectory, let run = runner.selectedRun else { return }
+                        openRun(run)
+                    }
                 }
+                .disabled(runner.isOpeningStore)
                 .accessibilityIdentifier("journal.retry")
+                if runner.isOpeningStore { ProgressView("Opening run journal…") }
             }
             .padding(8)
         }
@@ -553,7 +564,7 @@ struct ContentView: View {
                 Label(runner.isRunning ? "Working…" : "Start local workflow", systemImage: "play.fill")
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!workflow.isReady || !canStart(launch) || runner.isRunning || !projectTrusted)
+            .disabled(!workflow.isReady || !canStart(launch) || runner.isRunning || runner.isOpeningStore || !projectTrusted)
             .accessibilityIdentifier("launch.start")
 
             if runner.isRunning {

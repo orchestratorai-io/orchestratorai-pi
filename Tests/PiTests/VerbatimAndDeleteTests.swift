@@ -126,7 +126,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
         try "PI_CODING_AGENT_DIR=./wrong-profile\n".write(to: project.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
 
         let runner = PiRunner(trustFile: trust.standardizedFileURL.resolvingSymlinksInPath())
-        runner.attach(projectDirectory: project)
+        await runner.attach(projectDirectory: project)
         defer { runner.stop() }
         let run = try XCTUnwrap(runner.selectedRun)
         let workflow = WorkflowDefinition(id: run.workflow, title: run.title, icon: "", description: "", groupId: "", status: .ready, launch: nil)
@@ -203,7 +203,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
         })
         try JSONSerialization.data(withJSONObject: approved).write(to: trust)
         let runner = PiRunner(trustFile: trust)
-        runner.attach(projectDirectory: firstProject)
+        await runner.attach(projectDirectory: firstProject)
         let oldRun = try XCTUnwrap(runner.selectedRun)
         runner.followUp(run: oldRun, project: firstProject, stage: "completed", topics: "Fees",
                         requestID: UUID(), model: "fixture")
@@ -214,7 +214,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
 
         // Queue a read for the former project immediately before attaching the next one.
         runner.refresh()
-        runner.attach(projectDirectory: secondProject)
+        await runner.attach(projectDirectory: secondProject)
         let newRun = try XCTUnwrap(runner.selectedRun)
         XCTAssertEqual(newRun.title, "Second project")
         XCTAssertNil(runner.followUpRunId)
@@ -267,7 +267,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
             """, in: project)
 
         let runner = PiRunner(trustFile: trust)
-        runner.attach(projectDirectory: project)
+        await runner.attach(projectDirectory: project)
         let first = try XCTUnwrap(store.run(id: "first"))
         let second = try XCTUnwrap(store.run(id: "second"))
         runner.select(runId: first.id)
@@ -322,7 +322,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
             """, in: project)
 
         let runner = PiRunner(trustFile: trust)
-        runner.attach(projectDirectory: project)
+        await runner.attach(projectDirectory: project)
         defer { runner.stop() }
         let run = try XCTUnwrap(store.run(id: "interrupted"))
         runner.resume(run: run, project: project, model: "fixture", fallbackModel: "fixture")
@@ -390,12 +390,8 @@ final class VerbatimAndDeleteTests: XCTestCase {
             while IFS= read -r hold; do :; done
             """, in: project)
         let runner = PiRunner(trustFile: trust)
-        runner.attach(projectDirectory: project)
-        defer {
-            runner.stop()
-            // Attaching elsewhere also releases a follow-up still waiting on its fixture.
-            runner.attach(projectDirectory: project.appendingPathComponent("cleanup"))
-        }
+        await runner.attach(projectDirectory: project)
+        defer { runner.stop() }
         let interrupted = try XCTUnwrap(store.run(id: "interrupted"))
         runner.resume(run: interrupted, project: project, model: "fixture", fallbackModel: "fixture")
         for _ in 0..<100 where runner.isRunning { try await Task.sleep(for: .milliseconds(10)) }
@@ -415,6 +411,8 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertEqual(runner.followUpResults[review.id]?.error, "Prompt rejected")
         XCTAssertEqual(runner.followUpResults[review.id]?.requestID, requestID)
         XCTAssertNil(runner.followUpResults[review.id]?.version)
+        // Attaching elsewhere also releases a follow-up still waiting on its fixture.
+        await runner.attach(projectDirectory: project.appendingPathComponent("cleanup"))
         XCTAssertEqual(try rows(store.path, "SELECT status FROM checkpoints WHERE id = 'review-gate'"), ["pending"])
         XCTAssertEqual(store.reportRevisions(runId: review.id).map(\.markdown), ["Original report", "Earlier follow-up"])
     }
@@ -436,7 +434,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
             """, in: project)
 
         let runner = PiRunner(trustFile: trust)
-        runner.attach(projectDirectory: project)
+        await runner.attach(projectDirectory: project)
         XCTAssertTrue(runner.storeUnavailable)
         let workflow = WorkflowDefinition(id: "contract-review", title: "Synthetic", icon: "", description: "", groupId: "", status: .ready, launch: nil)
         let requestFile = project.appendingPathComponent(".fixture-request")
@@ -450,7 +448,8 @@ final class VerbatimAndDeleteTests: XCTestCase {
         XCTAssertTrue(runner.stop())
 
         try fm.removeItem(at: database)
-        runner.retryOpeningStore()
+        let reopened = await runner.retryOpeningStore()
+        XCTAssertTrue(reopened)
         XCTAssertFalse(runner.storeUnavailable)
         runner.start(workflow: workflow, params: [:], sourceDocument: "fixture.md", model: "fixture")
         XCTAssertTrue(runner.isRunning)
@@ -495,7 +494,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
             """, in: project)
 
         let runner = PiRunner(trustFile: trust)
-        runner.attach(projectDirectory: project)
+        await runner.attach(projectDirectory: project)
         defer {
             try? seed(store.path, sql: "DROP TRIGGER IF EXISTS reject_interrupt")
             runner.stop()
