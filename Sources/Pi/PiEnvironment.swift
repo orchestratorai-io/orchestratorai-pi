@@ -64,9 +64,18 @@ enum PiEnvironment {
     /// Reads a small settings file without following a final symlink or waiting
     /// on a pipe or device: only a regular file of at most `maxBytes` is read.
     static func readSettingsFile(_ url: URL, maxBytes: Int) -> SettingsFileRead {
+        readSettingsFile(maxBytes: maxBytes) { open(url.path, $0) }
+    }
+
+    /// The same read for `entry.name` inside the folder `entry` already holds open.
+    static func readSettingsFile(_ entry: DurableFile.Entry, maxBytes: Int) -> SettingsFileRead {
+        readSettingsFile(maxBytes: maxBytes) { openat(entry.directory, entry.name, $0) }
+    }
+
+    private static func readSettingsFile(maxBytes: Int, opening: (Int32) -> Int32) -> SettingsFileRead {
         var descriptor: Int32
         repeat {
-            descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            descriptor = opening(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         } while descriptor < 0 && errno == EINTR
         guard descriptor >= 0 else { return errno == ENOENT ? .missing : .rejected }
         defer { _ = close(descriptor) }
@@ -177,6 +186,8 @@ enum PiEnvironment {
         case invalid(URL)
         /// A link, folder, pipe, unreadable file, or one over `maximumTrustFileBytes`.
         case unreadable(URL)
+        /// The trust folder, or a folder made for it, is a link or not a folder.
+        case unsafeFolder
 
         var errorDescription: String? {
             switch self {
@@ -184,6 +195,8 @@ enum PiEnvironment {
                 return "\(Self.displayPath(url)) is not a valid Pi trust file, so it was left unchanged. Repair or remove it, then try again."
             case .unreadable(let url):
                 return "\(Self.displayPath(url)) could not be read as a regular Pi trust file of at most \(maximumTrustFileBytes / 1024) KB, so it was left unchanged. Make it a readable file (not a link, folder or pipe), or remove it, then try again."
+            case .unsafeFolder:
+                return "The Pi trust folder is a link or not a folder, so the trust decision was not saved. Make it a real folder, then try again."
             }
         }
 
@@ -195,11 +208,56 @@ enum PiEnvironment {
 
     /// The trust file's bytes, nil when it does not exist yet.
     private static func trustFileContents(_ trustFile: URL) throws -> Data? {
-        switch readSettingsFile(trustFile, maxBytes: maximumTrustFileBytes) {
+        try trustFileContents(readSettingsFile(trustFile, maxBytes: maximumTrustFileBytes), trustFile)
+    }
+
+    private static func trustFileContents(_ read: SettingsFileRead, _ trustFile: URL) throws -> Data? {
+        switch read {
         case .missing: return nil
         case .contents(let data): return data
         case .rejected: throw TrustFileError.unreadable(trustFile)
         }
+    }
+
+    /// Opens `folderPath`, making any missing folder with one non-recursive
+    /// `mkdirat` inside its already-open parent. The folder itself, and every
+    /// folder made for it, is opened without following a link, so a link there
+    /// (even a dangling one) is refused instead of redirecting the trust file.
+    /// An existing folder above it is opened as the user set it up, so system
+    /// links such as `/var -> /private/var` still work.
+    private static func openTrustFolder(_ folderPath: String, isTrustFolder: Bool = true) throws -> Int32 {
+        let name = (folderPath as NSString).lastPathComponent
+        let parentPath = (folderPath as NSString).deletingLastPathComponent
+        guard folderPath.hasPrefix("/"), DurableFile.Entry.isValidName(name), parentPath != folderPath else {
+            throw TrustFileError.unsafeFolder
+        }
+        if !isTrustFolder {
+            let existing = retryingInterrupts { open(folderPath, O_SEARCH | O_DIRECTORY | O_CLOEXEC) }
+            if existing >= 0 { return existing }
+            guard errno == ENOENT else { throw unsafeFolderError() }
+        }
+        let parent = try openTrustFolder(parentPath, isTrustFolder: false)
+        defer { _ = close(parent) }
+        let flags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var folder = retryingInterrupts { openat(parent, name, flags) }
+        if folder < 0, errno == ENOENT {
+            guard mkdirat(parent, name, 0o755) == 0 || errno == EEXIST else { throw DurableFile.fileError() }
+            folder = retryingInterrupts { openat(parent, name, flags) }
+        }
+        guard folder >= 0 else { throw unsafeFolderError() }
+        return folder
+    }
+
+    /// A link, a file, or a dangling link where a folder belongs is reported
+    /// without its path; any other failure keeps its system error.
+    private static func unsafeFolderError() -> Error {
+        [ELOOP, ENOTDIR, ENOENT].contains(errno) ? TrustFileError.unsafeFolder : DurableFile.fileError()
+    }
+
+    private static func retryingInterrupts(_ open: () -> Int32) -> Int32 {
+        var descriptor: Int32
+        repeat { descriptor = open() } while descriptor < 0 && errno == EINTR
+        return descriptor
     }
 
     /// The decisions in a trust file: a JSON object whose values are booleans or null.
@@ -229,26 +287,34 @@ enum PiEnvironment {
     }
 
     /// Same file and shape pi's own `/trust` command writes: `{ "<canonical dir>": true }`.
+    ///
+    /// The trust folder is opened once and both the read of `trust.json` and its
+    /// replacement go through that open folder, so moving or relinking the folder
+    /// in between cannot make the write land beside a file that was never read.
     static func trustProject(
         _ projectDirectory: URL, trustFile: URL? = nil,
+        afterReading: () throws -> Void = {},
         synchronize: (FileHandle) throws -> Void = { try $0.synchronize() }
     ) throws {
         let trustFile = trustFile ?? self.trustFile(for: projectDirectory)
+        let path = trustFile.path as NSString
+        let folder = try openTrustFolder(path.deletingLastPathComponent)
+        let entry = try DurableFile.Entry(directory: folder, name: path.lastPathComponent)
         // Every other folder's decision is kept, so a file that cannot be read
         // or is not a trust map is left alone rather than replaced with one entry.
         var decisions: [String: Any] = [:]
         // A linked trust file is refused too, so the rename below never silently
         // replaces a link with a regular file.
-        let existing = try trustFileContents(trustFile)
+        let existing = try trustFileContents(readSettingsFile(entry, maxBytes: maximumTrustFileBytes), trustFile)
         if let existing, !existing.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) }) {
             decisions = try trustDecisions(in: existing, file: trustFile)
         }
+        try afterReading()
         decisions[canonical(projectDirectory)] = true
-        try FileManager.default.createDirectory(at: trustFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONSerialization.data(withJSONObject: decisions, options: [.prettyPrinted, .sortedKeys])
         // Owner-only, flushed, and published with one rename so an interrupted
         // save leaves the previous trust decisions intact.
-        try DurableFile.replace(trustFile, with: data, newFileMode: 0o600, preservesExistingMode: false,
+        try DurableFile.replace(entry, with: data, newFileMode: 0o600, preservesExistingMode: false,
                                 stagingPrefix: ".trust-", synchronize: synchronize)
     }
 }

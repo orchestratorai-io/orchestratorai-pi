@@ -11,11 +11,37 @@ enum DurableFile {
         let directory: Int32
         let name: String
 
-        init(_ url: URL) throws {
-            let directory = open(url.deletingLastPathComponent().path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
-            guard directory >= 0 else { throw fileError() }
+        /// Takes ownership of `directory`, an open folder descriptor: it is closed
+        /// when the entry is released, or right away when `name` is refused.
+        init(directory: Int32, name: String) throws {
+            guard Self.isValidName(name) else {
+                _ = close(directory)
+                throw POSIXError(.EINVAL)
+            }
             self.directory = directory
-            name = url.lastPathComponent
+            self.name = name
+        }
+
+        /// `name` inside `folder`. A name that is not one entry is refused before
+        /// the folder is opened.
+        convenience init(folder: URL, name: String) throws {
+            guard Self.isValidName(name) else { throw POSIXError(.EINVAL) }
+            var directory: Int32
+            repeat {
+                directory = open(folder.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            } while directory < 0 && errno == EINTR
+            guard directory >= 0 else { throw fileError() }
+            try self.init(directory: directory, name: name)
+        }
+
+        convenience init(_ url: URL) throws {
+            try self.init(folder: url.deletingLastPathComponent(), name: url.lastPathComponent)
+        }
+
+        /// One entry of a folder: not empty, not `.` or `..`, and no `/` or NUL,
+        /// so every `*at` call names a child of the open folder and nothing else.
+        static func isValidName(_ name: String) -> Bool {
+            !name.isEmpty && name != "." && name != ".." && !name.utf8.contains(where: { $0 == 0x2F || $0 == 0 })
         }
 
         deinit { _ = close(directory) }
