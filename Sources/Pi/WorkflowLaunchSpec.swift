@@ -227,7 +227,8 @@ struct WorkflowLaunchSpec: Hashable {
             )
         }
         spec.samples = (launch["samples"] as? [Any] ?? []).enumerated().compactMap { index, raw in
-            guard let dict = raw as? [String: Any], let path = dict["path"] as? String else { return nil }
+            guard let dict = raw as? [String: Any], let path = dict["path"] as? String,
+                  isValidSamplePath(path) else { return nil }
             return LaunchSample(id: "\(name)-sample-\(index)", title: dict["title"] as? String ?? path, relativePath: path)
         }
         if let review = launch["review"] as? [String: Any] {
@@ -236,6 +237,17 @@ struct WorkflowLaunchSpec: Hashable {
             if let value = review["blurb"] as? String { spec.review.blurb = value }
         }
         return spec
+    }
+
+    /// A sample path names something inside the project: one or more entries
+    /// joined by single `/`, each not empty, not `.` or `..` and free of NUL.
+    /// An absolute path, a leading, trailing or doubled `/`, or a `..` that
+    /// could climb out of the project is refused, so the sample is dropped
+    /// from the launch card rather than offered.
+    static func isValidSamplePath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.utf8.contains(0) else { return false }
+        return path.split(separator: "/", omittingEmptySubsequences: false)
+            .allSatisfy { DurableFile.Entry.isValidName(String($0)) }
     }
 
     /// Fields that must be non-empty before Start (required workflow params bound to fields).

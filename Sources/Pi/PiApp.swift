@@ -1086,9 +1086,11 @@ struct ContentView: View {
                 // Samples come from the workflow's own launch block — not a per-workflow screen.
                 ForEach(launch.samples) { sample in
                     let url = projectDirectory.appendingPathComponent(sample.relativePath)
-                    let exists = FileManager.default.fileExists(atPath: url.path)
+                    // Pinned below the project: a link, pipe or device at the sample is not offered.
+                    let exists = LaunchSampleProbe.kind(of: sample.relativePath, in: projectDirectory) != nil
                     Button {
-                        guard exists else {
+                        // Checked again on click, since the folder may have changed since it was drawn.
+                        guard LaunchSampleProbe.kind(of: sample.relativePath, in: projectDirectory) != nil else {
                             runner.errorMessage = "Demo sample missing: \(sample.relativePath)"
                             return
                         }
