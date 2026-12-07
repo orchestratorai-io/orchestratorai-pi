@@ -22,6 +22,12 @@ const SCALES: Record<string, number> = Object.fromEntries([
   ...Object.entries({ thousand: 3, million: 6, billion: 9, trillion: 12 }).flatMap(([w, s]) => [[w, s], [w + "s", s]]),
   ["bn", 9],
 ]);
+/**
+ * Abbreviated scales written against the digits of an amount of money:
+ * "$5K", "$5M", "$1.5MM", "$5B", "$5bn", "$2T". Only an amount counts, so
+ * "5m" (minutes or metres), "5k", "Section 5b" and "$5max" stay as written.
+ */
+const COMPACT_SCALES: Record<string, number> = { k: 3, m: 6, mm: 6, b: 9, bn: 9, t: 12 };
 /** Marks that make the number after them an amount of money, which takes no period after a range. */
 const CURRENCIES = new Set(["$", "€", "£", "¥"]);
 const RANGE_WORDS = new Set(["to", "through", "or", "and"]);
@@ -149,6 +155,20 @@ export function readQuantities(text: string): NumberReading {
     return w !== undefined && w in SCALES && /^[^\S\n]*$/.test(between(i - 1, i)) ? SCALES[w] : undefined;
   };
 
+  // The currency mark right before the digits at `i`, on the same line: "$5", "€ 5".
+  const currencyAt = (i: number) => {
+    const m = mark(i - 1);
+    return m !== undefined && CURRENCIES.has(m) && /^[^\S\n]*$/.test(between(i - 1, i)) ? m : undefined;
+  };
+  // An abbreviated scale touching the digits at `i` of an amount of money
+  // ("$5M"), and not running on into more digits ("$5M2" is a label).
+  const compactAt = (i: number) => {
+    const t = tokens[i], w = word(i + 1), next = tokens[i + 2];
+    if (!t || !("num" in t) || t.percent || w === undefined || !(w in COMPACT_SCALES) || !currencyAt(i) ||
+        tokens[i + 1]!.at !== t.to || next && "num" in next && next.at === tokens[i + 1]!.to) return;
+    return COMPACT_SCALES[w];
+  };
+
   const unitAt = (i: number): { unit: string; end: number } | undefined => {
     let j = mark(i) === "-" ? i + 1 : i;
     let qualifier = "";
@@ -215,7 +235,7 @@ export function readQuantities(text: string): NumberReading {
         result.contradiction = numeral.num !== t.num;
         result.end = i + 4;
       }
-      const scale = scaleAt(result.end);
+      const scale = scaleAt(result.end) ?? (result.end === i + 1 ? compactAt(i) : undefined);
       if (!nested && !result.unit && scale !== undefined) {
         result.scale = scale;
         result.end++;

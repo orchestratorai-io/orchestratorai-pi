@@ -689,6 +689,78 @@ test("plural scale words scale the digits before them", () => {
     [undefined, undefined, undefined]);
 });
 
+test("an abbreviated scale on an amount of money is part of the amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ value, scale }) => [value, scale]);
+  assert.deepEqual(scales("$5K $5k $5M $5m $5MM $5mm $5B $5b $5BN $5bn $5T $5t"), [
+    [5, 3], [5, 3], [5, 6], [5, 6], [5, 6], [5, 6], [5, 9], [5, 9], [5, 9], [5, 9], [5, 12], [5, 12],
+  ]);
+  assert.deepEqual(scales("€2M, £3B and ¥4K"), [[2, 6], [3, 9], [4, 3]]);
+  // A misstated scale is held to the quote.
+  assert.equal(unsupportedNumbers("The cap is $5B.", "The cap is $5M."), true);
+  assert.equal(unsupportedNumbers("The cap is $5B.", "The cap is $5 million."), true);
+  assert.equal(unsupportedNumbers("The cap is $5 billion.", "The cap is $5M."), true);
+  assert.equal(unsupportedNumbers("Fees of $500K are due.", "Fees of $500 are due."), true);
+  // A correct abbreviation is supported by the amount written out.
+  for (const claim of ["$5M", "$5MM", "$5m", "$5mm"]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, "The cap is $5,000,000."), false, claim);
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, "The cap is $5 million."), false, claim);
+  }
+  assert.equal(unsupportedNumbers("The cap is $1.5MM.", "The cap is $1,500,000."), false);
+  assert.equal(unsupportedNumbers("Fees of $500K are due.", "Fees of $500,000 are due."), false);
+  assert.equal(unsupportedNumbers("The cap is $2.3B.", "A cap of $2,300,000,000 applies."), false);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5M."), false);
+  assert.equal(unsupportedNumbers("The cap is $5.", "The cap is $5M."), true);
+});
+
+test("an abbreviated scale after a range of money applies to both bounds", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  assert.deepEqual(read("$5 to $10M"), [[5, 6, undefined], [10, 6, undefined]]);
+  assert.equal(unsupportedNumbers("The cap is $5.", "The cap is $5 to $10M."), true);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5 to $10M."), false);
+  assert.equal(unsupportedNumbers("The cap is $10,000,000.", "The cap is $5 to $10M."), false);
+  // An abbreviated amount takes no period after the range.
+  assert.deepEqual(read("$5M to 10 thousand days"), [[5, 6, undefined], [10, 3, "day"]]);
+});
+
+test("an amount glossed by the same amount abbreviated stays clean", () => {
+  assert.equal(readQuantities("$5M ($5,000,000)").contradictions, 0);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5M ($5,000,000)."), false);
+  assert.equal(termMismatch("The cap is $5,000,000.", "The cap is $5M ($5,000,000)."), undefined);
+  assert.equal(unsupportedNumbers("The cap is $5B.", "The cap is $5M ($5,000,000)."), true);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5,000,000 ($5M)."), false);
+});
+
+test("an abbreviation without a currency mark is not a scale", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ scale }) => scale);
+  assert.deepEqual(scales("5m 5k 5b 5t 5MM Section 5b Rule 5k"), Array(7).fill(undefined));
+  // The abbreviation must touch the digits and end there, on an amount of money.
+  assert.deepEqual(scales("$5max $5 m $5 K $5M2 $5kg $5\nM"), Array(7).fill(undefined));
+  assert.equal(unsupportedNumbers("Response within 5,000,000 units.", "Response within 5m."), true);
+  assert.equal(unsupportedNumbers("See Section 5,000,000,000.", "See Section 5b."), true);
+  assert.equal(unsupportedNumbers("Response within 5.", "Response within 5m."), false);
+  assert.equal(unsupportedNumbers("See Section 5.", "See Section 5b."), false);
+  assert.equal(unsupportedNumbers("A 5 load.", "A 5k load."), false);
+});
+
+test("an analysis that misstates an abbreviated scale of a quoted amount is held to the verified quote", () => {
+  const quote = "The aggregate liability of Seller shall not exceed $5M.";
+  const source = { document: "spa.md", state: "searched" as const, text: `# Purchase agreement\n\n## Section 9.4 · Cap\n${quote}\n` };
+  const { questions } = prepareSearch(["Liability cap"], [source]);
+  const answer = {
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: quote }],
+    analysis: "Seller liability is capped at $5B.",
+    suggested_action: "Confirm the cap is adequate.", severity: "HIGH",
+  };
+  const [held] = groundFindings(questions, { answers: [answer] }, [source]);
+  assert.equal(held.status, "partial");
+  assert.equal(held.severity, "INFO");
+  assert.doesNotMatch(held.analysis, /\$5B/);
+
+  const [kept] = groundFindings(questions, { answers: [{ ...answer, analysis: "Seller liability is capped at $5,000,000." }] }, [source]);
+  assert.equal(kept.status, "found");
+  assert.equal(kept.severity, "HIGH");
+});
+
 test("an analysis that misstates the scale of a quoted amount is held to the verified quote", () => {
   const quote = "The aggregate liability of Seller shall not exceed $5 million.";
   const source = { document: "spa.md", state: "searched" as const, text: `# Purchase agreement\n\n## Section 9.4 · Cap\n${quote}\n` };
