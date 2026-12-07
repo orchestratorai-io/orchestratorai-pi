@@ -5,7 +5,7 @@
 // that opens the store runs it in a child process with a timeout: a regression fails
 // the test instead of hanging the suite.
 
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const STORE_URL = pathToFileURL(path.join(import.meta.dirname, "..", "store.ts")).href;
+const GUARD_CHECK = path.join(import.meta.dirname, "..", "guard-check.ts");
 const DATA_MESSAGE = /^The project's data folder is not a real folder/;
 const JOURNAL_MESSAGE = /^A run store file in the project's data folder is not a regular file/;
 const SUFFIXES = ["", "-wal", "-shm", "-journal"];
@@ -37,8 +38,15 @@ function openStore(project: string, entry: "RunStore" | "checkedStorePath" = "Ru
   return child.stdout.trim().split("\n").at(-1) ?? "";
 }
 
+// Every fixture root (and the links, pipes and folders planted in it) is removed after each test.
+const roots: string[] = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-store-paths-"));
+  roots.push(root);
   const project = path.join(root, "project");
   const outside = path.join(root, "outside");
   fs.mkdirSync(project);
@@ -134,4 +142,63 @@ test("a link to a regular database file inside data/ still opens, as in RunStore
   for (const suffix of SUFFIXES.slice(1)) fs.rmSync(db + suffix, { force: true });
   fs.symlinkSync("real.sqlite", db);
   assert.equal(openStore(project), "OPENED");
+});
+
+/** Runs guard-check (not --dry) against a project with no catalog workflows. */
+function guardCheck(project: string) {
+  fs.mkdirSync(path.join(project, ".pi", "workflows"), { recursive: true });
+  const child = spawnSync(process.execPath, [GUARD_CHECK, `--project=${project}`], { encoding: "utf8", timeout: 8_000 });
+  assert.equal(child.signal, null, "guard-check blocked");
+  return child;
+}
+
+test("guard-check on a project with no data folder (or no database) exits cleanly as no store", () => {
+  const { project, data } = fixture();
+  let child = guardCheck(project);
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /No run store yet/);
+  assert.ok(!fs.existsSync(data), "guard-check must not create data/");
+
+  fs.mkdirSync(data);
+  child = guardCheck(project);
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /No run store yet/);
+  assert.deepEqual(fs.readdirSync(data), []);
+});
+
+test("guard-check still fails closed on a link, file, pipe or dangling link at data/", () => {
+  const cases: Array<[string, (data: string, outside: string) => void]> = [
+    ["link", (data, outside) => fs.symlinkSync(outside, data)],
+    ["file", (data) => fs.writeFileSync(data, "")],
+    ["pipe", (data) => execFileSync("mkfifo", [data])],
+    ["dangling link", (data) => fs.symlinkSync(path.join("..", "missing"), data)],
+  ];
+  for (const [label, plant] of cases) {
+    const { root, project, outside, data } = fixture();
+    plant(data, outside);
+    const child = guardCheck(project);
+    assert.equal(child.status, 1, `${label}: ${child.stdout}`);
+    assert.doesNotMatch(child.stdout, /No run store yet/, label);
+    assertRefused(`ERROR ${child.stderr.trim()}`, DATA_MESSAGE, root);
+    assert.deepEqual(fs.readdirSync(outside), [], label);
+  }
+});
+
+test("guard-check refuses an empty --project= instead of replaying the working folder", () => {
+  const { root, project } = fixture();
+  // The working folder is a project guard-check would otherwise accept and report as having no store.
+  fs.mkdirSync(path.join(project, ".pi", "workflows"), { recursive: true });
+  const child = spawnSync(process.execPath, [GUARD_CHECK, "--project="], { cwd: project, encoding: "utf8", timeout: 8_000 });
+  assert.equal(child.signal, null, "guard-check blocked");
+  assert.equal(child.status, 1, child.stdout);
+  assert.doesNotMatch(child.stdout, /No run store yet/);
+  assertRefused(`ERROR ${child.stderr.trim()}`, /^--project needs a folder/, root);
+});
+
+test("guard-check without --project checks this repo's catalog", () => {
+  const { project } = fixture();
+  const child = spawnSync(process.execPath, [GUARD_CHECK, "--dry"], { cwd: project, encoding: "utf8", timeout: 8_000 });
+  assert.equal(child.signal, null, "guard-check blocked");
+  assert.equal(child.status, 0, child.stdout + child.stderr);
+  assert.match(child.stdout, /^[1-9]\d* catalog workflows declare guards\./);
 });

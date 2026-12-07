@@ -3,7 +3,8 @@
 // decision model, without writing anything back. These calibration replays use the legacy
 // guard contract. The current report_guard tool verifies checklist evidence against pinned sources.
 // Usage (from .pi/extensions/orchestrator):
-//   DECISION_BASE_URL=http://127.0.0.1:11434 npm run guards -- [--workflow=deal-memo] [--run=<id>] [--runs=2] [--verbose] [--dry] [--seeded]
+//   DECISION_BASE_URL=http://127.0.0.1:11434 npm run guards -- [--workflow=deal-memo] [--run=<id>] [--runs=2] [--verbose] [--dry] [--seeded] [--project=<dir>]
+// --project replays another project's store and workflows (default: this repo).
 // --seeded also plants one known defect per guard in each stored report and checks the guard catches it.
 // --dry checks that every catalog workflow declares valid guards, without calling the model.
 import * as fs from "node:fs";
@@ -14,11 +15,17 @@ import { DecisionClient } from "./decisions/index.ts";
 import { loadRubricDir } from "./decisions/node.ts";
 import { guardBlock, validateSpec, runGuards, fill, loadDocs, type GuardSpec, type GuardCheck } from "./guards.ts";
 import { CORRUPT_PARAMS, parseStoredObject } from "./stored-json.ts";
-import { checkedStorePath } from "./store.ts";
+import { existingStorePath } from "./store.ts";
 
-const projectDir = path.resolve(import.meta.dirname, "..", "..", "..");
+const arg = (name: string) => process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+const projectArg = arg("project");
+if (projectArg !== undefined && !projectArg.trim()) {
+  // path.resolve("") is the working folder: an empty --project= must not replay whatever is there.
+  console.error("--project needs a folder: pass --project=<dir>, or leave it out to check this repo.");
+  process.exit(1);
+}
+const projectDir = path.resolve(projectArg ?? path.join(import.meta.dirname, "..", "..", ".."));
 const wfDir = path.join(projectDir, ".pi", "workflows");
-const arg = (name: string) => process.argv.find((a) => a.startsWith(`--${name}=`))?.split("=")[1];
 const flag = (name: string) => process.argv.includes(`--${name}`);
 const dry = flag("dry"), verbose = flag("verbose"), seeded = flag("seeded");
 const only = arg("workflow"), runId = arg("run"), perWorkflow = Number(arg("runs") ?? 1);
@@ -44,7 +51,19 @@ for (const [name, s] of specs) console.log(`  ${name.padEnd(28)} step=${s.step.p
 if (dry) process.exit(bad ? 1 : 0);
 
 // Same checks as RunStore, without creating anything: a pipe at the journal would hang this read.
-const db = new DatabaseSync(checkedStorePath(projectDir), { readOnly: true });
+// A project with no store yet has no reports to replay; anything unsafe in its place fails closed.
+let storePath: string | undefined;
+try {
+  storePath = existingStorePath(projectDir);
+} catch (error) {
+  console.error((error as Error).message);
+  process.exit(1);
+}
+if (!storePath) {
+  console.log("No run store yet: there are no stored reports to replay.");
+  process.exit(0);
+}
+const db = new DatabaseSync(storePath, { readOnly: true });
 const client = new DecisionClient(arg("model") ? { model: arg("model") } : {});
 const rubrics = loadRubricDir(path.join(projectDir, ".pi", "rubrics"));
 const stepOutput = (run: string, label: string) =>

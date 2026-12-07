@@ -3,6 +3,7 @@ import fsDefault, * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import {
   DEFAULT_MATTER_RECORD, matterRecordDestination, matterRecordLaunch, writeMatterRecord,
@@ -113,4 +114,125 @@ test("a failed record flush preserves the previous record and can be retried", t
   writeMatterRecord({ ...launch, project }, "Retried record");
   assert.equal(fs.readFileSync(record, "utf8"), "Retried record");
   assert.deepEqual(fs.readdirSync(path.dirname(record)), ["matter.md"]);
+});
+
+const FOLDER_MESSAGE = /^A folder on the matter record path is not a real folder/;
+
+function assertSanitized(error: unknown, root: string) {
+  const text = error instanceof Error ? error.message : String(error);
+  assert.match(text, FOLDER_MESSAGE);
+  // The message names no host path: not the fixture, not a home folder.
+  assert.ok(!text.includes(root) && !text.includes(fs.realpathSync(root)), text);
+  assert.doesNotMatch(text, /\/(?:Users|home|private|var|tmp)\//);
+  return true;
+}
+
+function linkedFixture(t: { after(fn: () => void): void }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "matter-record-link-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, "project");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(path.join(project, launch.batch), { recursive: true });
+  fs.mkdirSync(outside);
+  return { root, project, outside };
+}
+
+for (const kind of ["absolute", "relative"] as const) {
+  test(`${kind === "absolute" ? "an" : "a"} ${kind} link at an intermediate record folder fails closed and nothing is written through it`, t => {
+    const { root, project, outside } = linkedFixture(t);
+    fs.mkdirSync(path.join(project, "matters"));
+    fs.symlinkSync(kind === "absolute" ? outside : path.join("..", "..", "outside"), path.join(project, "matters", "linked"));
+    const record = "matters/linked/deep/matter-record.md";
+    assert.throws(() => writeMatterRecord({ ...launch, project, record }, "Record"), e => assertSanitized(e, root));
+    assert.deepEqual(fs.readdirSync(outside), []);
+
+    // An existing record reached through the link is refused too, and left untouched.
+    fs.writeFileSync(path.join(outside, "matter-record.md"), "Outside file");
+    assert.throws(() => writeMatterRecord({ ...launch, project, record: "matters/linked/matter-record.md" }, "Record"),
+      e => assertSanitized(e, root));
+    assert.equal(fs.readFileSync(path.join(outside, "matter-record.md"), "utf8"), "Outside file");
+    assert.deepEqual(fs.readdirSync(outside), ["matter-record.md"]);
+  });
+}
+
+test("a file, a pipe or a dangling link at a record folder fails closed without creating anything", t => {
+  const cases: Array<[string, (folder: string) => void]> = [
+    ["file", folder => fs.writeFileSync(folder, "")],
+    ["pipe", folder => execFileSync("mkfifo", [folder])],
+    ["dangling link", folder => fs.symlinkSync(path.join("..", "missing"), folder)],
+    ["link loop", folder => fs.symlinkSync("folder", folder)],
+  ];
+  for (const [label, plant] of cases) {
+    const { root, project } = linkedFixture(t);
+    fs.mkdirSync(path.join(project, "matters"));
+    plant(path.join(project, "matters", "folder"));
+    assert.throws(() => writeMatterRecord({ ...launch, project, record: "matters/folder/sub/matter.md" }, "Record"),
+      e => assertSanitized(e, root), label);
+    assert.ok(!fs.existsSync(path.join(project, "missing")), label);
+    assert.deepEqual(fs.readdirSync(path.join(project, "matters")), ["folder"], label);
+  }
+});
+
+test("missing record folders are made one at a time as real folders", t => {
+  const { root, project } = linkedFixture(t);
+  writeMatterRecord({ ...launch, project, record: "matters/a/b/c/matter.md" }, "Deep record");
+  let folder = project;
+  for (const segment of ["matters", "a", "b", "c"]) {
+    folder = path.join(folder, segment);
+    const entry = fs.lstatSync(folder);
+    assert.ok(entry.isDirectory() && !entry.isSymbolicLink(), segment);
+  }
+  assert.equal(fs.readFileSync(path.join(folder, "matter.md"), "utf8"), "Deep record");
+
+  // A record the user placed outside the project is still written below the nearest existing folder.
+  const elsewhere = path.join(root, "elsewhere", "nested", "matter.md");
+  writeMatterRecord({ ...launch, project, record: elsewhere }, "Elsewhere record");
+  assert.equal(fs.readFileSync(elsewhere, "utf8"), "Elsewhere record");
+});
+
+test("a link at the nearest existing folder of a record outside the project fails closed and nothing is made through it", t => {
+  const { root, project, outside } = linkedFixture(t);
+  fs.mkdirSync(path.join(root, "elsewhere"));
+  for (const target of [outside, path.join("..", "outside")]) {
+    fs.symlinkSync(target, path.join(root, "elsewhere", "linked"));
+    const record = path.join(root, "elsewhere", "linked", "deep", "m.md");
+    assert.throws(() => writeMatterRecord({ ...launch, project, record }, "Record"), e => assertSanitized(e, root));
+    assert.deepEqual(fs.readdirSync(outside), [], target);
+    // A record directly in the linked folder is refused too.
+    assert.throws(() => writeMatterRecord({ ...launch, project, record: path.join(root, "elsewhere", "linked", "m.md") }, "Record"),
+      e => assertSanitized(e, root));
+    assert.deepEqual(fs.readdirSync(outside), [], target);
+    fs.unlinkSync(path.join(root, "elsewhere", "linked"));
+  }
+
+  // The system temp folder (behind /var -> /private/var on macOS) still takes a record outside the project.
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "matter-record-temp-"));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+  const record = path.join(temp, "deep", "er", "m.md");
+  writeMatterRecord({ ...launch, project, record }, "Temp record");
+  assert.equal(fs.readFileSync(record, "utf8"), "Temp record");
+});
+
+test("an unreadable, non-folder or looping record path fails with a message that names no host path", t => {
+  const { root, project } = linkedFixture(t);
+  const locked = path.join(project, "locked");
+  fs.mkdirSync(path.join(locked, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(project, "plain"), "");
+  fs.symlinkSync("loop", path.join(project, "loop"));
+  for (const [code, record] of [["EACCES", "locked/sub/m.md"], ["ENOTDIR", "plain/m.md"], ["ELOOP", "loop/m.md"]]) {
+    let error: unknown;
+    fs.chmodSync(locked, 0o000);
+    try {
+      matterRecordDestination({ ...launch, project, record });
+    } catch (caught) {
+      error = caught;
+    } finally {
+      // Restore access before the fixture root is removed.
+      fs.chmodSync(locked, 0o700);
+    }
+    const text = error instanceof Error ? error.message : String(error);
+    assert.match(text, /^Could not verify the matter record destination/, code);
+    assert.ok(!text.includes(root) && !text.includes(fs.realpathSync(root)), `${code}: ${text}`);
+    assert.doesNotMatch(text, /\/(?:Users|home|private|var|tmp)\/|EACCES|ENOTDIR|ELOOP/, code);
+  }
 });

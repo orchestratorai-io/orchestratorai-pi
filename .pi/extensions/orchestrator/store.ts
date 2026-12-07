@@ -432,6 +432,18 @@ export function checkedStorePath(projectDir: string): string {
   return file;
 }
 
+/**
+ * Like checkedStorePath, but a project with no store yet (no `data` folder, or no
+ * database in it) is undefined rather than an error. Anything unsafe in their place
+ * still fails closed. For read-only openers such as guard-check.
+ */
+export function existingStorePath(projectDir: string): string | undefined {
+  const data = path.join(projectDir, path.dirname(STORE_RELATIVE_PATH));
+  if (lstatOrAbsent(data) === undefined) return undefined;
+  const file = checkedStorePath(projectDir);
+  return lstatOrAbsent(file) === undefined ? undefined : file;
+}
+
 export class RunStore {
   readonly path: string;
   private db: DatabaseSync;
