@@ -261,6 +261,35 @@ test("the follow-up instructions state each rule a quote and its analysis are he
   }
 });
 
+test("a follow-up date or period must be stated within one verified quote, not across two", () => {
+  // Two separate passages of one synthetic record: each quote ends or starts where the
+  // other picks up, so only joining the quotes would read "March 2026" or "12 months".
+  const text = "## Notices\nRenewal notice is due each year in March.\nThe fee table is reset in 2026 under the pricing schedule.\n" +
+    "## Survival\nClaims may be brought for a period of 12.\nMonths after closing the escrow is released to the Seller.\n";
+  const source = { document: "synthetic-terms.md", state: "searched" as const, text };
+  const { questions, input } = prepareSearch(["Renewal notice and claim survival"], [source]);
+  assert.equal(input.passages.length, 1);
+  const run = (quotes: string[], analysis: string) => groundFindings(questions, { answers: [{
+    number: 1, status: "found", quotes: quotes.map((quote) => ({ passage_id: 1, text: quote })),
+    analysis, suggested_action: "Confirm the notice and survival terms.", severity: "MEDIUM",
+  }] }, [source])[0];
+  const dateQuotes = ["notice is due each year in March", "2026 under the pricing schedule"];
+  const periodQuotes = ["brought for a period of 12", "Months after closing the escrow"];
+  for (const quote of [...dateQuotes, ...periodQuotes]) {
+    assert.equal(run([quote], "The record addresses notice and survival.").verbatim_quotes.length, 1, quote);
+  }
+  // Each quote alone supports its own words, so these stay found.
+  assert.equal(run(dateQuotes, "Notice is due each year in March.").status, "found");
+  assert.equal(run(periodQuotes, "Claims may be brought for a period of 12.").status, "found");
+  // A date or period no single quote states is held, even though the joined quotes would read it.
+  const date = run(dateQuotes, "Renewal notice is due in March 2026.");
+  assert.equal(date.status, "partial");
+  assert.equal(date.severity, "INFO");
+  const period = run(periodQuotes, "Claims survive for 12 months after closing.");
+  assert.equal(period.status, "partial");
+  assert.equal(period.severity, "INFO");
+});
+
 test("a partial-word repeat does not make a whole-word follow-up quote ambiguous", () => {
   const text = "## Section 4 · Licence\nThe Licensee receives an exclusive licence to use the Platform. " +
     "The Licensor keeps a non-exclusive licence to use the Platform.\n";

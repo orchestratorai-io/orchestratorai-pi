@@ -195,6 +195,9 @@ function precedingHeading(lines: string[]): string | undefined {
   return visible ? visible + label.slice(heading.text.length) : undefined;
 }
 
+/** Joins separately verified quotes so the date and number checks never read across two of them. */
+const QUOTE_BREAK = "\n\0\n";
+
 /** The longest follow-up quote `verifyQuote` accepts, in characters. */
 export const MAX_QUOTE_LENGTH = 900;
 
@@ -272,7 +275,9 @@ export function groundFindings(questions: Question[], output: unknown, sources: 
 
     const claim = `${analysis}\n${suggested_action}`;
     const evidence = verbatim_quotes.map(({ document, text }) => ({ name: document, text }));
-    const evidenceText = evidence.map(({ text }) => text).join("\n");
+    // Separate quotes with a NUL break no date or quantity pattern spans. Pinned sources reject
+    // NUL, so no verified quote contains one: "in March" + "2026 fees" never reads as "March 2026".
+    const evidenceText = evidence.map(({ text }) => text).join(QUOTE_BREAK);
     const hold = rejected || !analysis.trim() || !suggested_action.trim() ||
       analysis.length > 1_200 || suggested_action.length > 800 ||
       unsupportedQuotes(claim, evidence).length > 0 ||
