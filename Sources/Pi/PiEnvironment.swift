@@ -138,15 +138,34 @@ enum PiEnvironment {
         url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
+    enum TrustFileError: LocalizedError, Equatable {
+        case invalid(URL)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalid(let url):
+                return "\(url.path) is not a valid Pi trust file, so it was left unchanged. Repair or remove it, then try again."
+            }
+        }
+    }
+
+    /// The decisions in a trust file: a JSON object whose values are booleans or null.
+    private static func trustDecisions(in data: Data, file: URL) throws -> [String: Any] {
+        let invalid = TrustFileError.invalid(file)
+        guard let decisions = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw invalid }
+        for value in decisions.values where !(value is NSNull) {
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { throw invalid }
+        }
+        return decisions
+    }
+
     /// Delegated agents are spawned by pi-agents without `--approve`, so the
     /// project must be trusted persistently in the Pi profile's `trust.json` or the
     /// children will not load project skills, profiles, or the gate tool.
     static func isProjectTrusted(_ projectDirectory: URL, trustFile: URL? = nil) -> Bool {
-        guard let data = try? Data(contentsOf: trustFile ?? self.trustFile(for: projectDirectory)),
-              let decisions = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        for value in decisions.values where !(value is NSNull) {
-            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
-        }
+        let trustFile = trustFile ?? self.trustFile(for: projectDirectory)
+        guard let data = try? Data(contentsOf: trustFile),
+              let decisions = try? trustDecisions(in: data, file: trustFile) else { return false }
         var dir = canonical(projectDirectory)
         while true {
             if let decision = decisions[dir] as? Bool { return decision }
@@ -162,10 +181,17 @@ enum PiEnvironment {
         synchronize: (FileHandle) throws -> Void = { try $0.synchronize() }
     ) throws {
         let trustFile = trustFile ?? self.trustFile(for: projectDirectory)
+        // Every other folder's decision is kept, so a file that cannot be read
+        // or is not a trust map is left alone rather than replaced with one entry.
         var decisions: [String: Any] = [:]
-        if let data = try? Data(contentsOf: trustFile),
-           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            decisions = existing
+        let existing: Data?
+        do {
+            existing = try Data(contentsOf: trustFile)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            existing = nil
+        }
+        if let existing, !existing.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) }) {
+            decisions = try trustDecisions(in: existing, file: trustFile)
         }
         decisions[canonical(projectDirectory)] = true
         try FileManager.default.createDirectory(at: trustFile.deletingLastPathComponent(), withIntermediateDirectories: true)
