@@ -14,6 +14,7 @@ import { DecisionClient } from "./decisions/index.ts";
 import { loadRubricDir } from "./decisions/node.ts";
 import { guardBlock, validateSpec, runGuards, fill, loadDocs, type GuardSpec, type GuardCheck } from "./guards.ts";
 import { CORRUPT_PARAMS, parseStoredObject } from "./stored-json.ts";
+import { checkedStorePath } from "./store.ts";
 
 const projectDir = path.resolve(import.meta.dirname, "..", "..", "..");
 const wfDir = path.join(projectDir, ".pi", "workflows");
@@ -42,7 +43,8 @@ console.log(`${specs.size} catalog workflows declare guards${bad ? `, ${bad} do 
 for (const [name, s] of specs) console.log(`  ${name.padEnd(28)} step=${s.step.padEnd(18)} ${s.checks.map((c) => c.guard).join(", ")}`);
 if (dry) process.exit(bad ? 1 : 0);
 
-const db = new DatabaseSync(path.join(projectDir, "data", "orchestrator.sqlite"), { readOnly: true });
+// Same checks as RunStore, without creating anything: a pipe at the journal would hang this read.
+const db = new DatabaseSync(checkedStorePath(projectDir), { readOnly: true });
 const client = new DecisionClient(arg("model") ? { model: arg("model") } : {});
 const rubrics = loadRubricDir(path.join(projectDir, ".pi", "rubrics"));
 const stepOutput = (run: string, label: string) =>

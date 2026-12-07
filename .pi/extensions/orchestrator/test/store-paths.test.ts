@@ -1,0 +1,137 @@
+// The run store keeps its SQLite journal in the project's own data folder and opens
+// only regular journal files, like RunStore.swift. Run: npm test (from .pi/extensions/orchestrator).
+//
+// A pipe at a journal path would make SQLite wait forever for a writer, so every case
+// that opens the store runs it in a child process with a timeout: a regression fails
+// the test instead of hanging the suite.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const STORE_URL = pathToFileURL(path.join(import.meta.dirname, "..", "store.ts")).href;
+const DATA_MESSAGE = /^The project's data folder is not a real folder/;
+const JOURNAL_MESSAGE = /^A run store file in the project's data folder is not a regular file/;
+const SUFFIXES = ["", "-wal", "-shm", "-journal"];
+
+/** Opens and closes a RunStore in a child process; reports what happened. */
+function openStore(project: string, entry: "RunStore" | "checkedStorePath" = "RunStore"): string {
+  const script = `
+    const { RunStore, checkedStorePath } = await import(process.argv[1]);
+    try {
+      if (process.argv[3] === "RunStore") new RunStore(process.argv[2]).close();
+      else checkedStorePath(process.argv[2]);
+      console.log("OPENED");
+    } catch (error) {
+      console.log("ERROR " + (error instanceof Error ? error.message : String(error)));
+    }`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script, STORE_URL, project, entry], {
+    encoding: "utf8",
+    timeout: 8_000,
+  });
+  if (child.signal) return `TIMEOUT ${child.signal}`;
+  return child.stdout.trim().split("\n").at(-1) ?? "";
+}
+
+function fixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-store-paths-"));
+  const project = path.join(root, "project");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(project);
+  fs.mkdirSync(outside);
+  return { root, project, outside, data: path.join(project, "data"), db: path.join(project, "data", "orchestrator.sqlite") };
+}
+
+function assertRefused(result: string, message: RegExp, root: string) {
+  assert.match(result, /^ERROR /, result);
+  const text = result.slice("ERROR ".length);
+  assert.match(text, message);
+  // The message names no host path: not the fixture, not a home folder.
+  assert.ok(!text.includes(root) && !text.includes(fs.realpathSync(root)), text);
+  assert.doesNotMatch(text, /\/(?:Users|home|private|var|tmp)\//);
+}
+
+for (const kind of ["absolute", "relative"] as const) {
+  test(`a ${kind} link at data/ is refused and nothing is written through it`, () => {
+    const { root, project, outside, data } = fixture();
+    fs.symlinkSync(kind === "absolute" ? outside : path.join("..", "outside"), data);
+    assertRefused(openStore(project), DATA_MESSAGE, root);
+    assert.deepEqual(fs.readdirSync(outside), []);
+    assertRefused(openStore(project, "checkedStorePath"), DATA_MESSAGE, root);
+  });
+}
+
+test("a file, a pipe, a dangling link or a link loop at data/ is refused", () => {
+  const cases: Array<[string, (data: string) => void]> = [
+    ["file", (data) => fs.writeFileSync(data, "")],
+    ["pipe", (data) => execFileSync("mkfifo", [data])],
+    ["dangling link", (data) => fs.symlinkSync(path.join("..", "missing"), data)],
+    ["link loop", (data) => fs.symlinkSync("data", data)],
+  ];
+  for (const [label, plant] of cases) {
+    const { root, project, data } = fixture();
+    plant(data);
+    assertRefused(openStore(project), DATA_MESSAGE, root);
+    assert.ok(!fs.existsSync(path.join(root, "missing")), label);
+  }
+});
+
+for (const suffix of SUFFIXES) {
+  const name = `orchestrator.sqlite${suffix}`;
+  test(`a pipe, folder, dangling link, link loop or link to a pipe at ${name} fails closed without blocking`, () => {
+    const cases: Array<[string, (file: string, root: string) => void]> = [
+      ["pipe", (file) => execFileSync("mkfifo", [file])],
+      ["folder", (file) => fs.mkdirSync(file)],
+      ["dangling link", (file, root) => fs.symlinkSync(path.join(root, "missing"), file)],
+      ["link loop", (file) => fs.symlinkSync(path.basename(file), file)],
+      ["link to a pipe", (file, root) => {
+        const pipe = path.join(root, "outside", "pipe");
+        execFileSync("mkfifo", [pipe]);
+        fs.symlinkSync(pipe, file);
+      }],
+    ];
+    for (const [label, plant] of cases) {
+      const { root, project, data, db } = fixture();
+      fs.mkdirSync(data);
+      plant(db + suffix, root);
+      const result = openStore(project);
+      assert.doesNotMatch(result, /^TIMEOUT/, `${label}: the store open blocked`);
+      assertRefused(result, JOURNAL_MESSAGE, root);
+      assertRefused(openStore(project, "checkedStorePath"), JOURNAL_MESSAGE, root);
+    }
+  });
+}
+
+test("a missing data folder (and project folder) is created as a real folder and the store opens", () => {
+  const { root, project, data, db } = fixture();
+  assert.equal(openStore(project), "OPENED");
+  const entry = fs.lstatSync(data);
+  assert.ok(entry.isDirectory() && !entry.isSymbolicLink());
+  assert.ok(fs.lstatSync(db).isFile());
+  assert.equal(openStore(project), "OPENED");
+  assert.equal(openStore(project, "checkedStorePath"), "OPENED");
+
+  const fresh = path.join(root, "new-project");
+  assert.equal(openStore(fresh), "OPENED");
+  assert.ok(fs.lstatSync(path.join(fresh, "data")).isDirectory());
+});
+
+test("checkedStorePath never creates the data folder", () => {
+  const { root, project, data } = fixture();
+  assertRefused(openStore(project, "checkedStorePath"), DATA_MESSAGE, root);
+  assert.ok(!fs.existsSync(data));
+});
+
+test("a link to a regular database file inside data/ still opens, as in RunStore.swift", () => {
+  const { project, data, db } = fixture();
+  fs.mkdirSync(data);
+  assert.equal(openStore(project), "OPENED");
+  fs.renameSync(db, path.join(data, "real.sqlite"));
+  for (const suffix of SUFFIXES.slice(1)) fs.rmSync(db + suffix, { force: true });
+  fs.symlinkSync("real.sqlite", db);
+  assert.equal(openStore(project), "OPENED");
+});

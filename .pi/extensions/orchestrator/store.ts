@@ -343,6 +343,95 @@ function savedPass(raw: string): FollowUpPass {
 
 const CORRUPT_STATE = "A stored run state value is corrupt. Replace it with a set write before appending or merging.";
 
+/** The database and the sidecars SQLite may open beside it (RunStore.swift uses the same). */
+export const JOURNAL_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
+export const UNSAFE_DATA_DIRECTORY =
+  "The project's data folder is not a real folder (a link, file or pipe is in its place). Move it aside and try again.";
+export const UNSAFE_JOURNAL_FILE =
+  "A run store file in the project's data folder is not a regular file (a pipe, folder, device or broken link). Move it aside and try again.";
+
+function errorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+/** lstat that reports a missing entry as undefined and any other failure as "error". */
+function lstatOrAbsent(file: string): fs.Stats | undefined | "error" {
+  try {
+    return fs.lstatSync(file);
+  } catch (error) {
+    return errorCode(error) === "ENOENT" ? undefined : "error";
+  }
+}
+
+/**
+ * Makes `<project>/data` if it is missing and accepts it only as a real folder:
+ * a link (even to a folder), a file, a pipe or a dangling link fails closed, so
+ * the journal and every later write stay inside the project. `mkdir` never
+ * follows a link at its last component, so a link put there at the same moment
+ * makes it fail instead of creating a folder elsewhere. Mirrors
+ * `RunStore.makeDataDirectory` in RunStore.swift. Errors never name a path.
+ */
+export function makeDataDirectory(projectDir: string, create = true): string {
+  const data = path.join(projectDir, path.dirname(STORE_RELATIVE_PATH));
+  let entry = lstatOrAbsent(data);
+  if (entry === undefined && create) {
+    // The project folder itself is the one the user picked; only `data` is ours.
+    if (lstatOrAbsent(projectDir) === undefined) {
+      try {
+        fs.mkdirSync(projectDir, { recursive: true });
+      } catch {
+        throw new Error(UNSAFE_DATA_DIRECTORY);
+      }
+    }
+    try {
+      fs.mkdirSync(data, 0o755);
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw new Error(UNSAFE_DATA_DIRECTORY);
+    }
+    entry = lstatOrAbsent(data);
+  }
+  if (!entry || entry === "error" || entry.isSymbolicLink() || !entry.isDirectory()) {
+    throw new Error(UNSAFE_DATA_DIRECTORY);
+  }
+  return data;
+}
+
+/**
+ * Fails closed unless the database and each sidecar is absent (SQLite creates it)
+ * or a regular file, directly or through a link. SQLite would open a pipe at any of
+ * these and wait on it for a writer, hanging the process; a folder, device, socket,
+ * dangling link or link loop is refused too. lstat/stat never block. Mirrors
+ * `RunStore.journalFilesAreRegular` in RunStore.swift.
+ */
+export function assertJournalFilesRegular(databasePath: string): void {
+  for (const suffix of JOURNAL_SUFFIXES) {
+    const file = databasePath + suffix;
+    const entry = lstatOrAbsent(file);
+    if (entry === undefined) continue;
+    if (entry !== "error" && entry.isFile()) continue;
+    if (entry !== "error" && entry.isSymbolicLink()) {
+      try {
+        if (fs.statSync(file).isFile()) continue;
+      } catch {
+        // dangling link or link loop: fall through and refuse
+      }
+    }
+    throw new Error(UNSAFE_JOURNAL_FILE);
+  }
+}
+
+/**
+ * The store's database path after checking, without creating anything, that
+ * `<project>/data` is a real folder and the journal files are absent or regular.
+ * For read-only openers such as guard-check.
+ */
+export function checkedStorePath(projectDir: string): string {
+  makeDataDirectory(projectDir, false);
+  const file = path.join(projectDir, STORE_RELATIVE_PATH);
+  assertJournalFilesRegular(file);
+  return file;
+}
+
 export class RunStore {
   readonly path: string;
   private db: DatabaseSync;
@@ -350,7 +439,10 @@ export class RunStore {
 
   constructor(projectDir: string) {
     this.path = path.join(projectDir, STORE_RELATIVE_PATH);
-    fs.mkdirSync(path.dirname(this.path), { recursive: true });
+    makeDataDirectory(projectDir);
+    // node:sqlite offers no hook on SQLite's own opens, so these checks can be raced
+    // by a swap after them; they still keep an ordinary pipe or link from hanging Pi.
+    assertJournalFilesRegular(this.path);
     this.projectDir = fs.realpathSync.native(projectDir);
     this.db = new DatabaseSync(this.path);
     // Install the busy handler before WAL negotiation: journal_mode itself needs
