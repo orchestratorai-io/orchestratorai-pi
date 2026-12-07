@@ -1289,3 +1289,66 @@ test("a gate transition during asynchronous model authorization cannot start inf
   await assert.rejects(runFollowUp(db, { ...request, stage: "completed" }, fake(t)), /another review stage/);
   assert.deepEqual(revisions(), []);
 });
+
+test("an abbreviated scale after an ISO currency code or any currency symbol is part of the amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ value, scale }) => [value, scale]);
+  assert.deepEqual(scales("USD 5M, EUR 2B, GBP3K, CHF 1.5MM and JPY 4bn"), [[5, 6], [2, 9], [3, 3], [1.5, 6], [4, 9]]);
+  assert.deepEqual(scales("₹5M ₩2B ₽3K ₣4T"), [[5, 6], [2, 9], [3, 3], [4, 12]]);
+  // A misstated scale is held to the quote.
+  for (const [claim, quote] of [
+    ["USD 5B", "USD 5M"], ["EUR 5M", "EUR 5K"], ["CAD 5bn", "CAD 5 million"], ["₹5B", "₹5M"], ["USD 5", "USD 5M"],
+  ]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${quote}.`), true, `${claim} / ${quote}`);
+  }
+  // A correct abbreviation is supported by the amount written out, in either direction.
+  for (const [claim, quote] of [
+    ["USD 5M", "USD 5,000,000"], ["EUR 5M", "EUR 5 million"], ["USD 5,000,000", "USD 5M"], ["₹2.5B", "₹2,500,000,000"],
+  ]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${quote}.`), false, `${claim} / ${quote}`);
+  }
+  // A range of money after a code: the scale applies to both bounds, which take no period after it.
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  assert.deepEqual(read("USD 5 to USD 10M"), [[5, 6, undefined], [10, 6, undefined]]);
+  assert.deepEqual(read("USD 5 to 10 thousand days"), [[5, 3, undefined], [10, 3, "day"]]);
+  assert.deepEqual(read("₹5 to ₹10M"), [[5, 6, undefined], [10, 6, undefined]]);
+});
+
+test("a code that is not an upper-case ISO currency code, or a code on another line, does not make an amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ scale }) => scale);
+  assert.deepEqual(scales("usd 5M Usd 5M ABC 5M SEC 5M Item 5m Rule 5k USD\n5M USDX 5M"), Array(8).fill(undefined));
+  assert.equal(unsupportedNumbers("Response within 5.", "Response within ABC 5m."), false);
+  assert.equal(unsupportedNumbers("Response within 5,000,000.", "Response within ABC 5m."), true);
+});
+
+test("a range of money carries its currency to the right bound, so an abbreviated scale binds both bounds", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  for (const range of ["USD 5-10M", "USD 5M-10M", "₹5-10M", "$5-10M", "USD 5 to 10M", "USD 5–10M", "USD 5—10M",
+    "USD 5 through 10M", "(USD 5-10M)", "[USD 5-10M]", "\"USD 5-10M\""]) {
+    assert.deepEqual(read(range), [[5, 6, undefined], [10, 6, undefined]], range);
+    // Both bounds are supported by the amounts written out, and by nothing else.
+    assert.equal(unsupportedNumbers("The cap is $5,000,000 to $10,000,000.", `The cap is ${range}.`), false, range);
+    for (const claim of ["10", "5", "USD 10B", "USD 10K", "USD 5B"]) {
+      assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${range}.`), true, `${claim} / ${range}`);
+    }
+  }
+  assert.equal(unsupportedNumbers("The cap is USD 5-10M.", "The cap is $5,000,000 to $10,000,000."), false);
+  assert.equal(unsupportedNumbers("The cap is USD 5-10M.", "The cap is $5 to $10."), true);
+  // A range that is not money, or whose right bound is on another line, stays as written.
+  for (const text of ["5-10m", "Section 5-10b", "clauses 5-10k", "USD 5 -\n10M", "Item 5 to 10M"]) {
+    assert.deepEqual(readQuantities(text).quantities.map(({ scale }) => scale), [undefined, undefined], text);
+  }
+  assert.equal(unsupportedNumbers("Within 10.", "Within 5-10m."), false);
+  assert.equal(unsupportedNumbers("Within 10,000,000.", "Within 5-10m."), true);
+  // An em dash outside a scaled range of money is still a clause break.
+  assert.deepEqual(read("USD 5 — 10 days"), [[5, undefined, undefined], [10, undefined, "day"]]);
+});
+
+test("a currency code joined to an identifier, or one that is also an English or legal word, does not make an amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ scale }) => scale);
+  for (const text of ["X_USD 5M", "FOO_USD 5M", "TRY 5M", "SAR 5M", "TRY 5k", "SAR 5m", "x_USD 5-10M"]) {
+    assert.ok(scales(text).every((scale) => scale === undefined), text);
+    assert.equal(unsupportedNumbers("The figure is 5.", `The figure is ${text}.`), false, text);
+    assert.equal(unsupportedNumbers("The figure is 5,000,000.", `The figure is ${text}.`), true, text);
+  }
+  assert.deepEqual(scales("(USD 5M) [EUR 2B] \"GBP 3K\""), [6, 9, 3]);
+});

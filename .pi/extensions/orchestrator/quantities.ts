@@ -28,8 +28,21 @@ const SCALES: Record<string, number> = Object.fromEntries([
  * "5m" (minutes or metres), "5k", "Section 5b" and "$5max" stay as written.
  */
 const COMPACT_SCALES: Record<string, number> = { k: 3, m: 6, mm: 6, b: 9, bn: 9, t: 12 };
-/** Marks that make the number after them an amount of money, which takes no period after a range. */
-const CURRENCIES = new Set(["$", "€", "£", "¥"]);
+/** A currency symbol ("$", "€", "₹", "₩"): any one Unicode currency sign makes the number after it an amount of money. */
+const CURRENCY_SIGN = /^\p{Sc}$/u;
+/**
+ * ISO 4217 codes that, written in capitals before the digits ("USD 5M",
+ * "EUR5M"), make them an amount of money just as a symbol does. Only a
+ * closed list of common codes counts, so "ABC 5M" or "SEC 5M" stays as written.
+ * Codes that are also common English or legal words are left out: "TRY 5k"
+ * and "SAR 5m" (a suspicious activity report, a stock appreciation right)
+ * stay as written.
+ */
+const CURRENCY_CODES = new Set(
+  "USD EUR GBP JPY CHF CAD AUD NZD CNY HKD SGD INR KRW SEK NOK DKK PLN CZK HUF MXN BRL ZAR ILS AED".split(" "),
+);
+/** Connectors across which a range of money carries its currency to the right bound: "USD 5-10M", "$5 to 10M". */
+const MONEY_RANGE = new Set(["-", "\u2014", "to", "through"]);
 const RANGE_WORDS = new Set(["to", "through", "or", "and"]);
 /** Words that make the number after them a reference ("Clause 4(1)"), not a quantity restated. */
 const REFERENCE_WORDS = new Set(["section", "clause", "article", "paragraph", "schedule", "exhibit", "item", "rule"]
@@ -155,16 +168,25 @@ export function readQuantities(text: string): NumberReading {
     return w !== undefined && w in SCALES && /^[^\S\n]*$/.test(between(i - 1, i)) ? SCALES[w] : undefined;
   };
 
-  // The currency mark right before the digits at `i`, on the same line: "$5", "€ 5".
-  const currencyAt = (i: number) => {
-    const m = mark(i - 1);
-    return m !== undefined && CURRENCIES.has(m) && /^[^\S\n]*$/.test(between(i - 1, i)) ? m : undefined;
+  // Whether the token at `i` marks money: a currency symbol, or an ISO code
+  // written in capitals ("USD") that is a word of its own. A code joined to an
+  // identifier before it ("X_USD", "FOO_USD", "5USD") is part of a name, but
+  // brackets and quotes may enclose it ("(USD 5M)", "[USD 5M]", "\"USD 5M\"").
+  const currency = (i: number) => {
+    const t = tokens[i];
+    if (!t) return false;
+    if ("mark" in t) return CURRENCY_SIGN.test(t.mark);
+    return "word" in t && CURRENCY_CODES.has(text.slice(t.at, t.to)) && !/[\p{L}\p{N}_]/u.test(text[t.at - 1] ?? "");
   };
+  // The currency mark right before the digits at `i`, on the same line: "$5", "€ 5", "USD 5", "USD5".
+  const currencyAt = (i: number) => currency(i - 1) && /^[^\S\n]*$/.test(between(i - 1, i));
   // An abbreviated scale touching the digits at `i` of an amount of money
   // ("$5M"), and not running on into more digits ("$5M2" is a label).
-  const compactAt = (i: number) => {
+  // `money` marks the right bound of a range whose left bound is money
+  // ("USD 5-10M"), which takes the currency before the range.
+  const compactAt = (i: number, money = false) => {
     const t = tokens[i], w = word(i + 1), next = tokens[i + 2];
-    if (!t || !("num" in t) || t.percent || w === undefined || !(w in COMPACT_SCALES) || !currencyAt(i) ||
+    if (!t || !("num" in t) || t.percent || w === undefined || !(w in COMPACT_SCALES) || !(money || currencyAt(i)) ||
         tokens[i + 1]!.at !== t.to || next && "num" in next && next.at === tokens[i + 1]!.to) return;
     return COMPACT_SCALES[w];
   };
@@ -202,7 +224,7 @@ export function readQuantities(text: string): NumberReading {
   };
 
   // One number as written, with the restatement that may follow in parentheses.
-  const value = (i: number, nested = false): Value | undefined => {
+  const value = (i: number, nested = false, money = false): Value | undefined => {
     const t = tokens[i];
     if (t && "num" in t) {
       const result: Value = {
@@ -235,7 +257,7 @@ export function readQuantities(text: string): NumberReading {
         result.contradiction = numeral.num !== t.num;
         result.end = i + 4;
       }
-      const scale = scaleAt(result.end) ?? (result.end === i + 1 ? compactAt(i) : undefined);
+      const scale = scaleAt(result.end) ?? (result.end === i + 1 ? compactAt(i, money) : undefined);
       if (!nested && !result.unit && scale !== undefined) {
         result.scale = scale;
         result.end++;
@@ -292,9 +314,18 @@ export function readQuantities(text: string): NumberReading {
     const parts = [first];
     let end = first.end;
     const connector = word(end) ?? mark(end);
-    // "$5 to $10 million": the right bound may repeat the currency.
-    const secondAt = CURRENCIES.has(mark(end + 1) ?? "") ? end + 2 : end + 1;
-    const second = connector && (RANGE_WORDS.has(connector) || connector === "-") ? value(secondAt) : undefined;
+    // "$5 to $10 million", "USD 5 to USD 10M": the right bound may repeat the currency.
+    const secondAt = currency(end + 1) ? end + 2 : end + 1;
+    // "USD 5-10M", "$5 to 10M", "USD 5M—10M": the right bound of a range of
+    // money on one line is money too, so its abbreviated scale binds. An em
+    // dash is otherwise a clause break, so it joins a range only of money
+    // whose right bound is scaled.
+    const moneyRange = connector !== undefined && MONEY_RANGE.has(connector) && currencyAt(i) && !first.unit &&
+      !first.spelled && !between(i, secondAt).includes("\n");
+    const ranged = connector && (RANGE_WORDS.has(connector) || connector === "-")
+      ? value(secondAt, false, moneyRange) : undefined;
+    const dashed = connector === "\u2014" && moneyRange ? value(secondAt, false, true) : undefined;
+    const second = ranged ?? (dashed?.scale !== undefined ? dashed : undefined);
     if (second) parts.push(second), end = second.end;
     // "5 to 10 thousand days", "$5 to $10 million": the scale after the range
     // applies to an unscaled left bound in digits, which then shares the unit
@@ -304,7 +335,7 @@ export function readQuantities(text: string): NumberReading {
     // period. "Section 5 and 10 million" stays a reference and an amount.
     let shared = false;
     if (second) {
-      const money = CURRENCIES.has(mark(i - 1) ?? "") || CURRENCIES.has(mark(secondAt - 1) ?? "");
+      const money = currency(i - 1) || currency(secondAt - 1);
       if (second.scale !== undefined && first.scale === undefined && !first.unit && !first.spelled &&
           !reference(i)) {
         first.scale = second.scale;
