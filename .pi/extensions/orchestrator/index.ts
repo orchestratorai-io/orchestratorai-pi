@@ -42,6 +42,7 @@ import { Journal } from "./journal.ts";
 import { ExtensionRuntime } from "./runtime.ts";
 import { DecisionClient, runRubric, type Rubric } from "./decisions/index.ts";
 import { guardBlock, validateSpec, runGuards, type GuardContext, type GuardSpec } from "./guards.ts";
+import { readWorkflowFile } from "./bounded-file.ts";
 import { attorneyGate, consoleAttached, gateRun, sleep, SKIPPED } from "./gate.ts";
 import { ollamaThinkingPayload } from "./ollama-thinking.ts";
 import { registerSourcePassages } from "./source-passages.ts";
@@ -437,8 +438,7 @@ export default function orchestrator(pi: any) {
       if (!run) return fallback("No OrchestratorAI run was found, so the guards could not read the report.");
 
       try {
-        const file = path.join(projectDir, ".pi", "workflows", `${run.workflow}.yaml`);
-        const block = guardBlock(fs.readFileSync(file, "utf8"));
+        const block = guardBlock(readWorkflowFile(projectDir, run.workflow));
         if (!block) return fallback(`Workflow '${run.workflow}' declares no guards.`);
         const YAML = (await import("yaml")).default;
         spec = validateSpec(YAML.parse(block));

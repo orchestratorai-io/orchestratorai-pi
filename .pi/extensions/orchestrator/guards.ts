@@ -16,6 +16,7 @@ import { runRubric, type DecisionClient, type Rubric, type RubricResult } from "
 import { attorneyChecklist, CHECKLIST_VERSION, markdownLines, type ChecklistItem } from "./attorney-checklist.ts";
 import { termMismatch, type TermMismatch } from "./quantities.ts";
 import { PINNED_SOURCE_MAX_FILE_BYTES } from "./follow-up-sources.ts";
+import { notRegularFile as notRegular, readRegularTextFile, unreadable as unreadableFile } from "./bounded-file.ts";
 
 export type Decision = "pass" | "review" | "block";
 export const GUARDS = ["citations", "severity", "privilege", "signals", "coaching"] as const;
@@ -32,38 +33,9 @@ export interface GuardResult { guard: ReportGuardName; rubric: string; decision:
 // ------------------------------------------------------------------ text helpers
 
 const TEXT_EXT = /\.(md|markdown|txt|text)$/i;
-const recordDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-const notRegularFile = (name: string) => new Error(`Record document '${name}' is a symbolic link or not a regular file`);
-const unreadable = (name: string, cause: unknown) => {
-  const code = (cause as NodeJS.ErrnoException | undefined)?.code;
-  // Only the record-relative name and the error code: the raw Node message carries the absolute host path.
-  return new Error(`Record document '${name}' could not be read${typeof code === "string" ? ` (${code})` : ""}`);
-};
-
-/** A rejected record document: only the record-relative name and a fixed reason, never a host path. */
-const rejected = (name: string, reason: string) => new Error(`Record document '${name}' could not be read (${reason})`);
-
-/** Read at most `max + 1` bytes from `fd`, retrying on EINTR, so a file that grows after fstat still cannot read unbounded bytes. */
-function readBounded(fd: number, size: number, max: number, name: string): Buffer {
-  if (size > max) throw rejected(name, `larger than ${max} bytes`);
-  const buffer = Buffer.alloc(Math.min(size, max) + 1);
-  let count = 0;
-  while (count < buffer.length) {
-    let n: number;
-    try {
-      n = fs.readSync(fd, buffer, count, buffer.length - count, count);
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code === "EINTR") continue;
-      throw unreadable(name, cause);
-    }
-    if (n === 0) break;
-    count += n;
-  }
-  if (count > max) throw rejected(name, `larger than ${max} bytes`);
-  if (count !== size) throw rejected(name, "changed while being read");
-  return buffer.subarray(0, count);
-}
+const record = (name: string) => `Record document '${name}'`;
+const notRegularFile = (name: string) => notRegular(record(name));
+const unreadable = (name: string, cause: unknown) => unreadableFile(record(name), cause);
 
 const inside = (root: string, full: string) => {
   const rel = path.relative(root, full);
@@ -80,8 +52,15 @@ const inside = (root: string, full: string) => {
  * the record-relative path, never an absolute host path. Each document is read through a bounded
  * descriptor read capped at `maxBytes` (the pinned-source per-file limit by default), must contain no
  * NUL byte (NUL is the cross-document RECORD_BREAK barrier) and must decode as strict UTF-8.
+ * `maxFiles` must be a positive safe integer and `maxBytes` a positive safe integer no larger than the
+ * pinned-source per-file limit; anything else (0, negative, fractional, NaN, Infinity) is a RangeError
+ * before any file is touched.
  */
 export function loadDocs(paths: string[], baseDir: string, maxFiles = 200, maxBytes = PINNED_SOURCE_MAX_FILE_BYTES): Doc[] {
+  if (!Number.isSafeInteger(maxFiles) || maxFiles < 1) throw new RangeError("loadDocs maxFiles must be a positive safe integer");
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > PINNED_SOURCE_MAX_FILE_BYTES) {
+    throw new RangeError(`loadDocs maxBytes must be a positive safe integer no larger than ${PINNED_SOURCE_MAX_FILE_BYTES}`);
+  }
   const out: Doc[] = [];
   const seen = new Set<string>();
   const base = path.resolve(baseDir);
@@ -120,35 +99,7 @@ export function loadDocs(paths: string[], baseDir: string, maxFiles = 200, maxBy
     seen.add(full);
     const name = display(full);
     checkedCanonical(root, canonicalRoot, full);
-    const before = lstat(full);
-    if (!before || !before.isFile()) throw notRegularFile(name);
-    let bytes: Buffer;
-    let fd: number;
-    try {
-      fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code === "ELOOP") throw notRegularFile(name);
-      throw unreadable(name, cause);
-    }
-    try {
-      let opened: fs.Stats;
-      try {
-        opened = fs.fstatSync(fd);
-      } catch (cause) {
-        throw unreadable(name, cause);
-      }
-      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) throw notRegularFile(name);
-      bytes = readBounded(fd, opened.size, maxBytes, name);
-    } finally {
-      fs.closeSync(fd);
-    }
-    if (bytes.includes(0)) throw rejected(name, "contains a NUL byte");
-    let text: string;
-    try {
-      text = recordDecoder.decode(bytes);
-    } catch (cause) {
-      throw new Error(`Record document '${name}' is not valid UTF-8`, { cause });
-    }
+    const text = readRegularTextFile(full, lstat(full), maxBytes, record(name));
     out.push({ name, text });
   };
   const walk = (full: string, root: string, canonicalRoot: string) => {
