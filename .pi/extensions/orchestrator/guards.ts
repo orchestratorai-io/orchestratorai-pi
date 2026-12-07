@@ -33,15 +33,92 @@ export interface GuardResult { guard: ReportGuardName; rubric: string; decision:
 const TEXT_EXT = /\.(md|markdown|txt|text)$/i;
 const recordDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/** Read files and folders recursively as UTF-8 documents with names relative to baseDir. */
+const notRegularFile = (name: string) => new Error(`Record document '${name}' is a symbolic link or not a regular file`);
+const unreadable = (name: string, cause: unknown) => {
+  const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+  // Only the record-relative name and the error code: the raw Node message carries the absolute host path.
+  return new Error(`Record document '${name}' could not be read${typeof code === "string" ? ` (${code})` : ""}`);
+};
+
+const inside = (root: string, full: string) => {
+  const rel = path.relative(root, full);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+};
+
+/**
+ * Read files and folders recursively as UTF-8 documents with names relative to baseDir.
+ * A symbolic link or special file anywhere in the record fails closed instead of being followed,
+ * so text outside the selected matter folder can never ground a report. Every path component from
+ * the workspace root (or, for a selection outside it, from the selected path) down to each document is
+ * checked with lstat, documents open with O_NOFOLLOW, and each canonical path must stay inside the
+ * canonical root, so neither ".." nor a linked ancestor folder can reach outside text. Errors name only
+ * the record-relative path, never an absolute host path.
+ */
 export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[] {
   const out: Doc[] = [];
   const seen = new Set<string>();
-  const add = (full: string) => {
+  const base = path.resolve(baseDir);
+  const display = (full: string) => (inside(base, full) ? path.relative(base, full) : "") || path.basename(full);
+  const lstat = (full: string) => {
+    try {
+      return fs.lstatSync(full, { throwIfNoEntry: false });
+    } catch (cause) {
+      throw unreadable(display(full), cause);
+    }
+  };
+  const canonical = (full: string) => {
+    try {
+      return fs.realpathSync.native(full);
+    } catch (cause) {
+      throw unreadable(display(full), cause);
+    }
+  };
+  /** The canonical path of `full`, after rejecting a symbolic link at any component below `root`. */
+  const checkedCanonical = (root: string, canonicalRoot: string, full: string) => {
+    let at = root;
+    for (const part of path.relative(root, full).split(path.sep).filter(Boolean)) {
+      at = path.join(at, part);
+      const stat = lstat(at);
+      if (!stat) throw new Error(`record path not found: ${display(full)}`);
+      if (stat.isSymbolicLink()) throw notRegularFile(display(at));
+    }
+    const resolved = canonical(full);
+    if (!inside(canonicalRoot, resolved)) {
+      throw notRegularFile(display(full));
+    }
+    return resolved;
+  };
+  const add = (full: string, root: string, canonicalRoot: string) => {
     if (out.length >= maxFiles || seen.has(full)) return;
     seen.add(full);
-    const name = path.relative(baseDir, full) || path.basename(full);
-    const bytes = fs.readFileSync(full);
+    const name = display(full);
+    checkedCanonical(root, canonicalRoot, full);
+    const before = lstat(full);
+    if (!before || !before.isFile()) throw notRegularFile(name);
+    let bytes: Buffer;
+    let fd: number;
+    try {
+      fd = fs.openSync(full, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === "ELOOP") throw notRegularFile(name);
+      throw unreadable(name, cause);
+    }
+    try {
+      let opened: fs.Stats;
+      try {
+        opened = fs.fstatSync(fd);
+      } catch (cause) {
+        throw unreadable(name, cause);
+      }
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) throw notRegularFile(name);
+      try {
+        bytes = fs.readFileSync(fd);
+      } catch (cause) {
+        throw unreadable(name, cause);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
     let text: string;
     try {
       text = recordDecoder.decode(bytes);
@@ -50,21 +127,36 @@ export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[
     }
     out.push({ name, text });
   };
-  const walk = (full: string) => {
-    for (const e of fs.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+  const walk = (full: string, root: string, canonicalRoot: string) => {
+    checkedCanonical(root, canonicalRoot, full);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(full, { withFileTypes: true });
+    } catch (cause) {
+      throw unreadable(display(full), cause);
+    }
+    for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (e.name.startsWith(".")) continue;
       if (/^readme\.(md|markdown|txt)$/i.test(e.name)) continue; // describes the folder; not one of its documents
       const child = path.join(full, e.name);
-      if (e.isDirectory()) walk(child);
-      else if (TEXT_EXT.test(e.name)) add(child);
+      if (e.isSymbolicLink()) throw notRegularFile(display(child));
+      if (e.isDirectory()) walk(child, root, canonicalRoot);
+      else if (TEXT_EXT.test(e.name)) add(child, root, canonicalRoot);
     }
   };
   for (const p of paths) {
     if (!p || !p.trim()) continue;
-    const full = path.resolve(baseDir, p.trim());
-    if (!fs.existsSync(full)) throw new Error(`record path not found: ${p}`);
-    if (fs.statSync(full).isDirectory()) walk(full);
-    else add(full);
+    const full = path.resolve(base, p.trim());
+    if (!path.isAbsolute(p.trim()) && !inside(base, full)) throw new Error(`Record path '${p.trim()}' is outside the workspace`);
+    // Inside the workspace, every component below the workspace root is checked; an absolute selection
+    // outside it is anchored at the selected path itself, which must not be a link.
+    const root = inside(base, full) ? base : full;
+    const top = lstat(full);
+    if (!top) throw new Error(`record path not found: ${display(full)}`);
+    if (top.isSymbolicLink()) throw notRegularFile(display(full));
+    const canonicalRoot = canonical(root);
+    if (top.isDirectory()) walk(full, root, canonicalRoot);
+    else add(full, root, canonicalRoot);
   }
   return out;
 }
