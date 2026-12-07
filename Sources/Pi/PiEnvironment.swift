@@ -10,13 +10,42 @@ enum PiEnvironment {
             URL(fileURLWithPath: fileManager.currentDirectoryPath),
             Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
         ].compactMap { $0 }
+        return findProjectDirectory(candidates: candidates)
+            ?? candidates.first ?? URL(fileURLWithPath: fileManager.currentDirectoryPath)
+    }
 
-        if let match = candidates.first(where: {
-            fileManager.fileExists(atPath: $0.appendingPathComponent(".pi/settings.json").path)
-        }) {
-            return match
+    /// The first candidate that holds a real `.pi/settings.json`, nil when none does.
+    static func findProjectDirectory(candidates: [URL]) -> URL? {
+        candidates.first(where: hasProjectSettings)
+    }
+
+    /// Whether `directory/.pi/settings.json` is a regular file reached without a link.
+    ///
+    /// The candidate folder is opened as given (so a link above it, such as
+    /// `/var -> /private/var`, still works), but `.pi` is opened inside it and
+    /// `settings.json` is checked inside `.pi` without following a link. A linked
+    /// `.pi`, a linked `settings.json`, or a folder or pipe named `settings.json`
+    /// does not make a folder a Pi project. The file is opened non-blocking, so
+    /// a pipe there cannot stall the check.
+    static func hasProjectSettings(_ directory: URL) -> Bool {
+        let project = DurableFile.retryingInterrupts {
+            open(directory.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
         }
-        return candidates.first ?? URL(fileURLWithPath: fileManager.currentDirectoryPath)
+        guard project >= 0 else { return false }
+        defer { _ = close(project) }
+        let piFolder = DurableFile.retryingInterrupts {
+            openat(project, ".pi", O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard piFolder >= 0 else { return false }
+        defer { _ = close(piFolder) }
+        let settings = DurableFile.retryingInterrupts {
+            openat(piFolder, "settings.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard settings >= 0 else { return false }
+        defer { _ = close(settings) }
+        var info = stat()
+        return DurableFile.retryingInterrupts({ fstat(settings, &info) }) == 0
+            && info.st_mode & S_IFMT == S_IFREG
     }
 
     /// The managed launcher and both locked npm graphs live in the selected workspace.
@@ -179,10 +208,13 @@ enum PiEnvironment {
             }
         }
         let fileManager = FileManager.default
-        let resolvedPi = URL(fileURLWithPath: piExecutable).resolvingSymlinksInPath().deletingLastPathComponent().path
+        // Only the launcher's own folder goes first. `findPiExecutable` accepts
+        // only a regular file there, so the launcher is never resolved through a
+        // link: a link swapped in after that check cannot put a folder outside
+        // the workspace ahead of the system PATH.
         let piDir = URL(fileURLWithPath: piExecutable).deletingLastPathComponent().path
         let existing = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
-        var entries = [piDir, resolvedPi] + existing + ["/opt/homebrew/bin", "/usr/local/bin"]
+        var entries = [piDir] + existing + ["/opt/homebrew/bin", "/usr/local/bin"]
         if let versions = try? fileManager.contentsOfDirectory(atPath: "\(fileManager.homeDirectoryForCurrentUser.path)/.nvm/versions/node") {
             entries += versions.sorted(by: >).map { "\(fileManager.homeDirectoryForCurrentUser.path)/.nvm/versions/node/\($0)/bin" }
         }
