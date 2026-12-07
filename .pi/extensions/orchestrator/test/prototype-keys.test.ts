@@ -21,6 +21,15 @@ test("a prose word that names a prototype property is not a number word", () => 
   assert.equal(termMismatch("The Constructor has 30 days.", quote), undefined);
   assert.equal(unsupportedNumbers("The constructor is paid $5 million.", "$5 million is paid to the constructor."), false);
   assert.ok(readQuantities("one constructor-years").quantities.every(({ value }) => typeof value === "number"));
+  // A prototype name after a number is not a unit: the exact reading, unit included, so a
+  // unit table that inherits "constructor" (and so reads "one constructor" as a quantity) fails.
+  const pairs = (text: string) => readQuantities(text).quantities.map(({ value, unit }) => [value, unit]);
+  assert.deepEqual(pairs("one constructor-years"), []);
+  assert.deepEqual(pairs("two constructor"), []);
+  assert.deepEqual(pairs("5 constructor"), [[5, undefined]]);
+  assert.deepEqual(pairs("3 business constructor"), [[3, undefined]]);
+  assert.deepEqual(pairs("5 toString"), [[5, undefined]]);
+  assert.deepEqual(pairs("one year-constructor"), [[1, "year"]]);
 });
 
 const resumeRun = (task: string, params: Record<string, string> = {}) => ({

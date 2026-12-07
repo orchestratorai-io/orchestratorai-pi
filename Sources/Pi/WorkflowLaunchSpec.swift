@@ -58,8 +58,43 @@ struct WorkflowLaunchSpec: Hashable {
     /// `maximumYAMLBytes` that is not a link, holds no NUL byte and is valid
     /// UTF-8. A pipe, device, folder or oversized file is refused without
     /// waiting or reading it whole, so the catalog can never stall on one.
+    /// A file at `<project>/.pi/workflows/<name>` is read through the same
+    /// pinned walk as `load(named:projectDirectory:)`, so a link at `.pi` or
+    /// `.pi/workflows` is refused rather than followed out of the project.
     static func load(from yamlURL: URL) -> WorkflowLaunchSpec? {
-        guard case .contents(let bytes) = PiEnvironment.readSettingsFile(yamlURL, maxBytes: maximumYAMLBytes),
+        let folder = yamlURL.deletingLastPathComponent()
+        let pi = folder.deletingLastPathComponent()
+        if folder.lastPathComponent == "workflows", pi.lastPathComponent == ".pi" {
+            return load(named: yamlURL.lastPathComponent, projectDirectory: pi.deletingLastPathComponent())
+        }
+        guard let entry = try? DurableFile.Entry(yamlURL) else { return nil }
+        return load(entry)
+    }
+
+    /// Reads `.pi/workflows/<name>` of `projectDirectory`. The project folder is
+    /// opened as the user set it up (so a system link such as `/var ->
+    /// /private/var` above it still works), then `.pi` and `workflows` are each
+    /// opened inside the folder already held with `O_NOFOLLOW`, and the file
+    /// itself is opened inside `workflows` with `O_NOFOLLOW`. A link at any of
+    /// the three, a name that is not one entry, or a missing file gives nil.
+    static func load(named name: String, projectDirectory: URL) -> WorkflowLaunchSpec? {
+        guard DurableFile.Entry.isValidName(name) else { return nil }
+        let flags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let project = DurableFile.retryingInterrupts { open(projectDirectory.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC) }
+        guard project >= 0 else { return nil }
+        defer { _ = close(project) }
+        let pi = DurableFile.retryingInterrupts { openat(project, ".pi", flags) }
+        guard pi >= 0 else { return nil }
+        defer { _ = close(pi) }
+        let workflows = DurableFile.retryingInterrupts { openat(pi, "workflows", flags) }
+        guard workflows >= 0 else { return nil }
+        // The entry owns `workflows` from here and closes it when released.
+        guard let entry = try? DurableFile.Entry(directory: workflows, name: name) else { return nil }
+        return load(entry)
+    }
+
+    private static func load(_ entry: DurableFile.Entry) -> WorkflowLaunchSpec? {
+        guard case .contents(let bytes) = PiEnvironment.readSettingsFile(entry, maxBytes: maximumYAMLBytes),
               !bytes.contains(0),
               let text = String(data: bytes, encoding: .utf8) else { return nil }
         return parse(yaml: text)
