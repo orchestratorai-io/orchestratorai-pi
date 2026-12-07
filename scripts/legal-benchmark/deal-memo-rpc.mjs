@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openEvidence } from './evidence.mjs';
 import { fullRevision } from './interop.mjs';
 import { extractTree, model } from './runtime.mjs';
+import { sanitizePath } from './safe-path.mjs';
 
 const [revision, output] = process.argv.slice(2);
 assert.ok(fullRevision.test(revision ?? '') && output, 'Usage: node deal-memo-rpc.mjs <commit SHA> <private output directory>');
@@ -29,7 +30,7 @@ for (const directory of [project, path.join(project, 'data'), sessionHome, path.
 await extractTree(root, revision, evidence.root, project);
 const runtime = path.join(project, '.pi/runtime');
 const env = {
-  PATH: process.env.PATH, HOME: sessionHome, PI_CODING_AGENT_DIR: agent,
+  PATH: sanitizePath(process.env.PATH), HOME: sessionHome, PI_CODING_AGENT_DIR: agent,
   PI_OFFLINE: '1', ORCHESTRATORAI_CONSOLE: '1', npm_config_update_notifier: 'false',
   ...(process.env.npm_config_cache && { npm_config_cache: process.env.npm_config_cache }),
 };

@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { currentReportProjection, deliverableForJudge, diligenceRecord, fullRevision, loadHarness, markdownPacket, roomFile, stageName, text } from './interop.mjs';
 import { drive, model, modelInfo, setup, verifyJournalFiles } from './runtime.mjs';
 import { evidenceChild, openEvidence } from './evidence.mjs';
+import { withSafePath } from './safe-path.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const lock = '/tmp/orchestratorai-legal-ollama.lock';
@@ -155,7 +156,7 @@ async function generate() {
     const runtime = await setup(root, revision, evidence, work, { inlineSourceBytes, memoThinkingOff });
     const inputs = await stageInput(runtime);
     record.runtime = { node: process.version, platform: os.platform(), arch: os.arch(), host_model: os.cpus()[0]?.model,
-      os_release: os.release(), pi: execFileSync(runtime.launcher, ['--version'], { encoding: 'utf8' }).trim(),
+      os_release: os.release(), pi: execFileSync(runtime.launcher, ['--version'], { env: withSafePath(), encoding: 'utf8' }).trim(),
       pi_agents: '0.21.0', ...await modelInfo(), timeout_sec: timeout, inline_term_sheet_max_bytes: inlineSourceBytes, memo_thinking_off: memoThinkingOff ? 'sections' : false };
     // A single case owns the lane, including both Deal Memo stages.
     await mkdir(lock, { mode: 0o700 }).catch((error) => {

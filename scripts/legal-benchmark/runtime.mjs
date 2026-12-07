@@ -7,11 +7,12 @@ import readline from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { git, maxBuffer, save } from './interop.mjs';
+import { sanitizePath, withSafePath } from './safe-path.mjs';
 
 const ollama = 'http://127.0.0.1:11434';
 export const model = 'qwen3.6:35b-mlx';
 const guardModel = 'clef';
-const npmEnv = { PATH: process.env.PATH,
+export const npmEnv = { PATH: sanitizePath(process.env.PATH),
   ...(process.env.npm_config_cache && { npm_config_cache: process.env.npm_config_cache }), npm_config_audit: 'false', npm_config_fund: 'false',
   npm_config_update_notifier: 'false' };
 const automated = 'Approved by the synthetic benchmark runner. No substantive attorney direction.';
@@ -31,7 +32,7 @@ export async function extractTree(root, revision, work, project) {
   const archive = path.resolve(work, `pi-${randomUUID()}.tar`);
   try {
     git(root, ['archive', `--output=${archive}`, '--', revision, '.pi']);
-    execFileSync('tar', ['-xf', archive], { cwd: project, maxBuffer });
+    execFileSync('tar', ['-xf', archive], { cwd: project, env: withSafePath(), maxBuffer });
   } finally {
     await rm(archive, { force: true });
   }
