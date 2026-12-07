@@ -192,7 +192,8 @@ enum PiEnvironment {
     static func processEnvironment(
         piExecutable: String,
         projectDirectory: URL? = nil,
-        inherited: [String: String] = ProcessInfo.processInfo.environment
+        inherited: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [String: String] {
         var env = inherited
         if let projectDirectory {
@@ -207,7 +208,6 @@ enum PiEnvironment {
                 env[key] = settings[key]
             }
         }
-        let fileManager = FileManager.default
         // Only the launcher's own folder goes first. `findPiExecutable` accepts
         // only a regular file there, so the launcher is never resolved through a
         // link: a link swapped in after that check cannot put a folder outside
@@ -215,9 +215,7 @@ enum PiEnvironment {
         let piDir = URL(fileURLWithPath: piExecutable).deletingLastPathComponent().path
         let existing = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
         var entries = [piDir] + existing + ["/opt/homebrew/bin", "/usr/local/bin"]
-        if let versions = try? fileManager.contentsOfDirectory(atPath: "\(fileManager.homeDirectoryForCurrentUser.path)/.nvm/versions/node") {
-            entries += versions.sorted(by: >).map { "\(fileManager.homeDirectoryForCurrentUser.path)/.nvm/versions/node/\($0)/bin" }
-        }
+        entries += nvmNodeBinDirectories(homeDirectory: homeDirectory)
         var seen = Set<String>()
         env["PATH"] = entries.filter { seen.insert($0).inserted }.joined(separator: ":")
         // Tells the extension (and the delegated agents, which inherit it) that this app is
@@ -225,6 +223,95 @@ enum PiEnvironment {
         // skips the gate instead of waiting 12 hours for a console nobody has open.
         env[consoleEnvironmentKey] = "1"
         return env
+    }
+
+    /// Most nvm version folders looked at; a larger `node` folder is read only this far.
+    static let maxNVMVersionEntries = 512
+
+    /// The `bin` folders of nvm's installed Node versions, newest first by
+    /// numeric `(major, minor, patch)`. The home folder is opened as the user
+    /// set it up (so `/var -> /private/var` still works); `.nvm`, `versions`,
+    /// `node`, each version folder and its `bin` are opened without following
+    /// a link and must be real folders. Only names of the exact form
+    /// `v<major>.<minor>.<patch>` (ASCII digits) count, so no name can carry a
+    /// `:` or `/` into `PATH`. Any problem drops that entry, or all of them.
+    static func nvmNodeBinDirectories(
+        homeDirectory: URL, maxEntries: Int = maxNVMVersionEntries
+    ) -> [String] {
+        let homePath = homeDirectory.standardizedFileURL.path
+        guard homePath.hasPrefix("/"), !homePath.contains(":") else { return [] }
+        let home = DurableFile.retryingInterrupts { open(homePath, O_SEARCH | O_DIRECTORY | O_CLOEXEC) }
+        guard home >= 0 else { return [] }
+        defer { _ = close(home) }
+        let searchFlags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var folder = home
+        var opened: [Int32] = []
+        defer { opened.forEach { _ = close($0) } }
+        for name in [".nvm", "versions"] {
+            let next = DurableFile.retryingInterrupts { openat(folder, name, searchFlags) }
+            guard next >= 0, isDirectory(next) else {
+                if next >= 0 { _ = close(next) }
+                return []
+            }
+            opened.append(next)
+            folder = next
+        }
+        let listing = DurableFile.retryingInterrupts {
+            openat(folder, "node", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard listing >= 0 else { return [] }
+        guard isDirectory(listing), let stream = fdopendir(listing) else {
+            _ = close(listing)
+            return []
+        }
+        // `fdopendir` owns `listing` from here; `closedir` closes it.
+        defer { closedir(stream) }
+        let node = dirfd(stream)
+        var versions: [(version: (Int, Int, Int), name: String)] = []
+        var records = 0
+        while records < max(0, maxEntries) {
+            guard let entry = readdir(stream) else { break }
+            records += 1
+            guard case .name(let name) = DirectoryEntryName(record: UnsafeRawPointer(entry)) else { continue }
+            guard let version = nvmVersion(name),
+                  hasRealBinFolder(node, version: name, flags: searchFlags) else { continue }
+            versions.append((version, name))
+        }
+        return versions
+            .sorted { $0.version != $1.version ? $0.version > $1.version : $0.name < $1.name }
+            .map { "\(homePath)/.nvm/versions/node/\($0.name)/bin" }
+    }
+
+    /// `(major, minor, patch)` for a name of exactly `v<digits>.<digits>.<digits>`, else nil.
+    static func nvmVersion(_ name: String) -> (Int, Int, Int)? {
+        let bytes = Array(name.utf8)
+        guard bytes.first == UInt8(ascii: "v") else { return nil }
+        let parts = bytes.dropFirst().split(separator: UInt8(ascii: "."), omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var numbers: [Int] = []
+        for part in parts {
+            guard (1...9).contains(part.count),
+                  part.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }),
+                  let number = Int(String(decoding: part, as: UTF8.self)) else { return nil }
+            numbers.append(number)
+        }
+        return (numbers[0], numbers[1], numbers[2])
+    }
+
+    private static func hasRealBinFolder(_ node: Int32, version: String, flags: Int32) -> Bool {
+        let folder = DurableFile.retryingInterrupts { openat(node, version, flags) }
+        guard folder >= 0 else { return false }
+        defer { _ = close(folder) }
+        guard isDirectory(folder) else { return false }
+        let bin = DurableFile.retryingInterrupts { openat(folder, "bin", flags) }
+        guard bin >= 0 else { return false }
+        defer { _ = close(bin) }
+        return isDirectory(bin)
+    }
+
+    private static func isDirectory(_ descriptor: Int32) -> Bool {
+        var info = stat()
+        return fstat(descriptor, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
     }
 
     // MARK: Project trust
