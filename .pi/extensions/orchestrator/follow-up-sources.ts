@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
+import { CorruptRecordError, isRecord, parseStoredJson } from "./stored-json.ts";
 
 export interface SourceAudit {
   document: string;
@@ -157,17 +158,37 @@ export function createSourceManifest(project: string, input: Parameters<typeof s
   return JSON.stringify(capture(project, roots).manifest);
 }
 
+const CORRUPT_MANIFEST = "This run's pinned source manifest is unreadable. Start a new run with the matter documents.";
+
+/** The roots a saved manifest pins; a malformed or wrong-shape manifest pins none. */
 export function pinnedSourceRoots(saved: string | null): string[] {
   if (!saved) return [];
-  const manifest = JSON.parse(saved) as Partial<SourceManifest>;
-  if (manifest.version !== 1 || !Array.isArray(manifest.roots)) return [];
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(saved);
+  } catch {
+    return [];
+  }
+  if (!isRecord(manifest) || manifest.version !== 1 || !Array.isArray(manifest.roots)) return [];
   return manifest.roots.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+}
+
+/** Decode a saved manifest, failing closed on any text or shape that capture() could not have written. */
+function savedManifest(saved: string): SourceManifest {
+  const manifest = parseStoredJson(saved, CORRUPT_MANIFEST);
+  if (!isRecord(manifest)) throw new CorruptRecordError(CORRUPT_MANIFEST);
+  if (manifest.version !== 1) throw new Error("This run uses an unsupported source manifest.");
+  const { roots, entries } = manifest;
+  if (!Array.isArray(roots) || !roots.every((root) => typeof root === "string" && root.length > 0) ||
+      !Array.isArray(entries) || !entries.every((entry) => isRecord(entry) && typeof entry.document === "string")) {
+    throw new CorruptRecordError(CORRUPT_MANIFEST);
+  }
+  return manifest as unknown as SourceManifest;
 }
 
 export function readPinnedSources(project: string, saved: string | null): Source[] {
   if (!saved) throw new Error("This earlier run has no pinned source manifest. Start a new run with the matter documents.");
-  const manifest = JSON.parse(saved) as SourceManifest;
-  if (manifest.version !== 1) throw new Error("This run uses an unsupported source manifest.");
+  const manifest = savedManifest(saved);
   const current = capture(project, manifest.roots, manifest);
   if (JSON.stringify(current.manifest) !== saved) {
     throw new SourceDrift();
