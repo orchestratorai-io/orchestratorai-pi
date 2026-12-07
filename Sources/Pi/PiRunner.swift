@@ -269,8 +269,7 @@ final class PiRunner: ObservableObject {
         guard let store else { return }
         for path in [store.path, store.path + "-wal"] {
             // The -wal file may not exist until the first write; the fallback timer re-arms us.
-            let fd = open(path, O_EVTONLY)
-            guard fd >= 0 else { continue }
+            guard let fd = Self.openWatchedFile(path) else { continue }
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename], queue: .main)
             source.setEventHandler { [weak self] in
                 guard let self else { return }
@@ -295,6 +294,21 @@ final class PiRunner: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Opens the journal or its -wal for change notification only. Runs on the
+    /// main actor: a FIFO planted at either path must not block the open waiting
+    /// for a writer, so the open is nonblocking and only a regular file is watched.
+    nonisolated static func openWatchedFile(_ path: String) -> Int32? {
+        var fd: Int32
+        repeat { fd = open(path, O_EVTONLY | O_NONBLOCK | O_CLOEXEC) } while fd < 0 && errno == EINTR
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            close(fd)
+            return nil
+        }
+        return fd
     }
 
     /// Coalesce bursts of writes (a run emits many events in quick succession) into one refresh.
