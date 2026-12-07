@@ -7,6 +7,7 @@ enum ReportExport {
         case sourceFile = "The report cannot replace a source document or the living matter record. Choose a different filename."
         case destinationCheck = "Could not verify that the report destination is separate from the run’s source files. Choose a different filename."
         case writeFailed = "Could not save the report. Check the destination permissions or choose a different folder."
+        case unreadableRun = "Could not read this run’s saved inputs, so the report cannot be checked against its source files. The report was not saved."
     }
 
     struct FileIdentity: Equatable, Sendable {
@@ -17,7 +18,8 @@ enum ReportExport {
     struct Request {
         let markdown: String
         let filename: String
-        let protectedFiles: Set<URL>
+        /// nil when the run's source files could not be determined; saving is refused.
+        let protectedFiles: Set<URL>?
     }
 
     @MainActor @Observable
@@ -30,6 +32,10 @@ enum ReportExport {
             guard !isBusy else { return }
             isBusy = true
             defer { isBusy = false }
+            guard request.protectedFiles != nil else {
+                failure = (request, .unreadableRun)
+                return
+            }
             guard let destination = await chooseDestination(request.filename) else { return }
 
             let problem = await ReportExport.save(request.markdown, to: destination, protecting: request.protectedFiles)
@@ -46,7 +52,10 @@ enum ReportExport {
         }
     }
 
-    static func protectedFiles(for run: RunRecord, launch: WorkflowLaunchSpec?, project: URL) -> Set<URL> {
+    /// Returns nil when the run's stored parameters are unreadable: the source
+    /// list is then unknown, and an empty set would disable the overwrite check.
+    static func protectedFiles(for run: RunRecord, launch: WorkflowLaunchSpec?, project: URL) -> Set<URL>? {
+        guard !run.paramsUnreadable else { return nil }
         var paths: Set<String> = []
         // The native app stores an absolute source path here. Runs without a
         // file input may store a title fragment in the same column.
@@ -68,7 +77,7 @@ enum ReportExport {
     private static let queue = DispatchQueue(label: "report-export", qos: .userInitiated)
 
     static func save(
-        _ markdown: String, to destination: URL, protecting sources: Set<URL>,
+        _ markdown: String, to destination: URL, protecting sources: Set<URL>?,
         identity: @escaping @Sendable (URL) throws -> FileIdentity? = fileIdentity,
         write: @escaping @Sendable (String, URL) throws -> Void = { try writeAtomically($0, to: $1) }
     ) async -> Problem? {
@@ -81,9 +90,10 @@ enum ReportExport {
     }
 
     private static func saveToDisk(
-        _ markdown: String, to destination: URL, protecting sources: Set<URL>,
+        _ markdown: String, to destination: URL, protecting sources: Set<URL>?,
         identity: (URL) throws -> FileIdentity?, write: (String, URL) throws -> Void
     ) -> Problem? {
+        guard let sources else { return .unreadableRun }
         if !sources.isEmpty {
             if sources.contains(where: { $0.standardizedFileURL.path == destination.standardizedFileURL.path }) {
                 return .sourceFile

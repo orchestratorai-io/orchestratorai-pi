@@ -12,6 +12,10 @@ struct RunRecord: Identifiable, Hashable {
     let sourceDocument: String?
     var hasSourceManifest = false
     let params: [String: String]
+    /// True when the stored `params_json` is not a JSON object of strings. The
+    /// run still lists with empty `params`, but anything that relies on them
+    /// for a safety check (such as report export) must refuse to proceed.
+    var paramsUnreadable = false
     let model: String?
     let piRunId: String?
     let status: String          // queued | running | completed | failed | stopped
@@ -825,16 +829,15 @@ final class RunStore: @unchecked Sendable {
 
     private static func run(from stmt: OpaquePointer) -> RunRecord? {
         guard let id = text(stmt, named: "id") else { return nil }
-        let paramsJSON = text(stmt, named: "params_json") ?? "{}"
-        let params = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8)) as? [String: Any])?
-            .compactMapValues { $0 as? String } ?? [:]
+        let params = text(stmt, named: "params_json").map(Self.params(fromJSON:)) ?? [:]
         return RunRecord(
             id: id,
             workflow: text(stmt, named: "workflow") ?? "",
             title: text(stmt, named: "title") ?? id,
             sourceDocument: text(stmt, named: "source_document"),
             hasSourceManifest: text(stmt, named: "source_manifest_json") != nil,
-            params: params,
+            params: params ?? [:],
+            paramsUnreadable: params == nil,
             model: text(stmt, named: "model"),
             piRunId: text(stmt, named: "pi_run_id"),
             status: text(stmt, named: "status") ?? "queued",
@@ -849,6 +852,19 @@ final class RunStore: @unchecked Sendable {
             completedAt: text(stmt, named: "completed_at"),
             updatedAt: text(stmt, named: "updated_at") ?? ""
         )
+    }
+
+    /// The extension writes `params_json` as a `Record<string, string>`. Anything
+    /// else (truncated JSON, a non-object, or a non-string value) is unreadable:
+    /// returns nil rather than silently dropping entries.
+    static func params(fromJSON json: String) -> [String: String]? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
+        var params: [String: String] = [:]
+        for (key, value) in object {
+            guard let string = value as? String else { return nil }
+            params[key] = string
+        }
+        return params
     }
 
     private static func checkpoint(from stmt: OpaquePointer) -> CheckpointRecord? {
