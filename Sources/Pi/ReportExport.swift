@@ -78,8 +78,8 @@ enum ReportExport {
 
     static func save(
         _ markdown: String, to destination: URL, protecting sources: Set<URL>?,
-        identity: @escaping @Sendable (URL) throws -> FileIdentity? = fileIdentity,
-        write: @escaping @Sendable (String, URL) throws -> Void = { try writeAtomically($0, to: $1) }
+        identity: @escaping @Sendable (DurableFile.Entry) throws -> FileIdentity? = fileIdentity,
+        write: @escaping @Sendable (String, DurableFile.Entry) throws -> Void = { try writeAtomically($0, to: $1) }
     ) async -> Problem? {
         await withCheckedContinuation { continuation in
             queue.async {
@@ -91,18 +91,22 @@ enum ReportExport {
 
     private static func saveToDisk(
         _ markdown: String, to destination: URL, protecting sources: Set<URL>?,
-        identity: (URL) throws -> FileIdentity?, write: (String, URL) throws -> Void
+        identity: (DurableFile.Entry) throws -> FileIdentity?, write: (String, DurableFile.Entry) throws -> Void
     ) -> Problem? {
         guard let sources else { return .unreadableRun }
+        if sources.contains(where: { $0.standardizedFileURL.path == destination.standardizedFileURL.path }) {
+            return .sourceFile
+        }
+        // The destination folder is opened once: the identity check below and
+        // the write both use it, so a folder swapped for a link in between
+        // cannot send the report onto a source file.
+        guard let target = try? DurableFile.Entry(destination) else { return .writeFailed }
         if !sources.isEmpty {
-            if sources.contains(where: { $0.standardizedFileURL.path == destination.standardizedFileURL.path }) {
-                return .sourceFile
-            }
             do {
-                if let existing = try identity(destination) {
+                if let existing = try identity(target) {
                     // Compare file identity so a second name for the same file
                     // is treated the same as the original name.
-                    if try sources.contains(where: { try identity($0) == existing }) { return .sourceFile }
+                    if try sources.contains(where: { try sourceIdentity($0, identity) == existing }) { return .sourceFile }
                 }
             } catch {
                 return .destinationCheck
@@ -110,16 +114,31 @@ enum ReportExport {
         }
 
         do {
-            try write(markdown, destination)
+            try write(markdown, target)
             return nil
         } catch {
             return .writeFailed
         }
     }
 
-    private static func fileIdentity(_ url: URL) throws -> FileIdentity? {
+    /// A source whose folder is missing has no file to protect.
+    private static func sourceIdentity(
+        _ url: URL, _ identity: (DurableFile.Entry) throws -> FileIdentity?
+    ) throws -> FileIdentity? {
+        let entry: DurableFile.Entry
+        do {
+            entry = try DurableFile.Entry(url)
+        } catch POSIXError.ENOENT {
+            return nil
+        }
+        return try identity(entry)
+    }
+
+    /// Follows a final link the way `stat` does, but looks the name up in the
+    /// already opened folder.
+    private static func fileIdentity(_ entry: DurableFile.Entry) throws -> FileIdentity? {
         var info = stat()
-        if stat(url.path, &info) == 0 {
+        if fstatat(entry.directory, entry.name, &info, 0) == 0 {
             return FileIdentity(device: info.st_dev, inode: info.st_ino)
         }
         if errno == ENOENT { return nil }
@@ -127,10 +146,10 @@ enum ReportExport {
     }
 
     static func writeAtomically(
-        _ markdown: String, to url: URL,
+        _ markdown: String, to entry: DurableFile.Entry,
         synchronize: (FileHandle) throws -> Void = { try $0.synchronize() }
     ) throws {
-        try DurableFile.replace(url, with: Data(markdown.utf8), newFileMode: 0o666, preservesExistingMode: true,
+        try DurableFile.replace(entry, with: Data(markdown.utf8), newFileMode: 0o666, preservesExistingMode: true,
                                 stagingPrefix: ".pi-export-", synchronize: synchronize)
     }
 }

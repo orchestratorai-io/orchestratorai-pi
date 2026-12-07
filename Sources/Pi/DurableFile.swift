@@ -4,19 +4,41 @@ import Darwin
 /// Replaces a file through a private staged sibling that is flushed before a
 /// single rename, so a crash leaves either the previous bytes or the new ones.
 enum DurableFile {
+    /// One name inside a folder that is opened once. Every check and the final
+    /// rename go through the same open folder, so swapping that folder, or one
+    /// above it, for a link afterwards cannot redirect the write.
+    final class Entry: Sendable {
+        let directory: Int32
+        let name: String
+
+        init(_ url: URL) throws {
+            let directory = open(url.deletingLastPathComponent().path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            guard directory >= 0 else { throw fileError() }
+            self.directory = directory
+            name = url.lastPathComponent
+        }
+
+        deinit { _ = close(directory) }
+    }
+
+    static func replace(
+        _ url: URL, with data: Data, newFileMode: mode_t, preservesExistingMode: Bool,
+        stagingPrefix: String, synchronize: (FileHandle) throws -> Void = { try $0.synchronize() }
+    ) throws {
+        try replace(Entry(url), with: data, newFileMode: newFileMode, preservesExistingMode: preservesExistingMode,
+                    stagingPrefix: stagingPrefix, synchronize: synchronize)
+    }
+
     /// - Parameters:
     ///   - newFileMode: permission bits for the staged file.
     ///   - preservesExistingMode: when true and `url` is already a regular file,
     ///     its permission bits are carried over instead of `newFileMode`.
     static func replace(
-        _ url: URL, with data: Data, newFileMode: mode_t, preservesExistingMode: Bool,
+        _ entry: Entry, with data: Data, newFileMode: mode_t, preservesExistingMode: Bool,
         stagingPrefix: String, synchronize: (FileHandle) throws -> Void = { try $0.synchronize() }
     ) throws {
-        let directory = open(url.deletingLastPathComponent().path, O_SEARCH | O_CLOEXEC)
-        guard directory >= 0 else { throw fileError() }
-        defer { _ = close(directory) }
-
-        let name = url.lastPathComponent
+        let directory = entry.directory
+        let name = entry.name
         var preservedMode: mode_t?
         if preservesExistingMode {
             var existing = stat()

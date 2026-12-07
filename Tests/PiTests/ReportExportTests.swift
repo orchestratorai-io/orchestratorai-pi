@@ -146,6 +146,64 @@ final class ReportExportTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), [])
     }
 
+    func testFolderSwappedForALinkAfterTheCheckCannotRedirectTheReportOntoTheMatterRecord() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = root.appendingPathComponent("records", isDirectory: true)
+        let exports = root.appendingPathComponent("exports", isDirectory: true)
+        let checkedExports = root.appendingPathComponent("checked-exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: records, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: exports, withIntermediateDirectories: false)
+        let record = records.appendingPathComponent("matter.md")
+        try "Living matter record".write(to: record, atomically: true, encoding: .utf8)
+        let destination = exports.appendingPathComponent("matter.md")
+
+        let calls = LockedCounter()
+        let problem = await ReportExport.save("Report", to: destination, protecting: [record], identity: { _ in
+            // After the destination has been checked, its folder is replaced by
+            // a link to the folder that holds the living matter record.
+            if calls.increment() == 1 {
+                try FileManager.default.moveItem(at: exports, to: checkedExports)
+                try FileManager.default.createSymbolicLink(at: exports, withDestinationURL: records)
+            }
+            return nil
+        })
+
+        XCTAssertNil(problem)
+        XCTAssertEqual(try String(contentsOf: record, encoding: .utf8), "Living matter record")
+        XCTAssertEqual(try String(contentsOf: checkedExports.appendingPathComponent("matter.md"), encoding: .utf8), "Report")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: records.path), ["matter.md"])
+    }
+
+    func testLinkedFolderNamingTheMatterRecordIsStillRefusedAndASeparateLinkedFolderStillSaves() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let records = root.appendingPathComponent("records", isDirectory: true)
+        let reports = root.appendingPathComponent("reports", isDirectory: true)
+        try FileManager.default.createDirectory(at: records, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: reports, withIntermediateDirectories: false)
+        let record = records.appendingPathComponent("matter.md")
+        try "Living matter record".write(to: record, atomically: true, encoding: .utf8)
+        let recordsAlias = root.appendingPathComponent("records-alias", isDirectory: true)
+        let reportsAlias = root.appendingPathComponent("reports-alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: recordsAlias, withDestinationURL: records)
+        try FileManager.default.createSymbolicLink(at: reportsAlias, withDestinationURL: reports)
+
+        let refused = await ReportExport.save("Report", to: recordsAlias.appendingPathComponent("matter.md"), protecting: [record])
+        XCTAssertEqual(refused, .sourceFile)
+        XCTAssertFalse(refused?.rawValue.contains("/") ?? true)
+        XCTAssertEqual(try String(contentsOf: record, encoding: .utf8), "Living matter record")
+
+        let saved = await ReportExport.save("Report", to: reportsAlias.appendingPathComponent("matter.md"), protecting: [record])
+        XCTAssertNil(saved)
+        XCTAssertEqual(try String(contentsOf: reports.appendingPathComponent("matter.md"), encoding: .utf8), "Report")
+        XCTAssertEqual(try String(contentsOf: record, encoding: .utf8), "Living matter record")
+    }
+
     func testExportSessionRetainsTheReportAfterAFailedSaveAndCancelledRetry() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
@@ -195,6 +253,18 @@ final class ReportExportTests: XCTestCase {
         await session.retry { _ in
             XCTFail("A dismissed failure must release its export request")
             return nil
+        }
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() -> Int {
+        lock.withLock {
+            value += 1
+            return value
         }
     }
 }
