@@ -684,6 +684,146 @@ final class P3CleanupsTests: XCTestCase {
         XCTAssertEqual(defaulted, .truncatedText(head))
     }
 
+    /// A NUL byte in the read prefix marks a file as binary (or UTF-16) even
+    /// when the bytes are otherwise valid UTF-8, in a short file and in the
+    /// prefix of a file longer than the cap, on both preview paths.
+    func testSourcePreviewRejectsNULBytesInThePrefix() async throws {
+        let fm = FileManager.default
+        let project = fm.temporaryDirectory.appendingPathComponent("pi-nul-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: project) }
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+
+        func check(_ name: String, _ bytes: Data, cap: Int = SourcePreview.maxPreviewBytes,
+                   expect: SourcePreview, line: UInt = #line) async throws {
+            let url = project.appendingPathComponent(name)
+            try bytes.write(to: url)
+            let contained = await SourcePreview.load(url, inWorkspace: project, maxBytes: cap)
+            XCTAssertEqual(contained, expect, "workspace \(name)", line: line)
+            let standalone = await SourcePreview.load(url, maxBytes: cap)
+            XCTAssertEqual(standalone, expect, "standalone \(name)", line: line)
+        }
+
+        // ASCII header padded with NULs, as in many binary formats.
+        try await check("header.bin", Data("HDR1".utf8) + Data(repeating: 0, count: 12), expect: .unreadable)
+        // UTF-16LE text is valid UTF-8 byte-for-byte but full of NULs.
+        try await check("utf16.txt", try XCTUnwrap("Notes".data(using: .utf16LittleEndian)), expect: .unreadable)
+        try await check("one-nul.md", Data("abc\u{0}def".utf8), expect: .unreadable)
+        // A NUL inside the prefix of a longer file, and at the last byte of the prefix.
+        try await check("long-nul.md", Data("ab\u{0}cdefgh".utf8) + Data(repeating: 0x61, count: 64),
+                        cap: 8, expect: .unreadable)
+        try await check("edge-nul.md", Data("abcdefg\u{0}".utf8) + Data(repeating: 0x61, count: 64),
+                        cap: 8, expect: .unreadable)
+        // A NUL only past the cap is never read, so the prefix still previews.
+        try await check("late-nul.md", Data("abcdefgh\u{0}tail".utf8), cap: 8,
+                        expect: .truncatedText("abcdefgh"))
+        // Default cap: a large file with a NUL inside the prefix.
+        let head = Data(repeating: 0x61, count: 1024) + Data([0]) + Data(repeating: 0x61, count: 1024)
+        try await check("large-nul.md", head + Data(repeating: 0x62, count: SourcePreview.maxPreviewBytes),
+                        expect: .unreadable)
+        XCTAssertEqual(SourcePreview.decodePreview(Data([0x61, 0x00]), truncated: false), .unreadable)
+        XCTAssertEqual(SourcePreview.decodePreview(Data("abc".utf8), truncated: false), .text("abc"))
+    }
+
+    /// Folder listings stop after `maxScannedEntries + 1` visible entries and
+    /// report truncation, on both preview paths; folders at or below the cap are
+    /// listed whole with `truncated == false`. Hidden entries never count.
+    func testFolderPreviewStopsReadingAtTheEntryCapAndReportsTruncation() async throws {
+        let fm = FileManager.default
+        let project = fm.temporaryDirectory.appendingPathComponent("pi-dircap-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: project) }
+        let folder = project.appendingPathComponent("Matter")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        for index in 1...5 {
+            try Data("x".utf8).write(to: folder.appendingPathComponent("doc\(index).md"))
+        }
+        for hidden in [".DS_Store", ".a", ".b", ".c"] {
+            try Data("x".utf8).write(to: folder.appendingPathComponent(hidden))
+        }
+        let all = ["doc1.md", "doc2.md", "doc3.md", "doc4.md", "doc5.md"]
+
+        func load(_ cap: Int, maxEntries: Int = 200) async -> [SourcePreview] {
+            [
+                await SourcePreview.load(folder, inWorkspace: project, maxEntries: maxEntries, maxScannedEntries: cap),
+                await SourcePreview.load(folder, maxEntries: maxEntries, maxScannedEntries: cap),
+            ]
+        }
+
+        // At and above the cap: complete, not truncated.
+        for cap in [5, 6, 50] {
+            for preview in await load(cap) {
+                XCTAssertEqual(preview, .folder(entries: all, more: 0, truncated: false), "cap \(cap)")
+            }
+        }
+        // Below the cap: only `cap` entries are read, and truncation is reported.
+        for preview in await load(3) {
+            guard case .folder(let entries, let more, let truncated) = preview else {
+                XCTFail("expected a folder listing, got \(preview)")
+                continue
+            }
+            XCTAssertEqual(entries.count, 3)
+            XCTAssertEqual(more, 0)
+            XCTAssertTrue(truncated)
+            XCTAssertTrue(Set(entries).isSubset(of: all))
+            XCTAssertEqual(entries, entries.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+            XCTAssertFalse(entries.contains { $0.contains("/") || $0.hasPrefix(".") })
+        }
+        // Display limit below the scan cap: `more` counts entries read but not shown.
+        for preview in await load(4, maxEntries: 2) {
+            guard case .folder(let entries, let more, let truncated) = preview else {
+                XCTFail("expected a folder listing, got \(preview)")
+                continue
+            }
+            XCTAssertEqual(entries.count, 2)
+            XCTAssertEqual(more, 2)
+            XCTAssertTrue(truncated)
+        }
+        // A zero cap reads nothing from a non-empty folder but says it has more.
+        for preview in await load(0) {
+            XCTAssertEqual(preview, .folder(entries: [], more: 0, truncated: true))
+        }
+    }
+
+    /// The default entry cap bounds a real large folder.
+    func testFolderPreviewDefaultCapBoundsALargeFolder() async throws {
+        let fm = FileManager.default
+        let project = fm.temporaryDirectory.appendingPathComponent("pi-bigdir-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: project) }
+        let folder = project.appendingPathComponent("Production")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let cap = SourcePreview.maxPreviewDirectoryEntries
+        for index in 0..<(cap + 25) {
+            XCTAssertTrue(fm.createFile(atPath: folder.appendingPathComponent("p\(index).txt").path, contents: nil))
+        }
+        for preview in [
+            await SourcePreview.load(folder, inWorkspace: project, maxEntries: cap),
+            await SourcePreview.load(folder, maxEntries: cap),
+        ] {
+            guard case .folder(let entries, let more, let truncated) = preview else {
+                XCTFail("expected a folder listing, got \(preview)")
+                continue
+            }
+            XCTAssertEqual(entries.count, cap)
+            XCTAssertEqual(more, 0)
+            XCTAssertTrue(truncated)
+        }
+        // Exactly at the cap is complete.
+        for index in cap..<(cap + 25) {
+            try fm.removeItem(at: folder.appendingPathComponent("p\(index).txt"))
+        }
+        for preview in [
+            await SourcePreview.load(folder, inWorkspace: project, maxEntries: cap),
+            await SourcePreview.load(folder, maxEntries: cap),
+        ] {
+            guard case .folder(let entries, let more, let truncated) = preview else {
+                XCTFail("expected a folder listing, got \(preview)")
+                continue
+            }
+            XCTAssertEqual(entries.count, cap)
+            XCTAssertEqual(more, 0)
+            XCTAssertFalse(truncated)
+        }
+    }
+
     /// The bounded reader stops after `maxBytes + 1` bytes even when the source
     /// keeps producing data, and reports whether more was available.
     func testPreviewPrefixReaderStopsAtTheCap() throws {

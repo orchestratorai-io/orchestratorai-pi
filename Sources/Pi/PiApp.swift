@@ -24,8 +24,10 @@ enum SourcePreview: Equatable, Sendable {
     case text(String)
     /// The first `maxPreviewBytes` of a longer UTF-8 file, cut on a scalar boundary.
     case truncatedText(String)
-    /// A folder's visible entries, sorted, subfolders ending in "/"; `more` counts those not listed.
-    case folder(entries: [String], more: Int)
+    /// A folder's visible entries, sorted, subfolders ending in "/"; `more` counts
+    /// those read but not listed. `truncated` means the listing stopped after
+    /// `maxPreviewDirectoryEntries` visible entries and the folder holds more.
+    case folder(entries: [String], more: Int, truncated: Bool = false)
     case unreadableFolder
     case unreadable
 
@@ -62,19 +64,26 @@ enum SourcePreview: Equatable, Sendable {
     /// prefix, so a huge workspace document cannot balloon memory or stall the card.
     static let maxPreviewBytes = 256 * 1024
 
+    /// The most visible folder entries the preview reads. Listing stops once one
+    /// more is seen, so a huge folder cannot stall the card or balloon memory.
+    static let maxPreviewDirectoryEntries = 500
+
     /// `afterContainmentCheck` runs between the workspace containment check and
     /// the read; tests use it to swap paths underneath the preview.
     static func load(
         _ url: URL,
         inWorkspace project: URL? = nil,
         maxEntries: Int = 200,
+        maxScannedEntries: Int = maxPreviewDirectoryEntries,
         maxBytes: Int = maxPreviewBytes,
         afterContainmentCheck: (@Sendable () -> Void)? = nil
     ) async -> SourcePreview {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 guard let project else {
-                    continuation.resume(returning: read(url, maxEntries: maxEntries, maxBytes: maxBytes))
+                    continuation.resume(returning: read(
+                        url, maxEntries: maxEntries, maxScannedEntries: maxScannedEntries, maxBytes: maxBytes
+                    ))
                     return
                 }
                 guard let root = canonicalPath(project.path),
@@ -84,7 +93,8 @@ enum SourcePreview: Equatable, Sendable {
                 }
                 afterContainmentCheck?()
                 continuation.resume(returning: readContained(
-                    contained.path, root: root, maxEntries: maxEntries, maxBytes: maxBytes
+                    contained.path, root: root, maxEntries: maxEntries,
+                    maxScannedEntries: maxScannedEntries, maxBytes: maxBytes
                 ))
             }
         }
@@ -95,7 +105,7 @@ enum SourcePreview: Equatable, Sendable {
     /// path swapped after the containment check fails closed instead of being
     /// followed outside the workspace.
     private static func readContained(
-        _ path: String, root: String, maxEntries: Int, maxBytes: Int
+        _ path: String, root: String, maxEntries: Int, maxScannedEntries: Int, maxBytes: Int
     ) -> SourcePreview {
         let prefix = root == "/" ? root : root + "/"
         let relative: Substring
@@ -139,7 +149,7 @@ enum SourcePreview: Equatable, Sendable {
         }
         switch info.st_mode & S_IFMT {
         case S_IFDIR:
-            return listDirectory(descriptor: current, maxEntries: maxEntries)
+            return listDirectory(descriptor: current, maxEntries: maxEntries, maxScannedEntries: maxScannedEntries)
         case S_IFREG:
             defer { close(current) }
             return textPreview(descriptor: current, maxBytes: maxBytes)
@@ -149,15 +159,19 @@ enum SourcePreview: Equatable, Sendable {
         }
     }
 
-    /// Lists an already-opened folder; takes ownership of `descriptor`.
-    private static func listDirectory(descriptor: Int32, maxEntries: Int) -> SourcePreview {
+    /// Lists an already-opened folder; takes ownership of `descriptor`. Reading
+    /// stops after `maxScannedEntries + 1` visible entries; a read error fails
+    /// closed rather than showing a partial listing as complete.
+    private static func listDirectory(descriptor: Int32, maxEntries: Int, maxScannedEntries: Int) -> SourcePreview {
         guard let stream = fdopendir(descriptor) else {
             close(descriptor)
             return .unreadableFolder
         }
         defer { closedir(stream) }
         let folder = dirfd(stream)
+        let scanLimit = max(0, maxScannedEntries)
         var names: [String] = []
+        var truncated = false
         while true {
             errno = 0
             guard let entry = readdir(stream) else {
@@ -171,31 +185,43 @@ enum SourcePreview: Equatable, Sendable {
             var info = stat()
             guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
             guard info.st_flags & UInt32(UF_HIDDEN) == 0 else { continue }
+            guard names.count < scanLimit else {
+                truncated = true
+                break
+            }
             names.append(name + ((info.st_mode & S_IFMT) == S_IFDIR ? "/" : ""))
         }
         names.sort { $0.localizedStandardCompare($1) == .orderedAscending }
-        return .folder(entries: Array(names.prefix(maxEntries)), more: max(0, names.count - maxEntries))
+        let shown = max(0, maxEntries)
+        return .folder(
+            entries: Array(names.prefix(shown)), more: max(0, names.count - shown), truncated: truncated
+        )
     }
 
-    private static func read(_ url: URL, maxEntries: Int, maxBytes: Int) -> SourcePreview {
-        var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            guard let urls = try? FileManager.default.contentsOfDirectory(
-                at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-            ) else { return .unreadableFolder }
-            let names = urls.map { entry in
-                let folder = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
-                return entry.lastPathComponent + (folder ? "/" : "")
-            }
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            return .folder(entries: Array(names.prefix(maxEntries)), more: max(0, names.count - maxEntries))
-        }
+    /// Reads a source picked outside any workspace: a folder is listed through
+    /// the same bounded descriptor listing, a regular file through the bounded prefix.
+    private static func read(_ url: URL, maxEntries: Int, maxScannedEntries: Int, maxBytes: Int) -> SourcePreview {
         let descriptor = openRetrying(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { return .unreadable }
-        defer { close(descriptor) }
+        guard descriptor >= 0 else {
+            var info = stat()
+            let isFolder = stat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+            return isFolder ? .unreadableFolder : .unreadable
+        }
         var info = stat()
-        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return .unreadable }
-        return textPreview(descriptor: descriptor, maxBytes: maxBytes)
+        guard fstat(descriptor, &info) == 0 else {
+            close(descriptor)
+            return .unreadable
+        }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR:
+            return listDirectory(descriptor: descriptor, maxEntries: maxEntries, maxScannedEntries: maxScannedEntries)
+        case S_IFREG:
+            defer { close(descriptor) }
+            return textPreview(descriptor: descriptor, maxBytes: maxBytes)
+        default:
+            close(descriptor)
+            return .unreadable
+        }
     }
 
     /// Reads at most `maxBytes` of a regular file (one more to tell whether it
@@ -230,8 +256,10 @@ enum SourcePreview: Equatable, Sendable {
 
     /// Decodes a previewed prefix. When the file was cut at the byte cap, a
     /// multi-byte UTF-8 scalar split by the cut is dropped rather than making
-    /// valid text look unreadable.
+    /// valid text look unreadable. A NUL byte anywhere in the prefix marks the
+    /// file as binary (or UTF-16), so it is unreadable even if it is valid UTF-8.
     static func decodePreview(_ data: Data, truncated: Bool) -> SourcePreview {
+        guard !data.contains(0) else { return .unreadable }
         var bytes = data
         if truncated {
             bytes.removeLast(incompleteUTF8SuffixLength(bytes))
@@ -327,7 +355,7 @@ private struct SourcePreviewContent: View {
                 .frame(minHeight: 120, maxHeight: 300)
                 .background(Color(nsColor: .textBackgroundColor))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-            case .folder(let entries, let more):
+            case .folder(let entries, let more, let truncated):
                 ScrollView {
                     VStack(alignment: .leading, spacing: 3) {
                         if entries.isEmpty {
@@ -338,7 +366,12 @@ private struct SourcePreviewContent: View {
                             Label(name, systemImage: name.hasSuffix("/") ? "folder" : "doc")
                         }
                         if more > 0 {
-                            Text("… and \(more) more")
+                            Text("… and \(more)\(truncated ? "+" : "") more")
+                                .foregroundStyle(.secondary)
+                        }
+                        if truncated {
+                            Text("Showing the first \(entries.count + more) items read; this folder contains more.")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
