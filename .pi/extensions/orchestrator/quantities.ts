@@ -3,14 +3,20 @@
  * guards can compare "eighteen months" with "twelve (12) months" by value.
  * Shared by the partner follow-up findings and the attorney checklist guard.
  */
-const NUMBER_WORDS: Record<string, number> = Object.fromEntries([
+/**
+ * A lookup table with no prototype: prose words index these tables, and a word
+ * such as "constructor" must read as absent, not as `Object.prototype`'s own.
+ */
+const table = <T>(entries: Iterable<readonly [string, T]>): Record<string, T> =>
+  Object.assign(Object.create(null) as Record<string, T>, Object.fromEntries(entries));
+const NUMBER_WORDS: Record<string, number> = table<number>([
   ..."zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
     .split(" ").map((word, value) => [word, value]),
   ..."twenty thirty forty fifty sixty seventy eighty ninety".split(" ").map((word, i) => [word, 20 + 10 * i]),
   ["hundred", 100], ["thousand", 1000],
 ]);
-const UNITS: Record<string, string> = Object.fromEntries(
-  ["day", "week", "month", "year", "quarter", "hour"].flatMap((unit) => [[unit, unit], [unit + "s", unit]]),
+const UNITS: Record<string, string> = table(
+  ["day", "week", "month", "year", "quarter", "hour"].flatMap((unit): Array<[string, string]> => [[unit, unit], [unit + "s", unit]]),
 );
 /**
  * Scale words that multiply the digits before them: "$5 million" is five
@@ -18,8 +24,8 @@ const UNITS: Record<string, string> = Object.fromEntries(
  * is five million too. Only whole words count ("millionth" and "bnb" do
  * not), and ambiguous abbreviations ("5m", "5k") are left as written.
  */
-const SCALES: Record<string, number> = Object.fromEntries([
-  ...Object.entries({ thousand: 3, million: 6, billion: 9, trillion: 12 }).flatMap(([w, s]) => [[w, s], [w + "s", s]]),
+const SCALES: Record<string, number> = table<number>([
+  ...Object.entries({ thousand: 3, million: 6, billion: 9, trillion: 12 }).flatMap(([w, s]): Array<[string, number]> => [[w, s], [w + "s", s]]),
   ["bn", 9],
 ]);
 /**
@@ -27,7 +33,7 @@ const SCALES: Record<string, number> = Object.fromEntries([
  * "$5K", "$5M", "$1.5MM", "$5B", "$5bn", "$2T". Only an amount counts, so
  * "5m" (minutes or metres), "5k", "Section 5b" and "$5max" stay as written.
  */
-const COMPACT_SCALES: Record<string, number> = { k: 3, m: 6, mm: 6, b: 9, bn: 9, t: 12 };
+const COMPACT_SCALES: Record<string, number> = table(Object.entries({ k: 3, m: 6, mm: 6, b: 9, bn: 9, t: 12 }));
 /** A currency symbol ("$", "€", "₹", "₩"): any one Unicode currency sign makes the number after it an amount of money. */
 const CURRENCY_SIGN = /^\p{Sc}$/u;
 /**
@@ -55,9 +61,9 @@ const dimension = (unit: string) => unit === "percent" ? "rate" : "time";
  * year is not 365 days, a day is not 24 hours, and a business day is its own
  * unit, so those must be quoted as written.
  */
-const EXACT: Record<string, [base: string, factor: number]> = {
+const EXACT: Record<string, [base: string, factor: number]> = table(Object.entries({
   year: ["month", 12], quarter: ["month", 3], month: ["month", 1], week: ["day", 7], day: ["day", 1],
-};
+} as Record<string, [base: string, factor: number]>));
 /** A quantity in the unit it converts to exactly ("1 year" is "12 month"), or as written when it converts to none. */
 const exact = (value: number, unit: string) => {
   const [base, factor] = EXACT[unit] ?? [unit, 1];

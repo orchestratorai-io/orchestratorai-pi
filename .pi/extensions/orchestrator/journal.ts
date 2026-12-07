@@ -195,7 +195,8 @@ function escapeBraces(value: unknown): unknown {
 function substituteParams(node: unknown, params: Record<string, string>, switchParams: { binding: string; used: boolean }): unknown {
   if (typeof node === "string") {
     return node.replace(/\{params\.([A-Za-z0-9_-]+)\}/g, (whole, name: string) =>
-      name in params ? (escapeBraces(params[name]) as string) : whole,
+      // Only a saved or default parameter: `{params.constructor}` is not `Object.prototype.constructor`.
+      Object.hasOwn(params, name) ? (escapeBraces(params[name]) as string) : whole,
     );
   }
   if (Array.isArray(node)) return node.map((n) => substituteParams(n, params, switchParams));
