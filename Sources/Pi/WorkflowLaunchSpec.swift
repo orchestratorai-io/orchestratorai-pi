@@ -51,8 +51,17 @@ struct WorkflowLaunchSpec: Hashable {
 
     static let fenceName = "orchestrator-launch"
 
+    /// The same cap `WorkflowCustomization` puts on a workflow YAML it reads.
+    static let maximumYAMLBytes = 256 * 1024
+
+    /// Reads launch metadata only from a regular file of at most
+    /// `maximumYAMLBytes` that is not a link, holds no NUL byte and is valid
+    /// UTF-8. A pipe, device, folder or oversized file is refused without
+    /// waiting or reading it whole, so the catalog can never stall on one.
     static func load(from yamlURL: URL) -> WorkflowLaunchSpec? {
-        guard let text = try? String(contentsOf: yamlURL, encoding: .utf8) else { return nil }
+        guard case .contents(let bytes) = PiEnvironment.readSettingsFile(yamlURL, maxBytes: maximumYAMLBytes),
+              !bytes.contains(0),
+              let text = String(data: bytes, encoding: .utf8) else { return nil }
         return parse(yaml: text)
     }
 
