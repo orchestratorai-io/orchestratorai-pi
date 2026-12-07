@@ -67,8 +67,8 @@ final class DirectoryEntryNameTests: XCTestCase {
 }
 
 /// The workspace launcher is found only when it is an executable regular
-/// file (directly or through a link), never a folder or pipe that merely
-/// carries execute permission.
+/// file, never a folder or pipe that merely carries execute permission, and
+/// never through a link inside the workspace's `.pi/runtime`.
 final class PiLauncherDiscoveryTests: XCTestCase {
     func testOnlyExecutableRegularFileIsTheLauncher() throws {
         let manager = FileManager.default
@@ -101,6 +101,46 @@ final class PiLauncherDiscoveryTests: XCTestCase {
 
         XCTAssertEqual(chmod(script.path, 0o755), 0)
         try manager.createSymbolicLink(at: launcher, withDestinationURL: script)
-        XCTAssertEqual(PiEnvironment.findPiExecutable(projectDirectory: project), launcher.path, "linked launcher")
+        XCTAssertNil(PiEnvironment.findPiExecutable(projectDirectory: project), "linked launcher")
+    }
+
+    /// A linked `.pi` or `.pi/runtime` folder would run a launcher from outside
+    /// the workspace, so it reads as a missing runtime. A link above the project
+    /// folder (as `/var -> /private/var` is) still finds the real launcher.
+    func testLinkedRuntimeFoldersAreRefusedButALinkAboveTheProjectWorks() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let elsewhere = root.appendingPathComponent("elsewhere")
+        let outsideRuntime = elsewhere.appendingPathComponent(".pi/runtime")
+        try manager.createDirectory(at: outsideRuntime, withIntermediateDirectories: true)
+        let outsideLauncher = outsideRuntime.appendingPathComponent("pi")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: outsideLauncher)
+        XCTAssertEqual(chmod(outsideLauncher.path, 0o755), 0)
+        XCTAssertEqual(PiEnvironment.findPiExecutable(projectDirectory: elsewhere), outsideLauncher.path)
+
+        let project = root.appendingPathComponent("project")
+        try manager.createDirectory(at: project, withIntermediateDirectories: true)
+        let piFolder = project.appendingPathComponent(".pi")
+        try manager.createSymbolicLink(at: piFolder, withDestinationURL: elsewhere.appendingPathComponent(".pi"))
+        XCTAssertNil(PiEnvironment.findPiExecutable(projectDirectory: project), "linked .pi")
+        try manager.removeItem(at: piFolder)
+
+        try manager.createDirectory(at: piFolder, withIntermediateDirectories: false)
+        let runtime = piFolder.appendingPathComponent("runtime")
+        try manager.createSymbolicLink(at: runtime, withDestinationURL: outsideRuntime)
+        XCTAssertNil(PiEnvironment.findPiExecutable(projectDirectory: project), "linked runtime")
+        try manager.removeItem(at: runtime)
+
+        try manager.createDirectory(at: runtime, withIntermediateDirectories: false)
+        let launcher = runtime.appendingPathComponent("pi")
+        try manager.copyItem(at: outsideLauncher, to: launcher)
+        XCTAssertEqual(chmod(launcher.path, 0o755), 0)
+        XCTAssertEqual(PiEnvironment.findPiExecutable(projectDirectory: project), launcher.path)
+
+        let linkedProject = root.appendingPathComponent("linked-project")
+        try manager.createSymbolicLink(at: linkedProject, withDestinationURL: project)
+        XCTAssertEqual(PiEnvironment.findPiExecutable(projectDirectory: linkedProject),
+                       linkedProject.appendingPathComponent(".pi/runtime/pi").path, "link above the project")
     }
 }

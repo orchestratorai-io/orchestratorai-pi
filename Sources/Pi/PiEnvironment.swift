@@ -23,11 +23,43 @@ enum PiEnvironment {
     /// Only an executable regular file counts: a folder or pipe at the launcher
     /// path passes an execute-permission check but can never run, so it reads as
     /// a missing runtime (with the setup message) instead of a failed launch.
+    ///
+    /// The project folder is opened as the user chose it (so a link above it,
+    /// such as `/var -> /private/var`, still works), but `.pi`, `runtime` and
+    /// the launcher itself are each opened inside the folder already open
+    /// without following a link. The checked-in launcher is a real file, so a
+    /// link anywhere inside the workspace's `.pi/runtime` cannot point the
+    /// launch at a program outside it.
     static func findPiExecutable(projectDirectory: URL) -> String? {
-        let launcher = projectDirectory.appendingPathComponent(".pi/runtime/pi").path
-        var info = stat()
-        guard stat(launcher, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
-        return FileManager.default.isExecutableFile(atPath: launcher) ? launcher : nil
+        let launcherPath = projectDirectory.appendingPathComponent(".pi/runtime/pi").path
+        let project = DurableFile.retryingInterrupts {
+            open(projectDirectory.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+        }
+        guard project >= 0 else { return nil }
+        defer { _ = close(project) }
+        let folderFlags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let piFolder = DurableFile.retryingInterrupts { openat(project, ".pi", folderFlags) }
+        guard piFolder >= 0 else { return nil }
+        defer { _ = close(piFolder) }
+        let runtime = DurableFile.retryingInterrupts { openat(piFolder, "runtime", folderFlags) }
+        guard runtime >= 0 else { return nil }
+        defer { _ = close(runtime) }
+        let launcher = DurableFile.retryingInterrupts {
+            openat(runtime, "pi", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard launcher >= 0 else { return nil }
+        defer { _ = close(launcher) }
+        var opened = stat()
+        guard DurableFile.retryingInterrupts({ fstat(launcher, &opened) }) == 0,
+              opened.st_mode & S_IFMT == S_IFREG,
+              DurableFile.retryingInterrupts({ faccessat(runtime, "pi", X_OK, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+            return nil
+        }
+        // The execute check names the entry again, so it must still be the file opened above.
+        var named = stat()
+        guard DurableFile.retryingInterrupts({ fstatat(runtime, "pi", &named, AT_SYMLINK_NOFOLLOW) }) == 0,
+              named.st_dev == opened.st_dev, named.st_ino == opened.st_ino else { return nil }
+        return launcherPath
     }
 
     static let runtimeSetupMessage =
@@ -80,7 +112,7 @@ enum PiEnvironment {
         guard descriptor >= 0 else { return errno == ENOENT ? .missing : .rejected }
         defer { _ = close(descriptor) }
         var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= off_t(maxBytes),
+        guard DurableFile.retryingInterrupts({ fstat(descriptor, &info) }) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= off_t(maxBytes),
               let (data, truncated) = SourcePreview.readPrefix(descriptor: descriptor, maxBytes: maxBytes), !truncated
         else { return .rejected }
         return .contents(data)
