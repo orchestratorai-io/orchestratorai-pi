@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import fsDefault, * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
@@ -85,5 +86,31 @@ test("authorized record creation and replacement preserve the source and unrelat
   assert.equal(fs.statSync(record).mode & 0o777, 0o640);
   assert.equal(fs.readFileSync(source, "utf8"), "Incoming source");
   assert.equal(fs.readFileSync(sibling, "utf8"), "Other matter");
+  assert.deepEqual(fs.readdirSync(path.dirname(record)), ["matter.md"]);
+});
+
+test("a failed record flush preserves the previous record and can be retried", t => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), "matter-record-test-"));
+  t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(project, launch.batch));
+  const record = path.join(project, launch.record);
+  writeMatterRecord({ ...launch, project }, "Previous record");
+
+  const flushed: number[] = [];
+  const fsync = t.mock.method(fsDefault, "fsyncSync", (fd: number) => {
+    flushed.push(fd);
+    throw Object.assign(new Error("EIO: injected record flush failure"), { code: "EIO" });
+  });
+  syncBuiltinESMExports();
+  t.after(() => syncBuiltinESMExports());
+  assert.throws(() => writeMatterRecord({ ...launch, project }, "Unflushed record"), /injected record flush failure/);
+  assert.equal(flushed.length, 1);
+  assert.equal(fs.readFileSync(record, "utf8"), "Previous record");
+  assert.deepEqual(fs.readdirSync(path.dirname(record)), ["matter.md"]);
+
+  fsync.mock.restore();
+  syncBuiltinESMExports();
+  writeMatterRecord({ ...launch, project }, "Retried record");
+  assert.equal(fs.readFileSync(record, "utf8"), "Retried record");
   assert.deepEqual(fs.readdirSync(path.dirname(record)), ["matter.md"]);
 });

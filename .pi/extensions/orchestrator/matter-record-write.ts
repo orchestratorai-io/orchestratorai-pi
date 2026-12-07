@@ -97,11 +97,18 @@ export function writeMatterRecord(launch: Launch, content: string): void {
   const destination = matterRecordDestination(launch);
   const parent = path.dirname(destination.file);
   fs.mkdirSync(parent, { recursive: true });
-  // Publish the complete record in one rename. Never truncate an existing inode.
+  // Publish the complete, flushed record in one rename. Never truncate an existing inode.
   const staging = fs.mkdtempSync(path.join(parent, ".matter-record-"));
   try {
     const record = path.join(staging, "record");
-    fs.writeFileSync(record, content, { flag: "wx", mode: 0o600 });
+    // Flush the staged bytes before the rename can make them the matter record.
+    const descriptor = fs.openSync(record, "wx", 0o600);
+    try {
+      fs.writeFileSync(descriptor, content);
+      fs.fsyncSync(descriptor);
+    } finally {
+      fs.closeSync(descriptor);
+    }
     const current = matterRecordDestination(launch);
     if (destination.file !== current.file) throw new Error(UNVERIFIED_DESTINATION);
     fs.chmodSync(record, current.mode);
