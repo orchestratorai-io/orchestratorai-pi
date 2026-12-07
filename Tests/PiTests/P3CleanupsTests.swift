@@ -605,6 +605,109 @@ final class P3CleanupsTests: XCTestCase {
         XCTAssertEqual(unavailable, .unreadableFolder)
     }
 
+    /// A file longer than the preview cap shows only a bounded prefix. A
+    /// multi-byte scalar straddling the cap is dropped instead of making valid
+    /// UTF-8 look unreadable, and bytes past the cap (here invalid UTF-8) are
+    /// never read, in both the workspace descriptor path and the standalone path.
+    func testSourcePreviewReadsABoundedPrefixAndCutsOnAScalarBoundary() async throws {
+        let fm = FileManager.default
+        let project = fm.temporaryDirectory.appendingPathComponent("pi-cap-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: project) }
+        try fm.createDirectory(at: project, withIntermediateDirectories: true)
+        let beyondCap = Data(repeating: 0xFF, count: 64)
+
+        func check(_ name: String, _ bytes: Data, cap: Int, expect: SourcePreview,
+                   line: UInt = #line) async throws {
+            let url = project.appendingPathComponent(name)
+            try bytes.write(to: url)
+            let contained = await SourcePreview.load(url, inWorkspace: project, maxBytes: cap)
+            XCTAssertEqual(contained, expect, "workspace \(name)", line: line)
+            let standalone = await SourcePreview.load(url, maxBytes: cap)
+            XCTAssertEqual(standalone, expect, "standalone \(name)", line: line)
+        }
+
+        // "€" is E2 82 AC; a cap of 8 keeps "abcdefg" plus only its lead byte.
+        try await check("euro.md", Data("abcdefg€tail".utf8) + beyondCap, cap: 8,
+                        expect: .truncatedText("abcdefg"))
+        // Cap after two of three bytes.
+        try await check("euro2.md", Data("abcdef€tail".utf8) + beyondCap, cap: 8,
+                        expect: .truncatedText("abcdef"))
+        // A four-byte scalar cut after one, two and three bytes.
+        for kept in 1...3 {
+            try await check("emoji\(kept).md", Data("ab📎cd".utf8) + beyondCap, cap: 2 + kept,
+                            expect: .truncatedText("ab"))
+        }
+        // A two-byte scalar ("é" is C3 A9) cut after its lead byte.
+        try await check("eacute.md", Data("abcé".utf8) + beyondCap, cap: 4,
+                        expect: .truncatedText("abc"))
+        // Bytes at the cap that can never start a well-formed scalar are not
+        // trimmed as "incomplete": the prefix stays unreadable. Covers
+        // overlong/out-of-range leads, illegal second bytes after E0, ED, F0
+        // and F4, and a lone continuation byte.
+        let illegalTails: [(String, [UInt8])] = [
+            ("c0", [0xC0]), ("c1", [0xC1]), ("f5", [0xF5]), ("f7", [0xF7]), ("ff", [0xFF]),
+            ("e0-80", [0xE0, 0x80]), ("ed-a0", [0xED, 0xA0]), ("f0-80", [0xF0, 0x80]),
+            ("f4-90", [0xF4, 0x90]), ("f0-80-80", [0xF0, 0x80, 0x80]),
+            ("f4-90-80", [0xF4, 0x90, 0x80]), ("lone-80", [0x80]), ("c3-80-80", [0xC3, 0x80, 0x80]),
+        ]
+        for (label, tail) in illegalTails {
+            try await check("illegal-\(label).md", Data("abc".utf8) + Data(tail) + beyondCap,
+                            cap: 3 + tail.count, expect: .unreadable)
+        }
+        // Strict incomplete prefixes at the edges of the legal ranges still trim.
+        let legalTails: [(String, [UInt8])] = [
+            ("c2", [0xC2]), ("df", [0xDF]), ("e0-a0", [0xE0, 0xA0]), ("ed-9f", [0xED, 0x9F]),
+            ("ef-bf", [0xEF, 0xBF]), ("f0-90-80", [0xF0, 0x90, 0x80]),
+            ("f3-bf-bf", [0xF3, 0xBF, 0xBF]), ("f4-8f-bf", [0xF4, 0x8F, 0xBF]),
+        ]
+        for (label, tail) in legalTails {
+            try await check("legal-\(label).md", Data("abc".utf8) + Data(tail) + beyondCap,
+                            cap: 3 + tail.count, expect: .truncatedText("abc"))
+        }
+        // A cut that lands on a scalar boundary keeps the whole scalar.
+        try await check("boundary.md", Data("ab€".utf8) + beyondCap, cap: 5,
+                        expect: .truncatedText("ab€"))
+        // Exactly at the cap is complete, not truncated; empty stays empty text.
+        try await check("exact.md", Data("abc€".utf8), cap: 6, expect: .text("abc€"))
+        try await check("empty.md", Data(), cap: 6, expect: .text(""))
+        // Invalid UTF-8 inside the read prefix is still unreadable.
+        try await check("binary.md", Data([0x61, 0xFF, 0xFE, 0x00]) + beyondCap, cap: 8,
+                        expect: .unreadable)
+
+        // The default cap bounds a large file the same way.
+        let cap = SourcePreview.maxPreviewBytes
+        let head = String(repeating: "a", count: cap - 1)
+        try await check("large.md", Data((head + "€ and more text").utf8) + beyondCap, cap: cap,
+                        expect: .truncatedText(head))
+        let url = project.appendingPathComponent("large.md")
+        let defaulted = await SourcePreview.load(url, inWorkspace: project)
+        XCTAssertEqual(defaulted, .truncatedText(head))
+    }
+
+    /// The bounded reader stops after `maxBytes + 1` bytes even when the source
+    /// keeps producing data, and reports whether more was available.
+    func testPreviewPrefixReaderStopsAtTheCap() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&fds), 0)
+        defer { close(fds[0]) }
+        let payload = [UInt8](repeating: 0x61, count: 64)
+        payload.withUnsafeBytes { _ = write(fds[1], $0.baseAddress, $0.count) }
+        // Keep the writer open: an unbounded read would block waiting for EOF.
+        defer { close(fds[1]) }
+        let (data, truncated) = try XCTUnwrap(SourcePreview.readPrefix(descriptor: fds[0], maxBytes: 16))
+        XCTAssertEqual(data, Data(repeating: 0x61, count: 16))
+        XCTAssertTrue(truncated)
+
+        var short: [Int32] = [0, 0]
+        XCTAssertEqual(pipe(&short), 0)
+        defer { close(short[0]) }
+        payload.prefix(10).withUnsafeBytes { _ = write(short[1], $0.baseAddress, $0.count) }
+        close(short[1])
+        let (whole, cut) = try XCTUnwrap(SourcePreview.readPrefix(descriptor: short[0], maxBytes: 16))
+        XCTAssertEqual(whole.count, 10)
+        XCTAssertFalse(cut)
+    }
+
     @MainActor
     func testFolderSourcePreviewListsTheFolder() async throws {
         let fm = FileManager.default

@@ -22,6 +22,8 @@ struct AttorneyReviewItem: Identifiable, Hashable {
 /// What the launch card's source box shows for the chosen file or folder.
 enum SourcePreview: Equatable, Sendable {
     case text(String)
+    /// The first `maxPreviewBytes` of a longer UTF-8 file, cut on a scalar boundary.
+    case truncatedText(String)
     /// A folder's visible entries, sorted, subfolders ending in "/"; `more` counts those not listed.
     case folder(entries: [String], more: Int)
     case unreadableFolder
@@ -56,18 +58,23 @@ enum SourcePreview: Equatable, Sendable {
         return String(validatingCString: resolved)
     }
 
+    /// The most bytes of a file the preview reads. Larger files show only this
+    /// prefix, so a huge workspace document cannot balloon memory or stall the card.
+    static let maxPreviewBytes = 256 * 1024
+
     /// `afterContainmentCheck` runs between the workspace containment check and
     /// the read; tests use it to swap paths underneath the preview.
     static func load(
         _ url: URL,
         inWorkspace project: URL? = nil,
         maxEntries: Int = 200,
+        maxBytes: Int = maxPreviewBytes,
         afterContainmentCheck: (@Sendable () -> Void)? = nil
     ) async -> SourcePreview {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 guard let project else {
-                    continuation.resume(returning: read(url, maxEntries: maxEntries))
+                    continuation.resume(returning: read(url, maxEntries: maxEntries, maxBytes: maxBytes))
                     return
                 }
                 guard let root = canonicalPath(project.path),
@@ -76,7 +83,9 @@ enum SourcePreview: Equatable, Sendable {
                     return
                 }
                 afterContainmentCheck?()
-                continuation.resume(returning: readContained(contained.path, root: root, maxEntries: maxEntries))
+                continuation.resume(returning: readContained(
+                    contained.path, root: root, maxEntries: maxEntries, maxBytes: maxBytes
+                ))
             }
         }
     }
@@ -85,7 +94,9 @@ enum SourcePreview: Equatable, Sendable {
     /// component from the canonical workspace root, refusing every symlink, so a
     /// path swapped after the containment check fails closed instead of being
     /// followed outside the workspace.
-    private static func readContained(_ path: String, root: String, maxEntries: Int) -> SourcePreview {
+    private static func readContained(
+        _ path: String, root: String, maxEntries: Int, maxBytes: Int
+    ) -> SourcePreview {
         let prefix = root == "/" ? root : root + "/"
         let relative: Substring
         if path.utf8.elementsEqual(root.utf8) {
@@ -99,16 +110,16 @@ enum SourcePreview: Equatable, Sendable {
         guard !components.contains(where: { $0 == "." || $0 == ".." }) else { return .unreadable }
 
         let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        var current = open(root, directoryFlags)
+        var current = openRetrying(root, directoryFlags)
         guard current >= 0 else { return .unreadable }
         for name in components.dropLast() {
-            let next = openat(current, name, directoryFlags)
+            let next = openatRetrying(current, name, directoryFlags)
             close(current)
             guard next >= 0 else { return .unreadable }
             current = next
         }
         if let last = components.last {
-            let next = openat(current, last, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            let next = openatRetrying(current, last, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard next >= 0 else {
                 // A real (non-symlink) folder that cannot be opened is a listing failure.
                 var info = stat()
@@ -130,10 +141,8 @@ enum SourcePreview: Equatable, Sendable {
         case S_IFDIR:
             return listDirectory(descriptor: current, maxEntries: maxEntries)
         case S_IFREG:
-            let handle = FileHandle(fileDescriptor: current, closeOnDealloc: true)
-            guard let data = try? handle.readToEnd() ?? Data(),
-                  let text = String(data: data, encoding: .utf8) else { return .unreadable }
-            return .text(text)
+            defer { close(current) }
+            return textPreview(descriptor: current, maxBytes: maxBytes)
         default:
             close(current)
             return .unreadable
@@ -168,7 +177,7 @@ enum SourcePreview: Equatable, Sendable {
         return .folder(entries: Array(names.prefix(maxEntries)), more: max(0, names.count - maxEntries))
     }
 
-    private static func read(_ url: URL, maxEntries: Int) -> SourcePreview {
+    private static func read(_ url: URL, maxEntries: Int, maxBytes: Int) -> SourcePreview {
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
             guard let urls = try? FileManager.default.contentsOfDirectory(
@@ -181,8 +190,101 @@ enum SourcePreview: Equatable, Sendable {
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             return .folder(entries: Array(names.prefix(maxEntries)), more: max(0, names.count - maxEntries))
         }
-        if let text = try? String(contentsOf: url, encoding: .utf8) { return .text(text) }
-        return .unreadable
+        let descriptor = openRetrying(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return .unreadable }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return .unreadable }
+        return textPreview(descriptor: descriptor, maxBytes: maxBytes)
+    }
+
+    /// Reads at most `maxBytes` of a regular file (one more to tell whether it
+    /// was cut) and decodes it as UTF-8. Does not close `descriptor`.
+    private static func textPreview(descriptor: Int32, maxBytes: Int) -> SourcePreview {
+        guard let (data, truncated) = readPrefix(descriptor: descriptor, maxBytes: maxBytes) else {
+            return .unreadable
+        }
+        return decodePreview(data, truncated: truncated)
+    }
+
+    /// Reads up to `maxBytes + 1` bytes, retrying reads interrupted by a signal.
+    /// Returns the first `maxBytes` and whether the file had more, or nil on error.
+    static func readPrefix(descriptor: Int32, maxBytes: Int) -> (Data, truncated: Bool)? {
+        let limit = max(0, maxBytes)
+        var buffer = [UInt8](repeating: 0, count: limit + 1)
+        var count = 0
+        while count < buffer.count {
+            let got = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(descriptor, raw.baseAddress! + count, raw.count - count)
+            }
+            if got < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if got == 0 { break }
+            count += got
+        }
+        let truncated = count > limit
+        return (Data(buffer[0..<min(count, limit)]), truncated)
+    }
+
+    /// Decodes a previewed prefix. When the file was cut at the byte cap, a
+    /// multi-byte UTF-8 scalar split by the cut is dropped rather than making
+    /// valid text look unreadable.
+    static func decodePreview(_ data: Data, truncated: Bool) -> SourcePreview {
+        var bytes = data
+        if truncated {
+            bytes.removeLast(incompleteUTF8SuffixLength(bytes))
+        }
+        guard let text = String(data: bytes, encoding: .utf8) else { return .unreadable }
+        return truncated ? .truncatedText(text) : .text(text)
+    }
+
+    /// How many trailing bytes (1...3) are a strict incomplete prefix of a
+    /// well-formed RFC 3629 UTF-8 scalar whose remaining bytes were cut off,
+    /// or 0. Illegal leads (C0, C1, F5...FF), lone continuation bytes, and
+    /// illegal second or third bytes are never trimmed, so decoding fails closed.
+    private static func incompleteUTF8SuffixLength(_ data: Data) -> Int {
+        let bytes = Array(data.suffix(3))
+        for count in 1...3 where count <= bytes.count {
+            if isIncompleteUTF8Prefix(Array(bytes.suffix(count))) { return count }
+        }
+        return 0
+    }
+
+    private static func isIncompleteUTF8Prefix(_ tail: [UInt8]) -> Bool {
+        let continuation: ClosedRange<UInt8> = 0x80...0xBF
+        // The legal range for the second byte, and the scalar's total length.
+        let second: ClosedRange<UInt8>
+        let length: Int
+        switch tail[0] {
+        case 0xC2...0xDF: second = continuation; length = 2
+        case 0xE0: second = 0xA0...0xBF; length = 3
+        case 0xE1...0xEC, 0xEE...0xEF: second = continuation; length = 3
+        case 0xED: second = 0x80...0x9F; length = 3
+        case 0xF0: second = 0x90...0xBF; length = 4
+        case 0xF1...0xF3: second = continuation; length = 4
+        case 0xF4: second = 0x80...0x8F; length = 4
+        default: return false
+        }
+        guard tail.count < length else { return false }
+        if tail.count >= 2, !second.contains(tail[1]) { return false }
+        if tail.count >= 3, !continuation.contains(tail[2]) { return false }
+        return true
+    }
+
+    private static func openRetrying(_ path: String, _ flags: Int32) -> Int32 {
+        while true {
+            let descriptor = open(path, flags)
+            if descriptor >= 0 || errno != EINTR { return descriptor }
+        }
+    }
+
+    private static func openatRetrying(_ directory: Int32, _ name: String, _ flags: Int32) -> Int32 {
+        while true {
+            let descriptor = openat(directory, name, flags)
+            if descriptor >= 0 || errno != EINTR { return descriptor }
+        }
     }
 }
 
@@ -205,6 +307,22 @@ private struct SourcePreviewContent: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
+                }
+                .frame(minHeight: 120, maxHeight: 300)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            case .truncatedText(let source):
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(source)
+                            .font(.system(.body, design: .serif))
+                            .textSelection(.enabled)
+                        Text("Preview shows the first \(SourcePreview.maxPreviewBytes / 1024) KB of this file.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
                 }
                 .frame(minHeight: 120, maxHeight: 300)
                 .background(Color(nsColor: .textBackgroundColor))
