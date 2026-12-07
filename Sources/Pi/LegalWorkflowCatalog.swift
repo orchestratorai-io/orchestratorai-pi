@@ -109,18 +109,26 @@ enum LegalWorkflowCatalog {
     }
 
     static func workflows(projectDirectory: URL) -> [WorkflowDefinition] {
-        let workflowsDir = projectDirectory.appendingPathComponent(".pi/workflows")
         let customizer = WorkflowCustomization(projectDirectory: projectDirectory)
+        // Seed files are read through the same pinned `.pi` -> `workflows`
+        // descriptors as the listing, so a symlinked `.pi` or `.pi/workflows`
+        // never shows a workflow from outside the project as Ready.
+        let seedFiles = customizer.launchFiles(named: seed.map { "\($0.id).yaml" })
         var definitions = seed.map { entry -> WorkflowDefinition in
-            let yamlURL = workflowsDir.appendingPathComponent("\(entry.id).yaml")
-            let launch = WorkflowLaunchSpec.load(from: yamlURL).flatMap {
+            let file = seedFiles?["\(entry.id).yaml"]
+            let launch = file?.spec.flatMap {
                 WorkflowCustomization.owns($0.workflowName) ? nil : $0
             }
             let status: WorkflowInstallStatus
             if launch != nil {
                 status = .ready
+            } else if seedFiles == nil || file?.exists == true {
+                // Any entry that cannot load, even a dangling symlink, or a
+                // workflows folder that cannot be pinned, is a blocked install,
+                // not a workflow still to come.
+                status = .launchBlocked
             } else {
-                status = FileManager.default.fileExists(atPath: yamlURL.path) ? .launchBlocked : .comingSoon
+                status = .comingSoon
             }
             return WorkflowDefinition(
                 id: launch?.workflowName ?? entry.id,
@@ -147,6 +155,9 @@ enum LegalWorkflowCatalog {
             $0.pathExtension == "yaml" && WorkflowCustomization.owns($0.deletingPathExtension().lastPathComponent)
         }
         let names = hasSavedCopies ? customizer.workflowNameIndex(files: files) : nil
+        let extraFiles = customizer.launchFiles(named: extra.map(\.lastPathComponent).filter {
+            !WorkflowCustomization.owns(($0 as NSString).deletingPathExtension)
+        }) ?? [:]
         for url in extra {
             let filename = url.deletingPathExtension().lastPathComponent
             let launch: WorkflowLaunchSpec?
@@ -165,7 +176,7 @@ enum LegalWorkflowCatalog {
                 launch = saved.spec
                 status = saved.status
             } else {
-                launch = WorkflowLaunchSpec.load(from: url).flatMap {
+                launch = extraFiles[url.lastPathComponent]?.spec.flatMap {
                     WorkflowCustomization.owns($0.workflowName) ? nil : $0
                 }
                 status = .ready
