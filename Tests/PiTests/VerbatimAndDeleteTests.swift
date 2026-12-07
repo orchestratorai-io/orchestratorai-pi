@@ -755,7 +755,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
 
         let removed = SessionFiles.remove(
             [a.path, b.path, outside.path, notSession.path, root.appendingPathComponent("../../matter.jsonl").path, "/nonexistent/x.jsonl"],
-            under: root
+            base: base, sessionsFolder: ["sessions", "pi-agents"]
         )
         XCTAssertEqual(removed, 2)
         XCTAssertFalse(fm.fileExists(atPath: a.path))
@@ -768,7 +768,7 @@ final class VerbatimAndDeleteTests: XCTestCase {
         try fm.removeItem(at: notSession)
         let c = runFolder.appendingPathComponent("c.jsonl")
         try Data("x".utf8).write(to: c)
-        SessionFiles.remove([c.path], under: root)
+        SessionFiles.remove([c.path], base: base, sessionsFolder: ["sessions", "pi-agents"])
         XCTAssertFalse(fm.fileExists(atPath: runFolder.path), "an emptied session folder goes too")
         XCTAssertTrue(fm.fileExists(atPath: root.path), "the sessions root itself stays")
     }

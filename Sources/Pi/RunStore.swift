@@ -1037,38 +1037,135 @@ final class RunStore: @unchecked Sendable {
 }
 
 /// Removes the on-disk Pi session files of a run the user deleted in the app. Only
-/// `.jsonl` files inside Pi's sessions folder are touched, so a stray path in the
-/// journal can never delete anything else; a session folder left empty goes too.
+/// `.jsonl` regular files inside Pi's sessions folder are touched, so a stray path in
+/// the journal can never delete anything else; a session folder left empty goes too.
+///
+/// The base folder (the home folder for Pi's own sessions) is opened as given, so a
+/// link above it such as `/var -> /private/var` still works. Every folder below it
+/// (`.pi`, `agent`, `sessions` and the session's own subfolders) is opened inside the
+/// folder already held without following a link, and the session file is opened the
+/// same way and must be a regular file. It is then unlinked from the folder already
+/// held, never by path, so a link swapped in at any level can neither redirect the
+/// delete outside the sessions folder nor make it delete a link's target.
 enum SessionFiles {
-    static var defaultRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pi/agent/sessions", isDirectory: true)
+    /// Pi's sessions folder, relative to the home folder.
+    static let defaultSessionsFolder = [".pi", "agent", "sessions"]
+
+    static var defaultBase: URL {
+        FileManager.default.homeDirectoryForCurrentUser
     }
 
-    /// The paths that are safe to delete: real `.jsonl` files under `root`.
-    static func deletable(_ paths: [String], under root: URL) -> [URL] {
-        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path + "/"
-        return paths.compactMap { path in
-            let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
-            guard url.pathExtension == "jsonl", url.path.hasPrefix(rootPath) else { return nil }
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
-            return url
+    /// Where one journaled session file sits relative to the sessions folder: the
+    /// subfolders leading to it, then its file name. Nil for a path outside the
+    /// sessions folder, one that names `.` or `..`, or one that is not a `.jsonl` file.
+    static func relativeComponents(of path: String, sessionsPrefixes: [[String]]) -> [String]? {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        for prefix in sessionsPrefixes where components.count > prefix.count && Array(components.prefix(prefix.count)) == prefix {
+            let relative = Array(components.dropFirst(prefix.count))
+            guard relative.allSatisfy(isPlainName),
+                  let name = relative.last, name.hasSuffix(".jsonl"), name.count > ".jsonl".count else { return nil }
+            return relative
         }
+        return nil
+    }
+
+    /// A single folder entry name: not empty, not `.` or `..`, and free of `/` and NUL.
+    static func isPlainName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.utf8.contains(0)
     }
 
     @discardableResult
-    static func remove(_ paths: [String], under root: URL = defaultRoot) -> Int {
-        let fm = FileManager.default
-        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
+    static func remove(_ paths: [String]) -> Int {
+        remove(paths, base: defaultBase, sessionsFolder: defaultSessionsFolder)
+    }
+
+    /// Removes each journaled session file found under `base/sessionsFolder` and
+    /// returns how many were removed.
+    @discardableResult
+    static func remove(_ paths: [String], base: URL, sessionsFolder: [String]) -> Int {
+        guard sessionsFolder.allSatisfy(isPlainName) else { return 0 }
+        let baseFolder = DurableFile.retryingInterrupts {
+            open(base.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+        }
+        guard baseFolder >= 0 else { return 0 }
+        defer { _ = close(baseFolder) }
+
+        // A journaled path may spell the base as given or as the system resolves it
+        // (`/private/var/...` for `/var/...`); both name the same pinned folder.
+        var basePaths = [base.standardizedFileURL.path]
+        var resolved = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+        if fcntl(baseFolder, F_GETPATH, &resolved) == 0 {
+            basePaths.append(String(decoding: resolved.prefix { $0 != 0 }, as: UTF8.self))
+        }
+        let prefixes = basePaths.map { basePath in
+            basePath.split(separator: "/", omittingEmptySubsequences: true).map(String.init) + sessionsFolder
+        }
+
+        let sessions = openFolders(sessionsFolder, from: baseFolder)
+        guard sessions >= 0 else { return 0 }
+        defer { _ = close(sessions) }
+
         var removed = 0
-        for url in deletable(paths, under: root) {
-            guard (try? fm.removeItem(at: url)) != nil else { continue }
+        for path in paths {
+            guard let relative = relativeComponents(of: path, sessionsPrefixes: prefixes),
+                  removeFile(relative, in: sessions) else { continue }
             removed += 1
-            let folder = url.deletingLastPathComponent()
-            if folder.path != rootPath, (try? fm.contentsOfDirectory(atPath: folder.path))?.isEmpty == true {
-                try? fm.removeItem(at: folder)
-            }
         }
         return removed
+    }
+
+    /// Opens `names` one below the other starting at `start`, never following a
+    /// link. Returns a descriptor the caller closes, or -1.
+    private static func openFolders(_ names: [String], from start: Int32) -> Int32 {
+        var current = DurableFile.retryingInterrupts { fcntl(start, F_DUPFD_CLOEXEC, 0) }
+        guard current >= 0 else { return -1 }
+        for name in names {
+            let next = DurableFile.retryingInterrupts {
+                openat(current, name, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            _ = close(current)
+            guard next >= 0 else { return -1 }
+            current = next
+        }
+        return current
+    }
+
+    /// Unlinks `relative` (subfolders, then a `.jsonl` file name) inside the held
+    /// sessions folder when it is a regular file reached without a link, then drops
+    /// its folder if that left it empty. The sessions folder itself always stays.
+    private static func removeFile(_ relative: [String], in sessions: Int32) -> Bool {
+        guard let name = relative.last else { return false }
+        let subfolders = Array(relative.dropLast())
+        let parentOfFolder = subfolders.isEmpty ? -1 : openFolders(Array(subfolders.dropLast()), from: sessions)
+        defer { if parentOfFolder >= 0 { _ = close(parentOfFolder) } }
+        guard subfolders.isEmpty || parentOfFolder >= 0 else { return false }
+        let folder = subfolders.isEmpty
+            ? openFolders([], from: sessions)
+            : openFolders([subfolders[subfolders.count - 1]], from: parentOfFolder)
+        guard folder >= 0 else { return false }
+        defer { _ = close(folder) }
+
+        let file = DurableFile.retryingInterrupts {
+            openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard file >= 0 else { return false }
+        defer { _ = close(file) }
+        var opened = stat()
+        guard DurableFile.retryingInterrupts({ fstat(file, &opened) }) == 0,
+              opened.st_mode & S_IFMT == S_IFREG else { return false }
+        // Unlink only the entry still naming the regular file just checked.
+        var entry = stat()
+        guard DurableFile.retryingInterrupts({ fstatat(folder, name, &entry, AT_SYMLINK_NOFOLLOW) }) == 0,
+              entry.st_dev == opened.st_dev, entry.st_ino == opened.st_ino,
+              unlinkat(folder, name, 0) == 0 else { return false }
+
+        // `AT_REMOVEDIR` removes only an empty folder, and never through a link.
+        // Like `renameat`, `unlinkat` is not retried: an interrupted attempt may
+        // already have removed the entry.
+        if let folderName = subfolders.last {
+            _ = unlinkat(parentOfFolder, folderName, AT_REMOVEDIR)
+        }
+        return true
     }
 }
