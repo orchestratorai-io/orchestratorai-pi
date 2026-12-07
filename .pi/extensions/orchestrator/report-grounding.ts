@@ -7,6 +7,7 @@ import { readPinnedSources, type Source } from "./follow-up-sources.ts";
 import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, RECORD_BREAK, splitSentences, type Doc } from "./guards.ts";
 import { termMismatch } from "./quantities.ts";
 import type { RunStore } from "./store.ts";
+import { CORRUPT_FINDINGS, parseStoredJson } from "./stored-json.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
 const RESULT_TOOL = "pi_agents_submit_result";
@@ -887,7 +888,7 @@ export function buildVerifiedDiligenceQuotes(
     let quotesBlock: string | undefined;
     const rawFindings = db.latestStepOutput(run.id, "analyse", "findings");
     if (rawFindings) {
-      const analysts: unknown = JSON.parse(rawFindings);
+      const analysts: unknown = parseStoredJson(rawFindings, CORRUPT_FINDINGS);
       if (!Array.isArray(analysts)) {
         warn(`Unexpected non-array diligence findings payload for run ${run.id}; skipping verified quote injection.`);
       } else if (analysts.length) {

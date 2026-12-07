@@ -53,6 +53,7 @@ import { registerDiligenceEvidence } from "./diligence-evidence.ts";
 import { diligenceEvidenceRecord, registerDiligenceAnalyst } from "./diligence-analyst.ts";
 import { registerReportGrounding } from "./report-grounding.ts";
 import { MATTER_RECORD_TOOL, matterRecordLaunch, writeMatterRecord } from "./matter-record-write.ts";
+import { CORRUPT_PARAMS, parseStoredObject } from "./stored-json.ts";
 
 const CALLER = "orchestratorai";
 const REPLY_TYPE = "orchestrator:reply";
@@ -470,8 +471,13 @@ export default function orchestrator(pi: any) {
         if (!spec.checklist_version) return fallback(`The decision model is not available (${message}).`);
         guardCtx = { decisionUnavailable: message };
       }
-      let runParams: Record<string, unknown> = {};
-      try { runParams = JSON.parse(run.params_json) as Record<string, unknown>; } catch { /* none */ }
+      let runParams: Record<string, unknown>;
+      try {
+        runParams = parseStoredObject(run.params_json, CORRUPT_PARAMS);
+      } catch {
+        // Guards that read the record from a parameter would otherwise run without it.
+        return fallback("The run's saved parameters are unreadable.");
+      }
       let memo;
       try {
         if (run.workflow === "deal-memo") memo = db.verifyDealMemoHandoff(run);

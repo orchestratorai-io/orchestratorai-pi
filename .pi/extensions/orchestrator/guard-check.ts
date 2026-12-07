@@ -13,6 +13,7 @@ import YAML from "yaml";
 import { DecisionClient } from "./decisions/index.ts";
 import { loadRubricDir } from "./decisions/node.ts";
 import { guardBlock, validateSpec, runGuards, fill, loadDocs, type GuardSpec, type GuardCheck } from "./guards.ts";
+import { CORRUPT_PARAMS, parseStoredObject } from "./stored-json.ts";
 
 const projectDir = path.resolve(import.meta.dirname, "..", "..", "..");
 const wfDir = path.join(projectDir, ".pi", "workflows");
@@ -94,7 +95,7 @@ for (const [name, spec] of specs) {
   for (const row of rows) {
     if (row.workflow !== name) continue;
     const report = stepOutput(row.id, spec.step) ?? row.result_markdown ?? "";
-    const params = Object.fromEntries(Object.entries(JSON.parse(row.params_json) as Record<string, unknown>).map(([k, v]) => [k, relocate(v)]));
+    const params = Object.fromEntries(Object.entries(parseStoredObject(row.params_json, CORRUPT_PARAMS)).map(([k, v]) => [k, relocate(v)]));
     const started = Date.now();
     const out = await runGuards({ client, rubrics }, spec, { report, params, projectDir, stepOutput: (l) => stepOutput(row.id, l) });
     console.log(`\n${name}  run ${row.id.slice(0, 8)} (${row.created_at.slice(0, 10)}, ${row.model ?? "?"})  → ${out.decision}  [${Math.round((Date.now() - started) / 1000)}s]`);

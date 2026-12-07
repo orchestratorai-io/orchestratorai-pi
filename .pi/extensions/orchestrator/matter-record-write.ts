@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { RunRow } from "./store.ts";
+import { CORRUPT_PARAMS, parseStoredObject } from "./stored-json.ts";
 
 export const MATTER_RECORD_TOOL = "matter_record_write";
 export const DEFAULT_MATTER_RECORD = "matters/matter-record.md";
@@ -37,7 +38,7 @@ export function matterRecordLaunch(
   if (!run || run.workflow !== "persistent-case-team" || run.status !== "running" || run.pi_run_id !== piRunId) {
     throw new Error(NO_AUTHORIZATION);
   }
-  const { target, matter_record = DEFAULT_MATTER_RECORD } = JSON.parse(run.params_json);
+  const { target, matter_record = DEFAULT_MATTER_RECORD } = parseStoredObject(run.params_json, CORRUPT_PARAMS);
   if (typeof target !== "string" || !target.trim() ||
       typeof matter_record !== "string" || !matter_record.trim()) {
     throw new Error(NO_AUTHORIZATION);

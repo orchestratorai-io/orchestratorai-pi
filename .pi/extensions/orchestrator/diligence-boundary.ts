@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import type { Source } from "./follow-up-sources.ts";
 import { locateVerbatimQuote } from "./guards.ts";
+import { CORRUPT_FLOW, parseStoredObject } from "./stored-json.ts";
 
 const HANDOFF_BYTES = 160 * 1024;
 const INVENTORY_BYTES = 32 * 1024;
@@ -16,7 +17,7 @@ export const INVENTORY_HEADER = "Diligence boundary: inventory v2";
 
 export function hasPinnedInventory(flowJson: string | null): boolean {
   if (!flowJson) return false;
-  const flow = JSON.parse(flowJson);
+  const flow: any = parseStoredObject(flowJson, CORRUPT_FLOW);
   const root = flow.kind === "workflow" ? flow.body : flow;
   return root?.kind === "sequence" && root.steps?.some((step: { as?: string; task?: string }) =>
     step.as === "inventory" && step.task?.split(/\r?\n/u, 1)[0] === INVENTORY_HEADER);
@@ -334,7 +335,7 @@ const SHORT_QUOTE_SCHEMA = "^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 
 export function allowsShortQuoteIds(flowJson: string | null): boolean {
   if (!flowJson) return false;
-  const flow = JSON.parse(flowJson);
+  const flow: any = parseStoredObject(flowJson, CORRUPT_FLOW);
   const root = flow.kind === "workflow" ? flow.body : flow;
   const analyst = root?.kind === "sequence"
     ? root.steps?.find((step: { label?: string }) => step.label === "analyse")?.body

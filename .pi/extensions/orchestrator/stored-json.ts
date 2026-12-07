@@ -24,5 +24,19 @@ export function parseStoredJson(raw: string, message: string): unknown {
   }
 }
 
+/** A run's saved workflow (flow_json) that no longer parses or is not a flow object. */
+export const CORRUPT_FLOW = "This run's saved workflow is unreadable. Start a new run.";
+/** A run's saved parameters (params_json) that no longer parse or are not an object. */
+export const CORRUPT_PARAMS = "This run's saved parameters are unreadable. Start a new run.";
+/** A due-diligence run's journaled analyst findings that no longer parse. */
+export const CORRUPT_FINDINGS = "The saved diligence findings are unreadable. Restart the review from the analyst step.";
+
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** Parse a stored JSON column that must hold an object, or throw a CorruptRecordError that does not echo it. */
+export function parseStoredObject(raw: string, message: string): Record<string, unknown> {
+  const value = parseStoredJson(raw, message);
+  if (!isRecord(value)) throw new CorruptRecordError(message);
+  return value;
+}

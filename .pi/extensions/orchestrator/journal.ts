@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import type { EventInsert, RunRow, RunStore } from "./store.ts";
 import { bindInventory, completeHandoff, hasPinnedInventory } from "./diligence-boundary.ts";
 import { readPinnedSources } from "./follow-up-sources.ts";
+import { CORRUPT_FLOW, CORRUPT_PARAMS, CorruptRecordError, isRecord, parseStoredObject } from "./stored-json.ts";
 
 /** How often the owning Pi refreshes `heartbeat_at` for the runs it drives. */
 export const HEARTBEAT_MS = 30_000;
@@ -229,18 +230,24 @@ function substituteParams(node: unknown, params: Record<string, string>, switchP
  */
 export function buildResumeFlow(run: RunRow, completed: Map<number, unknown>, overrides: Map<number, unknown>, projectDir?: string) {
   if (!run.flow_json) throw new Error("run has no stored flow (started before resume support)");
-  const flow = JSON.parse(run.flow_json) as {
+  const flow = parseStoredObject(run.flow_json, CORRUPT_FLOW) as {
     kind: string;
     body?: { kind: string; steps?: unknown[] };
     steps?: unknown[];
     paramDefs?: { name: string; default?: string }[];
   };
+  const paramDefs = flow.paramDefs ?? [];
+  if (!Array.isArray(paramDefs) || !paramDefs.every(param => isRecord(param) && typeof param.name === "string")) {
+    throw new CorruptRecordError(CORRUPT_FLOW);
+  }
   const root = flow.kind === "workflow" ? flow.body : flow;
   if (!root || typeof root.kind !== "string") throw new Error("run has no resumable flow");
   // A single-node root (kb-query is one agent, not a sequence) is a one-step sequence:
   // nothing before it can have completed, so resume simply runs that node again.
   const steps = (root.kind === "sequence" ? root.steps : [root]) as Array<{ as?: string; body?: { task?: string } }>;
   if (!Array.isArray(steps)) throw new Error("run has no resumable flow");
+  if (!steps.every(isRecord)) throw new CorruptRecordError(CORRUPT_FLOW);
+  const savedParams = parseStoredObject(run.params_json, CORRUPT_PARAMS);
   let resumeAt = 0;
   while (resumeAt < steps.length && (overrides.has(resumeAt) || completed.has(resumeAt))) resumeAt++;
   if (resumeAt >= steps.length) throw new Error("nothing to resume: every step already completed");
@@ -257,8 +264,8 @@ export function buildResumeFlow(run: RunRow, completed: Map<number, unknown>, ov
     const inventory = bindInventory(valueAt(inventoryIndex), projectDir, projectDir, pins, pinnedInventory);
     if (findingsIndex >= 0 && findingsIndex < resumeAt) completeHandoff(inventory, valueAt(findingsIndex));
   }
-  const defaults = (flow.paramDefs ?? []).map(param => [param.name, param.default ?? ""]);
-  const params = { ...Object.fromEntries(defaults), ...JSON.parse(run.params_json) } as Record<string, string>;
+  const defaults = paramDefs.map(param => [param.name, param.default ?? ""]);
+  const params = { ...Object.fromEntries(defaults), ...savedParams } as Record<string, string>;
   const rebinds = [];
   for (let i = 0; i < resumeAt; i++) {
     const as = steps[i].as;
