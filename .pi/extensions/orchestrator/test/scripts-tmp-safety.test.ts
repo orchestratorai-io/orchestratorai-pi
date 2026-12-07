@@ -352,7 +352,7 @@ test("smoke-test.sh writes no fixed /tmp path and makes its log folder with umas
 });
 
 /** A temp project in which smoke-test.sh gets as far as the build step. */
-function smokeProject(buildScript: string, pkg = "platforms: [.macOS(.v11)]\n") {
+function smokeProject(buildScript: string, pkg = "platforms: [.macOS(.v11)]\n", stubs: Record<string, string> = {}) {
   const root = tempRoot();
   const proj = path.join(root, "proj");
   fs.mkdirSync(path.join(proj, "scripts"), { recursive: true });
@@ -376,6 +376,10 @@ function smokeProject(buildScript: string, pkg = "platforms: [.macOS(.v11)]\n") 
   fs.mkdirSync(safebin);
   fs.writeFileSync(path.join(safebin, "xcrun"), `#!/bin/sh\necho '${tc}/bin/swiftc'\n`);
   fs.chmodSync(path.join(safebin, "xcrun"), 0o755);
+  for (const [name, body] of Object.entries(stubs)) {
+    fs.writeFileSync(path.join(safebin, name), body);
+    fs.chmodSync(path.join(safebin, name), 0o755);
+  }
   const tmp = path.join(root, "tmp");
   fs.mkdirSync(tmp, { mode: 0o700 });
   const r = spawnSync(path.join(proj, "scripts", "smoke-test.sh"), [], {
@@ -416,4 +420,30 @@ test("smoke-test.sh removes its log folder when it fails before writing any log"
   assert.match(r.stderr, /could not read the macOS platform/);
   assert.deepEqual(fs.readdirSync(tmp), [], "an empty log folder was left behind");
   assert.ok(!r.stderr.includes("logs kept"), r.stderr);
+});
+
+// Parity with pidrv-dir.sh: the log folder's mode is read with the setuid,
+// setgid and sticky bits (BSD `%Mp%Lp`, GNU `%a`), so 1700 cannot pass as 700.
+test("smoke-test.sh refuses a log folder whose mode is 1700, 2700 or 4700, not just 700", () => {
+  const text = fs.readFileSync(path.join(SCRIPTS, "smoke-test.sh"), "utf8");
+  assert.ok(!/stat -f '%Lp'/.test(text), "smoke-test.sh still reads the mode with %Lp alone");
+  assert.ok(text.includes(`stat -f '%Mp%Lp' "$log_dir"`) && text.includes(`stat -c '%a' "$log_dir"`));
+  let checked = 0;
+  for (const special of ["1700", "2700", "4700"]) {
+    // A stub mktemp makes the folder as usual, then sets a special bit on it.
+    const mktemp = `#!/bin/sh\nd=$(/usr/bin/mktemp "$@") || exit 1\n/bin/chmod ${special} "$d" || exit 1\necho "$d"\n`;
+    const { tmp, r } = smokeProject("#!/bin/sh\necho 'build ran'\nexit 0\n", undefined, { mktemp });
+    assert.equal(r.status, 1, r.stderr);
+    const made = fs.readdirSync(tmp);
+    assert.equal(made.length, 1, String(made));
+    const got = fs.lstatSync(path.join(tmp, made[0])).mode & 0o7777;
+    // The sticky bit always sticks on a folder; setgid/setuid can be dropped by the OS.
+    if (special === "1700") assert.equal(got, 0o1700);
+    if (got !== parseInt(special, 8)) continue;
+    checked += 1;
+    assert.match(r.stderr, new RegExp(`FAIL: .*pi-smoke\\.[A-Za-z0-9]{6} is not an owner-only folder \\(mode ${special}\\)`), r.stderr);
+    assert.ok(!r.stdout.includes("== Build =="), "the build ran in a folder with a special bit");
+    assert.deepEqual(fs.readdirSync(path.join(tmp, made[0])), [], "something was written into the refused folder");
+  }
+  assert.ok(checked >= 1);
 });

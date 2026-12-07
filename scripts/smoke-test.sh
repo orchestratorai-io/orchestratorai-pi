@@ -50,8 +50,13 @@ tmp_root=${TMPDIR-}
 case "$tmp_root" in /*) ;; *) tmp_root=/tmp ;; esac
 log_dir="$(umask 077 && mktemp -d "${tmp_root%/}/pi-smoke.XXXXXX")" || {
   echo "FAIL: could not create a private log folder under $tmp_root" >&2; exit 1; }
-[ -d "$log_dir" ] && [ ! -L "$log_dir" ] && [ -O "$log_dir" ] && [ "$(stat -f '%Lp' "$log_dir")" = 700 ] || {
-  echo "FAIL: $log_dir is not an owner-only folder" >&2; exit 1; }
+# Mode with the setuid, setgid and sticky bits, as scripts/clickthrough/pidrv-dir.sh
+# reads it: BSD `%Mp%Lp` prints 0700 or 1700, GNU `%a` 700 or 1700; a leading 0
+# is dropped. `%Lp` alone would let 1700 pass as 700.
+log_mode=$(stat -f '%Mp%Lp' "$log_dir" 2>/dev/null) || log_mode=$(stat -c '%a' "$log_dir" 2>/dev/null) || log_mode=
+log_mode=${log_mode#0}
+[ -d "$log_dir" ] && [ ! -L "$log_dir" ] && [ -O "$log_dir" ] && [ "$log_mode" = 700 ] || {
+  echo "FAIL: $log_dir is not an owner-only folder (mode ${log_mode:-unknown})" >&2; exit 1; }
 
 quit_on_exit=0
 on_exit() {
