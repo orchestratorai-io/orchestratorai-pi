@@ -30,8 +30,12 @@ enum PiEnvironment {
     static let runtimePreflightExit: Int32 = 78
 
     /// Read the project’s gitignored settings for Finder-launched processes.
+    /// A link, folder, pipe, unreadable file or one over `maximumDotEnvBytes` is
+    /// skipped, so a stray `.env` can never stall or exhaust launch.
     static func dotEnv(projectDirectory: URL) -> [String: String] {
-        guard let bytes = try? Data(contentsOf: projectDirectory.appendingPathComponent(".env")) else { return [:] }
+        guard case .contents(let bytes) = readSettingsFile(
+            projectDirectory.appendingPathComponent(".env"), maxBytes: maximumDotEnvBytes
+        ) else { return [:] }
         if let text = String(data: bytes, encoding: .utf8) {
             return parseDotEnv(text)
         }
@@ -40,6 +44,32 @@ enum PiEnvironment {
         guard let lineEnd = bytes.lastIndex(where: { $0 == 0x0A || $0 == 0x0D }),
               let completeLines = String(data: bytes[...lineEnd], encoding: .utf8) else { return [:] }
         return parseDotEnv(completeLines)
+    }
+
+    static let maximumDotEnvBytes = 256 * 1024
+    static let maximumTrustFileBytes = 512 * 1024
+
+    enum SettingsFileRead: Equatable {
+        case missing
+        case contents(Data)
+        /// Present but not a readable regular file within the byte cap.
+        case rejected
+    }
+
+    /// Reads a small settings file without following a final symlink or waiting
+    /// on a pipe or device: only a regular file of at most `maxBytes` is read.
+    static func readSettingsFile(_ url: URL, maxBytes: Int) -> SettingsFileRead {
+        var descriptor: Int32
+        repeat {
+            descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        } while descriptor < 0 && errno == EINTR
+        guard descriptor >= 0 else { return errno == ENOENT ? .missing : .rejected }
+        defer { _ = close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= off_t(maxBytes),
+              let (data, truncated) = SourcePreview.readPrefix(descriptor: descriptor, maxBytes: maxBytes), !truncated
+        else { return .rejected }
+        return .contents(data)
     }
 
     /// `KEY=VALUE` lines as a shell would read them: an optional leading `export`,
@@ -140,12 +170,30 @@ enum PiEnvironment {
 
     enum TrustFileError: LocalizedError, Equatable {
         case invalid(URL)
+        /// A link, folder, pipe, unreadable file, or one over `maximumTrustFileBytes`.
+        case unreadable(URL)
 
         var errorDescription: String? {
             switch self {
             case .invalid(let url):
-                return "\(url.path) is not a valid Pi trust file, so it was left unchanged. Repair or remove it, then try again."
+                return "\(Self.displayPath(url)) is not a valid Pi trust file, so it was left unchanged. Repair or remove it, then try again."
+            case .unreadable(let url):
+                return "\(Self.displayPath(url)) could not be read as a regular Pi trust file of at most \(maximumTrustFileBytes / 1024) KB, so it was left unchanged. Make it a readable file (not a link, folder or pipe), or remove it, then try again."
             }
+        }
+
+        /// The home folder is shown as `~` so the message never carries the account's home path.
+        private static func displayPath(_ url: URL) -> String {
+            (url.path as NSString).abbreviatingWithTildeInPath
+        }
+    }
+
+    /// The trust file's bytes, nil when it does not exist yet.
+    private static func trustFileContents(_ trustFile: URL) throws -> Data? {
+        switch readSettingsFile(trustFile, maxBytes: maximumTrustFileBytes) {
+        case .missing: return nil
+        case .contents(let data): return data
+        case .rejected: throw TrustFileError.unreadable(trustFile)
         }
     }
 
@@ -164,7 +212,7 @@ enum PiEnvironment {
     /// children will not load project skills, profiles, or the gate tool.
     static func isProjectTrusted(_ projectDirectory: URL, trustFile: URL? = nil) -> Bool {
         let trustFile = trustFile ?? self.trustFile(for: projectDirectory)
-        guard let data = try? Data(contentsOf: trustFile),
+        guard let data = try? trustFileContents(trustFile),
               let decisions = try? trustDecisions(in: data, file: trustFile) else { return false }
         var dir = canonical(projectDirectory)
         while true {
@@ -184,12 +232,9 @@ enum PiEnvironment {
         // Every other folder's decision is kept, so a file that cannot be read
         // or is not a trust map is left alone rather than replaced with one entry.
         var decisions: [String: Any] = [:]
-        let existing: Data?
-        do {
-            existing = try Data(contentsOf: trustFile)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            existing = nil
-        }
+        // A linked trust file is refused too, so the rename below never silently
+        // replaces a link with a regular file.
+        let existing = try trustFileContents(trustFile)
         if let existing, !existing.allSatisfy({ [0x20, 0x09, 0x0A, 0x0D].contains($0) }) {
             decisions = try trustDecisions(in: existing, file: trustFile)
         }
