@@ -26,7 +26,8 @@ enum SourcePreview: Equatable, Sendable {
     case truncatedText(String)
     /// A folder's visible entries, sorted, subfolders ending in "/"; `more` counts
     /// those read but not listed. `truncated` means the listing stopped after
-    /// `maxPreviewDirectoryEntries` visible entries and the folder holds more.
+    /// `maxPreviewDirectoryEntries` visible entries, or after
+    /// `maxPreviewDirectoryRecords` records of any kind, and the folder holds more.
     case folder(entries: [String], more: Int, truncated: Bool = false)
     case unreadableFolder
     case unreadable
@@ -68,6 +69,11 @@ enum SourcePreview: Equatable, Sendable {
     /// more is seen, so a huge folder cannot stall the card or balloon memory.
     static let maxPreviewDirectoryEntries = 500
 
+    /// The most folder records, hidden or visible (never "." or ".."), the
+    /// preview scans. Listing stops once one more is seen, so a folder stuffed
+    /// with dotfiles or hidden-flagged files cannot be scanned without bound.
+    static let maxPreviewDirectoryRecords = 5_000
+
     /// `afterContainmentCheck` runs between the workspace containment check and
     /// the read; tests use it to swap paths underneath the preview.
     static func load(
@@ -75,6 +81,7 @@ enum SourcePreview: Equatable, Sendable {
         inWorkspace project: URL? = nil,
         maxEntries: Int = 200,
         maxScannedEntries: Int = maxPreviewDirectoryEntries,
+        maxScannedRecords: Int = maxPreviewDirectoryRecords,
         maxBytes: Int = maxPreviewBytes,
         afterContainmentCheck: (@Sendable () -> Void)? = nil
     ) async -> SourcePreview {
@@ -82,7 +89,8 @@ enum SourcePreview: Equatable, Sendable {
             DispatchQueue.global(qos: .userInitiated).async {
                 guard let project else {
                     continuation.resume(returning: read(
-                        url, maxEntries: maxEntries, maxScannedEntries: maxScannedEntries, maxBytes: maxBytes
+                        url, maxEntries: maxEntries, maxScannedEntries: maxScannedEntries,
+                        maxScannedRecords: maxScannedRecords, maxBytes: maxBytes
                     ))
                     return
                 }
@@ -94,7 +102,8 @@ enum SourcePreview: Equatable, Sendable {
                 afterContainmentCheck?()
                 continuation.resume(returning: readContained(
                     contained.path, root: root, maxEntries: maxEntries,
-                    maxScannedEntries: maxScannedEntries, maxBytes: maxBytes
+                    maxScannedEntries: maxScannedEntries, maxScannedRecords: maxScannedRecords,
+                    maxBytes: maxBytes
                 ))
             }
         }
@@ -105,7 +114,8 @@ enum SourcePreview: Equatable, Sendable {
     /// path swapped after the containment check fails closed instead of being
     /// followed outside the workspace.
     private static func readContained(
-        _ path: String, root: String, maxEntries: Int, maxScannedEntries: Int, maxBytes: Int
+        _ path: String, root: String, maxEntries: Int, maxScannedEntries: Int,
+        maxScannedRecords: Int, maxBytes: Int
     ) -> SourcePreview {
         let prefix = root == "/" ? root : root + "/"
         let relative: Substring
@@ -149,7 +159,10 @@ enum SourcePreview: Equatable, Sendable {
         }
         switch info.st_mode & S_IFMT {
         case S_IFDIR:
-            return listDirectory(descriptor: current, maxEntries: maxEntries, maxScannedEntries: maxScannedEntries)
+            return listDirectory(
+                descriptor: current, maxEntries: maxEntries,
+                maxScannedEntries: maxScannedEntries, maxScannedRecords: maxScannedRecords
+            )
         case S_IFREG:
             defer { close(current) }
             return textPreview(descriptor: current, maxBytes: maxBytes)
@@ -160,10 +173,13 @@ enum SourcePreview: Equatable, Sendable {
     }
 
     /// Lists an already-opened folder; takes ownership of `descriptor`. Reading
-    /// stops after `maxScannedEntries + 1` visible entries; a read error or an
-    /// undecodable entry name fails closed rather than showing a partial
-    /// listing as complete.
-    private static func listDirectory(descriptor: Int32, maxEntries: Int, maxScannedEntries: Int) -> SourcePreview {
+    /// stops after `maxScannedEntries + 1` visible entries or
+    /// `maxScannedRecords + 1` records of any kind ("." and ".." excluded), and
+    /// reports truncation; a read error or an undecodable entry name fails
+    /// closed rather than showing a partial listing as complete.
+    private static func listDirectory(
+        descriptor: Int32, maxEntries: Int, maxScannedEntries: Int, maxScannedRecords: Int
+    ) -> SourcePreview {
         guard let stream = fdopendir(descriptor) else {
             close(descriptor)
             return .unreadableFolder
@@ -171,6 +187,8 @@ enum SourcePreview: Equatable, Sendable {
         defer { closedir(stream) }
         let folder = dirfd(stream)
         let scanLimit = max(0, maxScannedEntries)
+        let recordLimit = max(0, maxScannedRecords)
+        var records = 0
         var names: [String] = []
         var truncated = false
         while true {
@@ -187,6 +205,12 @@ enum SourcePreview: Equatable, Sendable {
             case .dotEntry: continue
             case .invalidName, .malformedRecord: return .unreadableFolder
             }
+            // Every other record counts, hidden or not, before any stat.
+            guard records < recordLimit else {
+                truncated = true
+                break
+            }
+            records += 1
             guard !name.hasPrefix(".") else { continue }
             var info = stat()
             guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
@@ -206,7 +230,9 @@ enum SourcePreview: Equatable, Sendable {
 
     /// Reads a source picked outside any workspace: a folder is listed through
     /// the same bounded descriptor listing, a regular file through the bounded prefix.
-    private static func read(_ url: URL, maxEntries: Int, maxScannedEntries: Int, maxBytes: Int) -> SourcePreview {
+    private static func read(
+        _ url: URL, maxEntries: Int, maxScannedEntries: Int, maxScannedRecords: Int, maxBytes: Int
+    ) -> SourcePreview {
         let descriptor = openRetrying(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else {
             var info = stat()
@@ -220,7 +246,10 @@ enum SourcePreview: Equatable, Sendable {
         }
         switch info.st_mode & S_IFMT {
         case S_IFDIR:
-            return listDirectory(descriptor: descriptor, maxEntries: maxEntries, maxScannedEntries: maxScannedEntries)
+            return listDirectory(
+                descriptor: descriptor, maxEntries: maxEntries,
+                maxScannedEntries: maxScannedEntries, maxScannedRecords: maxScannedRecords
+            )
         case S_IFREG:
             defer { close(descriptor) }
             return textPreview(descriptor: descriptor, maxBytes: maxBytes)

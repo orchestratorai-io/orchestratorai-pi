@@ -49,25 +49,6 @@ final class BoundedWorkflowYAMLReadTests: XCTestCase {
         return url
     }
 
-    /// Runs `work` off the main thread. If it is still blocked on `fifo` after a
-    /// few seconds, a writer is opened and closed to release it, and the test fails.
-    private func withoutBlocking<T>(on fifo: URL, file: StaticString = #filePath, line: UInt = #line,
-                                    _ work: @escaping () -> T) -> T? {
-        let done = expectation(description: "returned without waiting for a writer")
-        var result: T?
-        DispatchQueue.global().async {
-            result = work()
-            done.fulfill()
-        }
-        if XCTWaiter().wait(for: [done], timeout: 3) != .completed {
-            XCTFail("blocked waiting on a pipe", file: file, line: line)
-            let writer = open(fifo.path, O_WRONLY | O_NONBLOCK)
-            if writer >= 0 { close(writer) }
-            _ = XCTWaiter().wait(for: [done], timeout: 5)
-        }
-        return result
-    }
-
     private func assertNoHostPath(_ catalog: [WorkflowDefinition], file: StaticString = #filePath, line: UInt = #line) {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         for entry in catalog {

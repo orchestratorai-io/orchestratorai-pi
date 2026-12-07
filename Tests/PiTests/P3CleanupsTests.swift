@@ -783,6 +783,64 @@ final class P3CleanupsTests: XCTestCase {
         }
     }
 
+    /// A folder stuffed with hidden entries is scanned only up to the record cap:
+    /// every non-dot record counts toward `maxScannedRecords`, hidden or not, so
+    /// the listing stops and reports truncation instead of scanning without bound.
+    /// A folder at or below the record cap is listed whole.
+    func testFolderPreviewBoundsTheTotalRecordsScannedIncludingHiddenEntries() async throws {
+        let fm = FileManager.default
+        let project = fm.temporaryDirectory.appendingPathComponent("pi-hiddencap-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: project) }
+        let folder = project.appendingPathComponent("Matter")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        for index in 0..<40 {
+            XCTAssertTrue(fm.createFile(atPath: folder.appendingPathComponent(".h\(index)").path, contents: nil))
+        }
+        let flagged = folder.appendingPathComponent("flagged.md")
+        XCTAssertTrue(fm.createFile(atPath: flagged.path, contents: nil))
+        XCTAssertEqual(chflags(flagged.path, UInt32(UF_HIDDEN)), 0)
+        XCTAssertTrue(fm.createFile(atPath: folder.appendingPathComponent("visible.md").path, contents: nil))
+        // 42 non-dot records in all: 40 dotfiles, one UF_HIDDEN file, one visible file.
+
+        func load(records: Int) async -> [SourcePreview] {
+            [
+                await SourcePreview.load(folder, inWorkspace: project, maxScannedRecords: records),
+                await SourcePreview.load(folder, maxScannedRecords: records),
+            ]
+        }
+        for records in [0, 1, 10, 41] {
+            for preview in await load(records: records) {
+                guard case .folder(let entries, let more, let truncated) = preview else {
+                    XCTFail("expected a folder listing, got \(preview)")
+                    continue
+                }
+                XCTAssertTrue(truncated, "record cap \(records)")
+                XCTAssertEqual(more, 0)
+                XCTAssertTrue(Set(entries).isSubset(of: ["visible.md"]), "record cap \(records)")
+            }
+        }
+        for records in [42, 43, 1000] {
+            for preview in await load(records: records) {
+                XCTAssertEqual(preview, .folder(entries: ["visible.md"], more: 0, truncated: false),
+                               "record cap \(records)")
+            }
+        }
+        // The default record cap stops a folder of only hidden entries, too.
+        for index in 40..<(SourcePreview.maxPreviewDirectoryRecords + 1) {
+            XCTAssertTrue(fm.createFile(atPath: folder.appendingPathComponent(".h\(index)").path, contents: nil))
+        }
+        for preview in [
+            await SourcePreview.load(folder, inWorkspace: project),
+            await SourcePreview.load(folder),
+        ] {
+            guard case .folder(_, _, let truncated) = preview else {
+                XCTFail("expected a folder listing, got \(preview)")
+                continue
+            }
+            XCTAssertTrue(truncated)
+        }
+    }
+
     /// The default entry cap bounds a real large folder.
     func testFolderPreviewDefaultCapBoundsALargeFolder() async throws {
         let fm = FileManager.default
