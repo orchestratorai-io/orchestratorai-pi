@@ -38,6 +38,7 @@ Two macOS facts drive the design:
 | `layout.sh` | Resize the window to a laptop size and measure every name in the nav and runs columns. |
 | `mkrows.sh` | Build the verification doc's workflow table from the store, so the record is generated from data rather than written from memory. |
 | `reviewrun.sh` | Finishes a run that already exists: resumes it if nothing is driving it, then `decideloop.sh`. |
+| `safe-path.sh` | A link to `scripts/safe-path.sh`, sourced first by every script here: it keeps only absolute `PATH` folders (no empty entry, `.`, `bin`, `..` component, CR or LF), so a `sqlite3`, `rm` or `osascript` planted in the current folder never runs. `cp` copies the file it points to. |
 
 ## Setup
 

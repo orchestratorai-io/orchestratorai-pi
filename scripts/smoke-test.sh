@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Smoke test: does Pi build, bundle, launch and come up on this Mac?
 #
 # Checks, in order:
@@ -16,7 +16,13 @@
 # Usage: ./scripts/smoke-test.sh [--skip-build] [--keep-running]
 set -euo pipefail
 
-project_dir="$(cd "$(dirname "$0")/.." && pwd)"
+# Keep only safe PATH folders before any outside program runs (see
+# scripts/safe-path.sh). The script's folder comes from $0 without `dirname`.
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
+script_dir=${script_dir:-/}
+. "$script_dir/safe-path.sh" || exit 1
+
+project_dir="$(CDPATH= cd -- "$script_dir/.." && pwd)"
 cd "$project_dir"
 
 app_dir="$project_dir/dist/Pi.app"

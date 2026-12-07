@@ -1,5 +1,11 @@
 #!/bin/bash
 # layout.sh — measure the three panes and every name in them, at a given window size.
+# Keep only safe PATH folders before any outside program runs (see
+# scripts/safe-path.sh; safe-path.sh here links to it, and `cp` copies it into
+# /tmp/pidrv with the rest). The script's folder comes from $0, not `dirname`.
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
+script_dir=${script_dir:-/}
+. "$script_dir/safe-path.sh" || exit 1
 set -u
 D=/tmp/pidrv/d
 W="${1:-1440}"; H="${2:-900}"

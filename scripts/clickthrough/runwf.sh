@@ -5,6 +5,12 @@
 # MODEL=<ollama model> types that model into the run's model box before Start
 # (e.g. when the app's default model is not installed).
 # The store is only used to decide *when* to look; every decision is a UI click.
+# Keep only safe PATH folders before any outside program runs (see
+# scripts/safe-path.sh; safe-path.sh here links to it, and `cp` copies it into
+# /tmp/pidrv with the rest). The script's folder comes from $0, not `dirname`.
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
+script_dir=${script_dir:-/}
+. "$script_dir/safe-path.sh" || exit 1
 set -u
 WF="$1"
 NOTE="${2:-Verified in the 2026-09-28 click-through.}"
@@ -15,7 +21,7 @@ TOKEN="ct-$(date +%s)-$$"
 NOTE="$NOTE [$TOKEN]"
 MAXMIN="${3:-60}"
 # The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
-REPO="${PI_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+REPO="${PI_REPO:-$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 DB=$REPO/data/orchestrator.sqlite
 D=/tmp/pidrv/d
 T=/tmp/pidrv/t

@@ -1,7 +1,13 @@
-#!/usr/bin/env bash
+#!/bin/bash
 set -euo pipefail
 
-project_dir="$(cd "$(dirname "$0")/.." && pwd)"
+# Keep only safe PATH folders before any outside program runs (see
+# scripts/safe-path.sh). The script's folder comes from $0 without `dirname`.
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
+script_dir=${script_dir:-/}
+. "$script_dir/safe-path.sh" || exit 1
+
+project_dir="$(CDPATH= cd -- "$script_dir/.." && pwd)"
 cd "$project_dir"
 
 swift build -c release
