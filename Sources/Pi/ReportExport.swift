@@ -113,41 +113,14 @@ enum ReportExport {
             return FileIdentity(device: info.st_dev, inode: info.st_ino)
         }
         if errno == ENOENT { return nil }
-        throw fileError()
+        throw DurableFile.fileError()
     }
 
     static func writeAtomically(
         _ markdown: String, to url: URL,
         synchronize: (FileHandle) throws -> Void = { try $0.synchronize() }
     ) throws {
-        let directory = open(url.deletingLastPathComponent().path, O_SEARCH | O_CLOEXEC)
-        guard directory >= 0 else { throw fileError() }
-        defer { _ = close(directory) }
-
-        let name = url.lastPathComponent
-        var existing = stat()
-        let result = fstatat(directory, name, &existing, AT_SYMLINK_NOFOLLOW)
-        if result != 0, errno != ENOENT { throw fileError() }
-        let replacesFile = result == 0 && existing.st_mode & S_IFMT == S_IFREG
-
-        let staged = ".pi-export-\(UUID().uuidString).tmp"
-        let flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
-        let file = openat(directory, staged, flags, replacesFile ? 0o600 : 0o666)
-        guard file >= 0 else { throw fileError() }
-        do {
-            let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
-            try handle.write(contentsOf: Data(markdown.utf8))
-            if replacesFile, fchmod(file, existing.st_mode & 0o777) != 0 { throw fileError() }
-            try synchronize(handle)
-            try handle.close()
-            guard renameat(directory, staged, directory, name) == 0 else { throw fileError() }
-        } catch {
-            _ = unlinkat(directory, staged, 0)
-            throw error
-        }
-    }
-
-    private static func fileError() -> POSIXError {
-        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        try DurableFile.replace(url, with: Data(markdown.utf8), newFileMode: 0o666, preservesExistingMode: true,
+                                stagingPrefix: ".pi-export-", synchronize: synchronize)
     }
 }

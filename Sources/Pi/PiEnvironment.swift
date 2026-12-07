@@ -157,8 +157,11 @@ enum PiEnvironment {
     }
 
     /// Same file and shape pi's own `/trust` command writes: `{ "<canonical dir>": true }`.
-    static func trustProject(_ projectDirectory: URL) throws {
-        let trustFile = trustFile(for: projectDirectory)
+    static func trustProject(
+        _ projectDirectory: URL, trustFile: URL? = nil,
+        synchronize: (FileHandle) throws -> Void = { try $0.synchronize() }
+    ) throws {
+        let trustFile = trustFile ?? self.trustFile(for: projectDirectory)
         var decisions: [String: Any] = [:]
         if let data = try? Data(contentsOf: trustFile),
            let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -167,6 +170,9 @@ enum PiEnvironment {
         decisions[canonical(projectDirectory)] = true
         try FileManager.default.createDirectory(at: trustFile.deletingLastPathComponent(), withIntermediateDirectories: true)
         let data = try JSONSerialization.data(withJSONObject: decisions, options: [.prettyPrinted, .sortedKeys])
-        try data.write(to: trustFile, options: .atomic)
+        // Owner-only, flushed, and published with one rename so an interrupted
+        // save leaves the previous trust decisions intact.
+        try DurableFile.replace(trustFile, with: data, newFileMode: 0o600, preservesExistingMode: false,
+                                stagingPrefix: ".trust-", synchronize: synchronize)
     }
 }
