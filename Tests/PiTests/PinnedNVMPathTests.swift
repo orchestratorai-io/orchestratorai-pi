@@ -162,10 +162,41 @@ final class PinnedNVMPathTests: XCTestCase {
         XCTAssertEqual(openDescriptorCount(), before, "no descriptor is left open")
     }
 
+    /// The names `readdir` gives for the `node` folder, in its own order.
+    private func directoryOrder() throws -> [String] {
+        let stream = try XCTUnwrap(opendir(nodeFolder.path))
+        defer { closedir(stream) }
+        var names: [String] = []
+        while let entry = readdir(stream) {
+            names.append(withUnsafeBytes(of: entry.pointee.d_name) { String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self) })
+        }
+        return names
+    }
+
     func testEntryScanIsBounded() throws {
-        for minor in 0..<8 { try makeVersion("v20.\(minor).0") }
+        let all = (0..<8).map { "v20.\($0).0" }
+        for name in all { try makeVersion(name) }
+        let order = try directoryOrder()
+        XCTAssertEqual(order.count, 10, "eight versions plus `.` and `..`")
         XCTAssertEqual(PiEnvironment.nvmNodeBinDirectories(homeDirectory: home, maxEntries: 0), [])
-        XCTAssertLessThanOrEqual(PiEnvironment.nvmNodeBinDirectories(homeDirectory: home, maxEntries: 3).count, 3)
-        XCTAssertEqual(discovered().count, 8)
+        XCTAssertEqual(PiEnvironment.nvmNodeBinDirectories(homeDirectory: home, maxEntries: -1), [])
+        for cap in 1...order.count {
+            // Exactly the versions among the first `cap` records count; every later one is skipped.
+            let expected = all.filter { order.prefix(cap).contains($0) }.reversed().map(binPath)
+            let found = PiEnvironment.nvmNodeBinDirectories(homeDirectory: home, maxEntries: cap)
+            XCTAssertEqual(found, Array(expected), "cap \(cap)")
+            XCTAssertLessThanOrEqual(found.count, cap)
+            if cap < order.count { XCTAssertLessThan(found.count, all.count, "cap \(cap) skips a later version") }
+        }
+        XCTAssertEqual(discovered(), all.reversed().map(binPath))
+    }
+
+    func testHomeWithColonAddsNothing() throws {
+        home = root.appendingPathComponent("ho:me", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        try makeVersion("v22.12.0")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nodeFolder.appendingPathComponent("v22.12.0/bin").path))
+        XCTAssertEqual(discovered(), [])
+        XCTAssertEqual(pathEntries(), ["/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"])
     }
 }

@@ -213,16 +213,35 @@ enum PiEnvironment {
         // link: a link swapped in after that check cannot put a folder outside
         // the workspace ahead of the system PATH.
         let piDir = URL(fileURLWithPath: piExecutable).deletingLastPathComponent().path
-        let existing = (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init)
-        var entries = [piDir] + existing + ["/opt/homebrew/bin", "/usr/local/bin"]
-        entries += nvmNodeBinDirectories(homeDirectory: homeDirectory)
-        var seen = Set<String>()
-        env["PATH"] = entries.filter { seen.insert($0).inserted }.joined(separator: ":")
+        let existing = (env["PATH"] ?? "/usr/bin:/bin")
+            .split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        let entries = [piDir] + existing + ["/opt/homebrew/bin", "/usr/local/bin"]
+            + nvmNodeBinDirectories(homeDirectory: homeDirectory)
+        env["PATH"] = safePathEntries(entries).joined(separator: ":")
         // Tells the extension (and the delegated agents, which inherit it) that this app is
         // watching, so an attorney gate waits for a decision here. A terminal Pi lacks it and
         // skips the gate instead of waiting 12 hours for a console nobody has open.
         env[consoleEnvironmentKey] = "1"
         return env
+    }
+
+    /// `entries` with every unsafe one dropped and repeats removed, first one kept.
+    ///
+    /// An empty entry or one not starting with `/` (`.`, `bin`, `./bin`) is looked
+    /// up from the child's working directory, which is the workspace, so a program
+    /// planted there could shadow `node` or `git`. A `..` component, a `:` (which
+    /// would split into more entries), or a NUL, CR or LF is dropped as well.
+    static func safePathEntries(_ entries: [String]) -> [String] {
+        var seen = Set<String>()
+        return entries.filter { isSafePathEntry($0) && seen.insert($0).inserted }
+    }
+
+    /// Checked byte by byte: Swift reads `"\r\n"` as one character, so a
+    /// character test for `"\r"` or `"\n"` alone would miss that pair.
+    static func isSafePathEntry(_ entry: String) -> Bool {
+        entry.hasPrefix("/")
+            && !entry.utf8.contains(where: { [0x3A, 0x00, 0x0D, 0x0A].contains($0) })
+            && !entry.split(separator: "/", omittingEmptySubsequences: true).contains("..")
     }
 
     /// Most nvm version folders looked at; a larger `node` folder is read only this far.
