@@ -614,6 +614,100 @@ test("an analysis that misstates a spelled survival period is held to the verifi
   assert.equal(kept.analysis, "General representations survive for twelve months after Closing.");
 });
 
+test("a scale word after digits is part of the amount", () => {
+  assert.equal(unsupportedNumbers("The cap is $5 billion.", "The cap is $5 million."), true);
+  assert.equal(unsupportedNumbers("The cap is $5 million.", "The cap is $5 billion."), true);
+  assert.equal(unsupportedNumbers("Fees of $250 thousand are due.", "Fees of $250 are due."), true);
+  assert.equal(unsupportedNumbers("The cap is $3 million.", "The cap is $3 bn."), true);
+  assert.equal(unsupportedNumbers("The cap is $1.5 million.", "The cap is $1,500,000."), false);
+  assert.equal(unsupportedNumbers("The cap is $2.3 billion.", "A cap of $2,300,000,000 applies."), false);
+  assert.equal(unsupportedNumbers("The cap is $5 million.", "The cap is $5 million."), false);
+  assert.equal(unsupportedNumbers("The cap is $5 million.", "The cap is five (5) million dollars."), false);
+  assert.equal(unsupportedNumbers("The cap is $5 billion.", "The cap is five (5) million dollars."), true);
+  // A scale word on the next line is not part of the amount, and a scaled amount keeps no later unit.
+  assert.deepEqual(readQuantities("Item 5\nMillion-dollar caps").quantities.map(({ scale }) => scale), [undefined]);
+  assert.deepEqual(readQuantities("$5 million and 5 thousand days").quantities.map(({ unit }) => unit), [undefined, "day"]);
+});
+
+test("a scale word after a range applies to both bounds", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  // An unscaled left bound shares the scale and the unit after the range.
+  assert.deepEqual(read("5 to 10 thousand days"), [[5, 3, "day"], [10, 3, "day"]]);
+  assert.equal(unsupportedNumbers("Notice within 5 days.", "Notice within 5 to 10 thousand days."), true);
+  assert.equal(termMismatch("Notice within 5 days.", "Notice within 5 to 10 thousand days."), "missing");
+  assert.equal(unsupportedNumbers("Notice within 5,000 days.", "Notice within 5 to 10 thousand days."), false);
+  assert.equal(termMismatch("Notice within 5,000 days.", "Notice within 5 to 10 thousand days."), undefined);
+  assert.equal(unsupportedNumbers("Cure within 5 business days.", "Cure within 5 or 10 thousand business days."), true);
+  assert.equal(termMismatch("Cure within 5 business days.", "Cure within 5 or 10 thousand business days."), "missing");
+  assert.equal(unsupportedNumbers("Cure within 5,000 business days.", "Cure within 5 or 10 thousand business days."), false);
+  assert.deepEqual(read("$5 to $10 million"), [[5, 6, undefined], [10, 6, undefined]]);
+  assert.equal(unsupportedNumbers("The cap is $5.", "The cap is $5 to $10 million."), true);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5 to $10 million."), false);
+  // Two scaled bounds share the unit after them, unless the left bound is an amount of money.
+  assert.deepEqual(read("5 thousand to 10 thousand days"), [[5, 3, "day"], [10, 3, "day"]]);
+  assert.equal(termMismatch("Notice within 5,000 days.", "Notice within 5 thousand to 10 thousand days."), undefined);
+  assert.deepEqual(read("$5 million to 10 thousand days"), [[5, 6, undefined], [10, 3, "day"]]);
+  assert.equal(termMismatch("Within 5,000,000 days.", "$5 million to 10 thousand days."), "missing");
+  // A range of a reference and an amount is not a scaled range.
+  assert.deepEqual(read("Section 5 and 10 million"), [[5, undefined, undefined], [10, 6, undefined]]);
+});
+
+test("a reference before a range takes neither the scale nor the unit after it", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  assert.deepEqual(read("Section 5 to 10 thousand days"), [[5, undefined, undefined], [10, 3, "day"]]);
+  for (const [quote, short, long] of [
+    ["Section 5 to 10 thousand days", "5 days", "10,000 days"],
+    ["Clause 4 or 10 thousand business days", "4 business days", "10,000 business days"],
+    ["s. 5 to 10 thousand days", "5 days", "10,000 days"],
+    ["§ 5 to 10 thousand days", "5 days", "10,000 days"],
+  ]) {
+    assert.equal(unsupportedNumbers(`Notice within ${short}.`, `${quote}.`), true, quote);
+    assert.equal(termMismatch(`Notice within ${short}.`, `${quote}.`), "missing", quote);
+    assert.equal(unsupportedNumbers(`Notice within ${long}.`, `${quote}.`), false, quote);
+    assert.equal(termMismatch(`Notice within ${long}.`, `${quote}.`), undefined, quote);
+  }
+});
+
+test("a parenthetical gloss restates a scaled amount once both sides are scaled", () => {
+  assert.equal(readQuantities("5 thousand days (5,000 days)").contradictions, 0);
+  assert.equal(unsupportedNumbers("Notice within 5,000 days.", "Notice within 5 thousand days (5,000 days)."), false);
+  assert.equal(termMismatch("Notice within 5,000 days.", "Notice within 5 thousand days (5,000 days)."), undefined);
+  assert.equal(readQuantities("5 thousand days (50 days)").contradictions, 1);
+  assert.equal(termMismatch("Notice within 5,000 days.", "Notice within 5 thousand days (50 days)."), "quote");
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5 million ($5,000,000)."), false);
+  assert.equal(termMismatch("The cap is $5,000,000.", "The cap is $5 million ($5,000,000)."), undefined);
+});
+
+test("plural scale words scale the digits before them", () => {
+  assert.deepEqual(readQuantities("$5 millions").quantities.map(({ scale }) => scale), [6]);
+  assert.equal(unsupportedNumbers("The cap is $5.", "The cap is $5 millions."), true);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5 millions."), false);
+  assert.equal(unsupportedNumbers("Fees of $2,000.", "Fees of 2 thousands."), false);
+  assert.equal(unsupportedNumbers("$3,000,000,000 and $4,000,000,000,000.", "3 billions and 4 trillions."), false);
+  // Words that only begin with a scale word are not scale words.
+  assert.deepEqual(readQuantities("5 millionth 5 bnb 5 thousandths").quantities.map(({ scale }) => scale),
+    [undefined, undefined, undefined]);
+});
+
+test("an analysis that misstates the scale of a quoted amount is held to the verified quote", () => {
+  const quote = "The aggregate liability of Seller shall not exceed $5 million.";
+  const source = { document: "spa.md", state: "searched" as const, text: `# Purchase agreement\n\n## Section 9.4 · Cap\n${quote}\n` };
+  const { questions } = prepareSearch(["Liability cap"], [source]);
+  const answer = {
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: quote }],
+    analysis: "Seller liability is capped at $5 billion.",
+    suggested_action: "Confirm the cap is adequate.", severity: "HIGH",
+  };
+  const [held] = groundFindings(questions, { answers: [answer] }, [source]);
+  assert.equal(held.status, "partial");
+  assert.equal(held.severity, "INFO");
+  assert.doesNotMatch(held.analysis, /billion/);
+
+  const [kept] = groundFindings(questions, { answers: [{ ...answer, analysis: "Seller liability is capped at $5 million." }] }, [source]);
+  assert.equal(kept.status, "found");
+  assert.equal(kept.severity, "HIGH");
+});
+
 test("gate follow-up source headings keep hidden comments out of citation locations", async (t) => {
   const hidden = "<!-- hidden citation note -->";
   const escapedAndCode = "\\*Assignment\\* `API_SCOPE`";

@@ -12,6 +12,18 @@ const NUMBER_WORDS: Record<string, number> = Object.fromEntries([
 const UNITS: Record<string, string> = Object.fromEntries(
   ["day", "week", "month", "year", "quarter", "hour"].flatMap((unit) => [[unit, unit], [unit + "s", unit]]),
 );
+/**
+ * Scale words that multiply the digits before them: "$5 million" is five
+ * million, not five, so it cannot pass against "$5 billion". "$5 millions"
+ * is five million too. Only whole words count ("millionth" and "bnb" do
+ * not), and ambiguous abbreviations ("5m", "5k") are left as written.
+ */
+const SCALES: Record<string, number> = Object.fromEntries([
+  ...Object.entries({ thousand: 3, million: 6, billion: 9, trillion: 12 }).flatMap(([w, s]) => [[w, s], [w + "s", s]]),
+  ["bn", 9],
+]);
+/** Marks that make the number after them an amount of money, which takes no period after a range. */
+const CURRENCIES = new Set(["$", "€", "£", "¥"]);
 const RANGE_WORDS = new Set(["to", "through", "or", "and"]);
 /** Words that make the number after them a reference ("Clause 4(1)"), not a quantity restated. */
 const REFERENCE_WORDS = new Set(["section", "clause", "article", "paragraph", "schedule", "exhibit", "item", "rule"]
@@ -32,6 +44,8 @@ const exact = (value: number, unit: string) => {
   const [base, factor] = EXACT[unit] ?? [unit, 1];
   return { base, amount: Math.round(value * factor * 1e9) / 1e9 };
 };
+/** Digits times the power of ten their scale word names, shifted in decimal so "2.3 billion" is exact. */
+const times = (value: number, scale?: number) => scale ? Number(`${value}e${scale}`) : value;
 const key = (value: number, unit: string) => { const { base, amount } = exact(value, unit); return `${amount} ${base}`; };
 
 /** The value of a spelled cardinal such as "one hundred and eighty"; NaN when the words do not form one number. */
@@ -77,9 +91,11 @@ type Value = {
   values: number[]; spelled: boolean; unit?: string; malformed: boolean; contradiction: boolean; end: number;
   /** The digits restating a unitless spelled number, as in "five (5) million dollars". */
   numeral?: number;
+  /** The power of ten a scale word after the digits multiplies them by ("5 million" is 6). */
+  scale?: number;
 };
 /** A quantity read from text; `unit` is normalized ("month", "business day", "percent") when one is attached. */
-export type Quantity = { value: number; unit?: string; spelled: boolean; malformed?: boolean };
+export type Quantity = { value: number; unit?: string; spelled: boolean; malformed?: boolean; scale?: number };
 export type NumberReading = { quantities: Quantity[]; contradictions: number };
 
 function numberTokens(text: string): NumberToken[] {
@@ -126,6 +142,12 @@ export function readQuantities(text: string): NumberReading {
   // "Section 4", "s. 4", "§ 4": the number at `i` is a reference.
   const reference = (i: number) => REFERENCE_WORDS.has(word(i - 1) ?? "") || mark(i - 1) === "§" ||
     mark(i - 1) === "." && word(i - 2) === "s";
+
+  // A scale word ("million") on the same line, right after the token before it.
+  const scaleAt = (i: number) => {
+    const w = word(i);
+    return w !== undefined && w in SCALES && /^[^\S\n]*$/.test(between(i - 1, i)) ? SCALES[w] : undefined;
+  };
 
   const unitAt = (i: number): { unit: string; end: number } | undefined => {
     let j = mark(i) === "-" ? i + 1 : i;
@@ -193,6 +215,11 @@ export function readQuantities(text: string): NumberReading {
         result.contradiction = numeral.num !== t.num;
         result.end = i + 4;
       }
+      const scale = scaleAt(result.end);
+      if (!nested && !result.unit && scale !== undefined) {
+        result.scale = scale;
+        result.end++;
+      }
       return result;
     }
     const words = run(i);
@@ -229,6 +256,9 @@ export function readQuantities(text: string): NumberReading {
         result.contradiction = result.values.length !== 1 || result.values[0] !== inner.num;
         result.numeral = inner.num;
         result.end = close + 1;
+        // "five (5) million dollars": the scale after the numeral applies to it.
+        const scale = scaleAt(result.end);
+        if (scale !== undefined) { result.scale = scale; result.end++; }
       }
     }
     return result;
@@ -242,8 +272,27 @@ export function readQuantities(text: string): NumberReading {
     const parts = [first];
     let end = first.end;
     const connector = word(end) ?? mark(end);
-    const second = connector && (RANGE_WORDS.has(connector) || connector === "-") ? value(end + 1) : undefined;
+    // "$5 to $10 million": the right bound may repeat the currency.
+    const secondAt = CURRENCIES.has(mark(end + 1) ?? "") ? end + 2 : end + 1;
+    const second = connector && (RANGE_WORDS.has(connector) || connector === "-") ? value(secondAt) : undefined;
     if (second) parts.push(second), end = second.end;
+    // "5 to 10 thousand days", "$5 to $10 million": the scale after the range
+    // applies to an unscaled left bound in digits, which then shares the unit
+    // after the range too, so the left bound is 5,000 days, never 5 days.
+    // "5 thousand to 10 thousand days" shares the unit as well, but "$5
+    // million to 10 thousand days" does not: an amount of money is not a
+    // period. "Section 5 and 10 million" stays a reference and an amount.
+    let shared = false;
+    if (second) {
+      const money = CURRENCIES.has(mark(i - 1) ?? "") || CURRENCIES.has(mark(secondAt - 1) ?? "");
+      if (second.scale !== undefined && first.scale === undefined && !first.unit && !first.spelled &&
+          !reference(i)) {
+        first.scale = second.scale;
+        shared = !money;
+      } else if (first.scale !== undefined && second.scale !== undefined) {
+        shared = !money;
+      }
+    }
 
     const after = parts.at(-1)!.unit ? undefined : unitAt(end);
     const unit = after?.unit ?? parts.at(-1)!.unit;
@@ -265,29 +314,41 @@ export function readQuantities(text: string): NumberReading {
       // year (12 months)", "14 days (2 weeks)") is a restatement and must
       // agree once converted; "12 months (2 years)" is a contradiction.
       // Words glossed in digits of a unit that does not convert ("eighteen
-      // days (18 months)") still contradict.
+      // days (18 months)") still contradict. Both sides compare once scaled:
+      // "5 thousand days (5,000 days)" agrees, "5 thousand days (50 days)" does not.
       const converts = Boolean(other && exact(1, other).base === exact(1, unit).base);
       const mixed = restated.spelled !== first.spelled;
       const restates = !other ? mixed
         : converts ? mixed || !between(end - 1, end + 1).includes("\n") : mixed && dimension(other) === dimension(unit);
       if (mark(close) === ")" && restates) {
         if (restated.malformed || restated.values.length !== 1 || (other && !converts) ||
-            key(restated.values[0], other ?? unit) !== key(first.values[0], unit)) contradictions++;
+            key(times(restated.values[0], restated.scale), other ?? unit) !==
+              key(times(first.values[0], first.scale), unit)) contradictions++;
         end = close + 1;
       }
     }
 
     for (const part of parts) {
       if (part.contradiction) contradictions++;
-      const partUnit = part.unit ?? unit;
+      // "$5 million and 5 thousand days": an amount already scaled does not take the unit after the range.
+      // "Section 5 to 10 thousand days": a reference is not a period, so the
+      // left bound takes neither the scale nor the unit after the range.
+      const cited = part === first && parts.length > 1 && !part.unit && reference(i);
+      const partUnit = part.unit ??
+        (cited || part.scale !== undefined && part !== parts.at(-1) && !shared ? undefined : unit);
       // Spelled words without a unit are ordinary prose, not a number, but
       // the digits restating them still count: "five (5) million dollars" is 5.
       if (part.spelled && !partUnit) {
-        if (part.numeral !== undefined) quantities.push({ value: part.numeral, spelled: false });
+        if (part.numeral !== undefined) {
+          quantities.push({ value: part.numeral, spelled: false, ...(part.scale !== undefined && { scale: part.scale }) });
+        }
         continue;
       }
       for (const number of part.values) {
-        quantities.push({ value: number, unit: partUnit, spelled: part.spelled, ...(part.malformed && { malformed: true }) });
+        quantities.push({
+          value: number, unit: partUnit, spelled: part.spelled,
+          ...(part.malformed && { malformed: true }), ...(part.scale !== undefined && { scale: part.scale }),
+        });
       }
     }
     i = Math.max(end, i + 1);
@@ -341,6 +402,9 @@ export function termMismatch(claim: string, evidence: string): TermMismatch | un
   return mismatch(claim, evidence, false);
 }
 
+/** The amount a quantity states once its scale word applies, shifted in decimal so "2.3 billion" is exact. */
+const scaled = ({ value, scale }: Quantity) => times(value, scale);
+
 const inconsistent = ({ contradictions, quantities }: NumberReading) =>
   contradictions > 0 || quantities.some(({ malformed }) => malformed);
 
@@ -353,9 +417,10 @@ function mismatch(claim: string, evidence: string, bare: boolean): TermMismatch 
   const quoted = readQuantities(evidence);
   if (inconsistent(quoted)) return "quote";
   if (inconsistent(stated)) return "claim";
-  // Periods compare once converted, so "one year" is supported by "twelve (12) months".
-  const withUnit = new Set(quoted.quantities.filter(({ unit }) => unit).map(({ value, unit }) => key(value, unit!)));
-  const anywhere = new Set(quoted.quantities.map(({ value }) => value));
-  return stated.quantities.some(({ value, unit }) => unit ? !withUnit.has(key(value, unit)) : bare && !anywhere.has(value))
+  // Periods compare once converted, so "one year" is supported by "twelve (12) months",
+  // and amounts once scaled, so "$1.5 million" is "$1,500,000" and never "$1.5 billion".
+  const withUnit = new Set(quoted.quantities.filter(({ unit }) => unit).map(q => key(scaled(q), q.unit!)));
+  const anywhere = new Set(quoted.quantities.map(scaled));
+  return stated.quantities.some(q => q.unit ? !withUnit.has(key(scaled(q), q.unit)) : bare && !anywhere.has(scaled(q)))
     ? "missing" : undefined;
 }
