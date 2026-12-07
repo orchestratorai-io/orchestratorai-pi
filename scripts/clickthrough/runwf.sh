@@ -7,10 +7,12 @@
 # The store is only used to decide *when* to look; every decision is a UI click.
 # Keep only safe PATH folders before any outside program runs (see
 # scripts/safe-path.sh; safe-path.sh here links to it, and `cp` copies it into
-# /tmp/pidrv with the rest). The script's folder comes from $0, not `dirname`.
+# the pidrv folder with the rest). The script's folder comes from $0, not `dirname`.
 case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
 script_dir=${script_dir:-/}
 . "$script_dir/safe-path.sh" || exit 1
+# Owner-only harness folder (umask 077, mode 700, ours, no symlink); see pidrv-dir.sh.
+. "$script_dir/pidrv-dir.sh" || exit 1
 set -u
 WF="$1"
 NOTE="${2:-Verified in the 2026-09-28 click-through.}"
@@ -23,14 +25,15 @@ MAXMIN="${3:-60}"
 # The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
 REPO="${PI_REPO:-$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 DB=$REPO/data/orchestrator.sqlite
-D=/tmp/pidrv/d
-T=/tmp/pidrv/t
-LOG=/tmp/pidrv/wf-$WF.log
+D="$PIDRV_DIR/d"
+T="$PIDRV_DIR/t"
+LOG="$PIDRV_DIR/wf-$WF.log"
 
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
 q()   { sqlite3 "$DB" "$1" 2>/dev/null; }
 
-. /tmp/pidrv/decideloop.sh
+pidrv_file_ok "$PIDRV_DIR/decideloop.sh" || exit 1
+. "$PIDRV_DIR/decideloop.sh"
 
 : > "$LOG"
 say "=== $WF ==="

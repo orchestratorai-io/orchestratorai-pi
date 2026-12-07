@@ -3,13 +3,15 @@
 # controls screens.sh could not reach. Run against the final build.
 # Keep only safe PATH folders before any outside program runs (see
 # scripts/safe-path.sh; safe-path.sh here links to it, and `cp` copies it into
-# /tmp/pidrv with the rest). The script's folder comes from $0, not `dirname`.
+# the pidrv folder with the rest). The script's folder comes from $0, not `dirname`.
 case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
 script_dir=${script_dir:-/}
 . "$script_dir/safe-path.sh" || exit 1
+# Owner-only harness folder (umask 077, mode 700, ours, no symlink); see pidrv-dir.sh.
+. "$script_dir/pidrv-dir.sh" || exit 1
 set -u
-D=/tmp/pidrv/d
-T=/tmp/pidrv/t
+D="$PIDRV_DIR/d"
+T="$PIDRV_DIR/t"
 say(){ echo "[$(date +%H:%M:%S)] $*"; }
 chk(){ local v; v=$($D exists "$2"); say "$( [ "$v" = YES ] && echo PASS || echo FAIL ) $1 ($2 = $v)"; }
 
@@ -75,7 +77,7 @@ DEL=$($D ids | grep -oE '^runs\.row\.[^	]+\.delete' | head -1)
 if [ -n "$DEL" ]; then
   $D press "$DEL" >/dev/null; sleep 2
   say "confirmation sheet text: $($D text | grep -iE 'delete|cancel' | head -3 | tr '\n' ' / ')"
-  $D clicktitle AXButton Cancel >/dev/null 2>&1 || /tmp/pidrv/k esc >/dev/null
+  $D clicktitle AXButton Cancel >/dev/null 2>&1 || "$PIDRV_DIR/k" esc >/dev/null
   sleep 1
   say "PASS delete confirmation appears and cancels"
 else

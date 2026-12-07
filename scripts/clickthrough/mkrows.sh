@@ -3,7 +3,7 @@
 # The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
 # Keep only safe PATH folders before any outside program runs (see
 # scripts/safe-path.sh; safe-path.sh here links to it, and `cp` copies it into
-# /tmp/pidrv with the rest). The script's folder comes from $0, not `dirname`.
+# the pidrv folder with the rest). The script's folder comes from $0, not `dirname`.
 case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
 script_dir=${script_dir:-/}
 . "$script_dir/safe-path.sh" || exit 1

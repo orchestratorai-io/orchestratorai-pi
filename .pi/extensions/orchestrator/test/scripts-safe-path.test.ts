@@ -149,9 +149,10 @@ test("every shell script under scripts/ sources safe-path.sh before any other co
   for (const name of ["build-app.sh", "smoke-test.sh", "clickthrough/runwf.sh", "clickthrough/mkrows.sh", "clickthrough/worker.sh", "clickthrough/r"]) {
     assert.ok(rel.includes(name), `${name} should be found`);
   }
-  // Sourced, not run: the helper itself, and decideloop.sh, which runwf.sh and
-  // reviewrun.sh source after they have filtered PATH.
-  const sourcedOnly = new Set(["safe-path.sh", "clickthrough/decideloop.sh"]);
+  // Sourced, not run: the helper itself, decideloop.sh, which runwf.sh and
+  // reviewrun.sh source after they have filtered PATH, and pidrv-dir.sh, which
+  // the clickthrough scripts source right after safe-path.sh.
+  const sourcedOnly = new Set(["safe-path.sh", "clickthrough/decideloop.sh", "clickthrough/pidrv-dir.sh"]);
   for (const [i, file] of scripts.entries()) {
     if (sourcedOnly.has(rel[i])) continue;
     const lines = fs.readFileSync(file, "utf8").split("\n");
@@ -230,7 +231,7 @@ test("build-app.sh still works run by bare name from scripts/, through bash, and
 // would be the interpreter. Every script that is run names its shell by
 // absolute path.
 test("every run script under scripts/ names its shell by absolute path, not through env", () => {
-  const sourcedOnly = new Set(["safe-path.sh"]);
+  const sourcedOnly = new Set(["safe-path.sh", "clickthrough/pidrv-dir.sh"]);
   for (const file of shellScripts()) {
     const rel = path.relative(SCRIPTS, file);
     if (sourcedOnly.has(rel)) continue;
