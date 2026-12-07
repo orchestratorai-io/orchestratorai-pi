@@ -248,10 +248,15 @@ struct RunSnapshot: Sendable {
 final class RunStore: @unchecked Sendable {
     private var db: OpaquePointer?
     let path: String
+    /// The project folder whose `data` folder holds this journal. The store watcher
+    /// reopens the journal through it, never through `path`, which follows links.
+    let projectDirectory: URL
+    static let databaseName = "orchestrator.sqlite"
 
     init?(projectDirectory: URL, busyTimeoutMilliseconds: Int32 = 5_000) {
-        let url = projectDirectory.appendingPathComponent("data/orchestrator.sqlite")
+        let url = projectDirectory.appendingPathComponent("data").appendingPathComponent(Self.databaseName)
         path = url.path
+        self.projectDirectory = projectDirectory
         // The journal lives in the project's own `data` folder: a link there could put
         // it, and every later write, anywhere on the disk. SQLite would also open a pipe
         // at the database or a sidecar and then wait on it for a writer, holding the
@@ -293,7 +298,8 @@ final class RunStore: @unchecked Sendable {
     /// Opens `<project>/data`, making it if it is missing, and returns its descriptor
     /// (the caller closes it), or nil unless it is a real folder. The project folder is
     /// opened by path, so links above it (such as /var on macOS) still work; `data` is
-    /// made with `mkdirat` and opened with `O_NOFOLLOW` inside that descriptor, so a
+    /// opened with `O_NOFOLLOW` inside that descriptor, and made with `mkdirat` only
+    /// when it is missing, so a
     /// link, file or pipe put there, even at the same moment, fails closed instead of
     /// moving the store elsewhere.
     static func openDataDirectory(in projectDirectory: URL) -> Int32? {
@@ -308,9 +314,17 @@ final class RunStore: @unchecked Sendable {
             guard project >= 0 else { return nil }
         }
         defer { _ = close(project) }
-        guard DurableFile.retryingInterrupts({ mkdirat(project, "data", 0o755) }) == 0 || errno == EEXIST else { return nil }
-        let data = DurableFile.retryingInterrupts { openat(project, "data", folderFlags | O_NOFOLLOW) }
-        guard data >= 0 else { return nil }
+        // Open an existing `data` first: a project folder the user can read but not
+        // write still opens its journal. Only a missing `data` is made; another
+        // process making it at the same moment is fine, and it is opened again.
+        var data = DurableFile.retryingInterrupts { openat(project, "data", folderFlags | O_NOFOLLOW) }
+        if data < 0 {
+            guard errno == ENOENT,
+                  DurableFile.retryingInterrupts({ mkdirat(project, "data", 0o755) }) == 0 || errno == EEXIST
+            else { return nil }
+            data = DurableFile.retryingInterrupts { openat(project, "data", folderFlags | O_NOFOLLOW) }
+            guard data >= 0 else { return nil }
+        }
         var info = stat()
         guard DurableFile.retryingInterrupts({ fstat(data, &info) }) == 0, info.st_mode & S_IFMT == S_IFDIR else {
             _ = close(data)

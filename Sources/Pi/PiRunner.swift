@@ -267,9 +267,9 @@ final class PiRunner: ObservableObject {
     private func schedulePolling() {
         stopWatching()
         guard let store else { return }
-        for path in [store.path, store.path + "-wal"] {
+        for name in Self.watchedJournalFiles {
             // The -wal file may not exist until the first write; the fallback timer re-arms us.
-            guard let fd = Self.openWatchedFile(path) else { continue }
+            guard let fd = Self.openWatchedFile(inProject: store.projectDirectory, named: name) else { continue }
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename], queue: .main)
             source.setEventHandler { [weak self] in
                 guard let self else { return }
@@ -289,23 +289,40 @@ final class PiRunner: ObservableObject {
                 guard let self else { return }
                 self.refresh()
                 // Re-arm if the -wal appeared after we started (first write of a fresh store).
-                if self.storeWatchers.count < 2, let store = self.store, FileManager.default.fileExists(atPath: store.path + "-wal") {
+                // The probe is the same pinned, nonblocking open: a link at `data` or at
+                // the -wal is never followed, and a pipe there never stalls the main actor.
+                if self.storeWatchers.count < 2, let store = self.store,
+                   let probe = Self.openWatchedFile(inProject: store.projectDirectory, named: RunStore.databaseName + "-wal") {
+                    _ = close(probe)
                     self.schedulePolling()
                 }
             }
         }
     }
 
-    /// Opens the journal or its -wal for change notification only. Runs on the
-    /// main actor: a FIFO planted at either path must not block the open waiting
-    /// for a writer, so the open is nonblocking and only a regular file is watched.
-    nonisolated static func openWatchedFile(_ path: String) -> Int32? {
-        var fd: Int32
-        repeat { fd = open(path, O_EVTONLY | O_NONBLOCK | O_CLOEXEC) } while fd < 0 && errno == EINTR
+    nonisolated static let watchedJournalFiles = [RunStore.databaseName, RunStore.databaseName + "-wal"]
+
+    /// Opens `<project>/data/<name>` (the journal or its -wal) for change notification
+    /// only, and returns the descriptor (the caller closes it) or nil. The project folder
+    /// is opened by path, so links above it (such as /var on macOS) still work; `data`
+    /// and the file are opened inside it with `O_NOFOLLOW`, so a link at either is never
+    /// followed out of the project. Runs on the main actor: a pipe planted at any step
+    /// must not block the open waiting for a writer, so every open is nonblocking and
+    /// only a regular file is watched.
+    nonisolated static func openWatchedFile(inProject projectDirectory: URL, named name: String) -> Int32? {
+        guard DurableFile.Entry.isValidName(name) else { return nil }
+        let folderFlags = O_SEARCH | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC
+        let project = DurableFile.retryingInterrupts { open(projectDirectory.path, folderFlags) }
+        guard project >= 0 else { return nil }
+        defer { _ = close(project) }
+        let data = DurableFile.retryingInterrupts { openat(project, "data", folderFlags | O_NOFOLLOW) }
+        guard data >= 0 else { return nil }
+        defer { _ = close(data) }
+        let fd = DurableFile.retryingInterrupts { openat(data, name, O_EVTONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC) }
         guard fd >= 0 else { return nil }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
-            close(fd)
+        guard DurableFile.retryingInterrupts({ fstat(fd, &info) }) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            _ = close(fd)
             return nil
         }
         return fd
