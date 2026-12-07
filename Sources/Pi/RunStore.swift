@@ -252,10 +252,15 @@ final class RunStore: @unchecked Sendable {
     init?(projectDirectory: URL, busyTimeoutMilliseconds: Int32 = 5_000) {
         let url = projectDirectory.appendingPathComponent("data/orchestrator.sqlite")
         path = url.path
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // The journal lives in the project's own `data` folder: a link there could put
+        // it, and every later write, anywhere on the disk.
+        guard Self.makeDataDirectory(in: projectDirectory) else { return nil }
         // SQLite would open a pipe at any of these and then wait on it for a writer,
         // holding the store-open queue for good. Checked with lstat/stat, which never block.
         guard Self.journalFilesAreRegular(path) else { return nil }
+        // The checks above can be raced: SQLite opens by path afterwards. Its own opens
+        // refuse a pipe or device that appeared in between, without waiting on it.
+        guard Self.installOpenGuard() else { return nil }
         guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             // SQLite can return a connection even when the open fails.
             if let db { sqlite3_close(db) }
@@ -272,6 +277,89 @@ final class RunStore: @unchecked Sendable {
             db = nil
             return nil
         }
+    }
+
+    /// Makes `<project>/data` if it is missing and accepts it only as a real folder:
+    /// a link (even to a folder), a file, a pipe or a dangling link fails closed.
+    /// `mkdir` never follows a link at its last component, so a link put there at
+    /// the same moment makes it fail instead of creating a folder elsewhere.
+    static func makeDataDirectory(in projectDirectory: URL) -> Bool {
+        let data = projectDirectory.appendingPathComponent("data", isDirectory: true).path
+        var info = stat()
+        if lstat(data, &info) != 0 {
+            guard errno == ENOENT else { return false }
+            // The project folder itself is the one the user picked; only `data` is ours.
+            if lstat(projectDirectory.path, &info) != 0 {
+                guard errno == ENOENT,
+                      (try? FileManager.default.createDirectory(at: projectDirectory, withIntermediateDirectories: true)) != nil
+                else { return false }
+            }
+            guard mkdir(data, 0o755) == 0 || errno == EEXIST, lstat(data, &info) == 0 else { return false }
+        }
+        return info.st_mode & S_IFMT == S_IFDIR
+    }
+
+    private typealias OpenCall = @convention(c) (UnsafePointer<CChar>?, Int32, Int32) -> Int32
+    private typealias CloseCall = @convention(c) (Int32) -> Int32
+
+    /// SQLite's own `open` and `close` from the `unix` VFS's system-call table, read
+    /// before the guard replaces `open`. macOS's SQLite opens guarded descriptors and
+    /// closes them through its own `close`, so a plain `open(2)` in their place breaks
+    /// every later write: the guard wraps SQLite's calls rather than the system's.
+    private static let sqliteCalls: (open: OpenCall, close: CloseCall)? = {
+        // The system-call table is part of the VFS from version 3: an older struct ends
+        // before these fields, so they are read only once the version says they exist.
+        guard let unix = sqlite3_vfs_find("unix"), unix.pointee.iVersion >= 3,
+              let get = unix.pointee.xGetSystemCall,
+              let open = get(unix, "open"), let close = get(unix, "close") else { return nil }
+        return (unsafeBitCast(open, to: OpenCall.self), unsafeBitCast(close, to: CloseCall.self))
+    }()
+
+    /// Routes the `unix` VFS's file opens through `guardedOpen`, once per process.
+    /// SQLite looks the call up in its system-call table on every open, so this
+    /// covers the database, its sidecars, and a pipe swapped in after the checks.
+    private static let openGuardInstalled: Bool = {
+        guard sqliteCalls != nil, let unix = sqlite3_vfs_find("unix"), unix.pointee.iVersion >= 3,
+              let setSystemCall = unix.pointee.xSetSystemCall else { return false }
+        let guarded: OpenCall = { path, flags, mode in RunStore.guardedOpen(path, flags: flags, mode: mode) }
+        return setSystemCall(unix, "open", unsafeBitCast(guarded, to: sqlite3_syscall_ptr.self)) == SQLITE_OK
+    }()
+
+    static func installOpenGuard() -> Bool { openGuardInstalled }
+
+    /// SQLite's `open`, except that it never waits on a pipe or device: it opens
+    /// without blocking, keeps only a regular file or folder (plus, by exact path, the
+    /// random-number device SQLite seeds from and the /dev/null its `robust_open` uses
+    /// to fill descriptors 0-2 when an app starts with them closed), and fails anything
+    /// else, other devices and every pipe, with EFTYPE. The hook is
+    /// process-wide, but the regular files and folders SQLite normally opens see no change.
+    static func guardedOpen(_ path: UnsafePointer<CChar>?, flags: Int32, mode: Int32) -> Int32 {
+        guard let path, let calls = sqliteCalls else {
+            errno = EFAULT
+            return -1
+        }
+        let fd = calls.open(path, flags | O_NONBLOCK | O_CLOEXEC, mode)
+        guard fd >= 0 else { return fd }
+        var info = stat()
+        let kind = fstat(fd, &info) == 0 ? info.st_mode & S_IFMT : 0
+        let allowed = kind == S_IFREG || kind == S_IFDIR
+            || (kind == S_IFCHR && (strcmp(path, "/dev/urandom") == 0 || strcmp(path, "/dev/null") == 0))
+        if allowed, flags & O_NONBLOCK == 0 {
+            let status = fcntl(fd, F_GETFL)
+            if status >= 0, fcntl(fd, F_SETFL, status & ~O_NONBLOCK) == 0 { return fd }
+        } else if allowed {
+            return fd
+        }
+        let failure = allowed ? errno : EFTYPE
+        _ = calls.close(fd)
+        errno = failure
+        return -1
+    }
+
+    /// Closes a descriptor from `guardedOpen` the way SQLite does: a plain `close(2)`
+    /// on one of macOS SQLite's guarded descriptors ends the process.
+    static func closeGuarded(_ fd: Int32) {
+        _ = sqliteCalls?.close(fd)
     }
 
     /// The database and the sidecars SQLite may open beside it.
