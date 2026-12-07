@@ -478,6 +478,13 @@ export function datesIn(text: string): Set<string> {
   return out;
 }
 
+/**
+ * Joins separately loaded documents for record-wide pattern checks (dates, attachment references,
+ * market wording). No such pattern matches a NUL, so "...in March" ending one document and "2026 ..."
+ * starting the next never read as "March 2026"; the newlines keep line anchors at each document's edges.
+ */
+export const RECORD_BREAK = "\n\0\n";
+
 /** Dates the claim states that the record never does. A month-and-year is found by any date in that month. */
 export function missingDates(claim: string, record: string): string[] {
   const have = datesIn(record);
@@ -575,7 +582,7 @@ export async function citationGuard(ctx: GuardContext, report: string, record: D
   const lenient = opts.unsupported === "review";
   if (!record.length) return { guard: "citations", rubric: rubric.name, decision: "review", reason: "No record was found to check the report against.", items: [] };
   if (!claims.length) return { guard: "citations", rubric: rubric.name, decision: "pass", reason: "The report makes no dated, numbered or quoted statements to check.", items: [] };
-  const fullText = record.map((d) => d.text).join("\n");
+  const fullText = record.map((d) => d.text).join(RECORD_BREAK);
   const items: ItemResult[] = [];
   for (const claim of claims) {
     if (strict.includes(claim) && unsupportedQuotes(claim, record).length) {

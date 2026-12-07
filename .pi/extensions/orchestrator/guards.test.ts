@@ -593,6 +593,16 @@ test("citations: dates are checked against the whole record, not the excerpt", a
   assert.equal(r.decision, "pass");
 });
 
+test("citations: a date is never read across two record documents", async () => {
+  const client = stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 }));
+  const split: Doc[] = [{ name: "a.md", text: "The board approved the plan in March" }, { name: "b.md", text: "2026 budgets follow in the annex." }];
+  const r = await citationGuard({ client, rubrics }, "The board approved the plan in March 2026.", split);
+  assert.equal(r.decision, "block");
+  assert.match(r.items[0].reason, /states a date the record does not \(2026-03\)/);
+  const whole: Doc[] = [{ name: "a.md", text: "The board approved the plan in March 2026" }, split[1]];
+  assert.equal((await citationGuard({ client, rubrics }, "The board approved the plan in March 2026.", whole)).decision, "pass");
+});
+
 test("citations: strict sections require verbatim quotations before the rubric can pass them", async () => {
   const client = stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 }));
   const record = [{ name: "source.md", text: "Either party may terminate after notice." }];

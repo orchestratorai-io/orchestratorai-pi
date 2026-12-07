@@ -827,3 +827,25 @@ for (const [label, separator] of [["CR-only", "\r"], ["unbroken OCR", " "]]) {
     assert.match(brief, /1 source\(s\) excerpted, 0 omitted/);
   });
 }
+
+test("validateReportGrounding never reads a date across two separate sources", () => {
+  const notice = { name: "room/01-notice.md", text: "# Notice\nRenewal fees were last reset in March" };
+  const schedule = { name: "room/02-schedule.md", text: "2026 fees are listed in the attached schedule." };
+  const draft = "# Review\n## Analysis\nRenewal fees were last reset in March 2026.";
+  const dates = (docs: { name: string; text: string }[]) =>
+    validateReportGrounding(draft, docs, { checkChecklist: false }).filter((issue) => issue.kind === "date");
+  assert.equal(dates([notice, schedule]).length, 1, "\"in March\" + \"2026 fees\" is not March 2026");
+  // One source that states the month and year, even at its very end or start, still grounds it.
+  assert.equal(dates([{ ...notice, text: notice.text + " 2026" }, schedule]).length, 0);
+  assert.equal(dates([notice, { ...schedule, text: "March 2026 fees are listed in the attached schedule." }]).length, 0);
+});
+
+test("validateReportGrounding never reads an attachment reference across two separate sources", () => {
+  const terms = { name: "room/01-terms.md", text: "# Terms\nPricing is set out in Exhibit" };
+  const annex = { name: "room/02-annex.md", text: "B volumes are reviewed quarterly." };
+  const draft = "# Review\n## Analysis\nPricing is set out in Exhibit B.";
+  const missing = (docs: { name: string; text: string }[]) =>
+    validateReportGrounding(draft, docs, { checkChecklist: false }).filter((issue) => /Exhibit B/.test(issue.message));
+  assert.equal(missing([terms, annex]).length, 1);
+  assert.equal(missing([{ ...terms, text: terms.text + " B." }, annex]).length, 0);
+});

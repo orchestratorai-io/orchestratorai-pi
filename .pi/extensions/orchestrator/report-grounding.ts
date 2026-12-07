@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { attorneyChecklist, markdownLines } from "./attorney-checklist.ts";
 import { formatClaimVerificationBrief, parseRecordDocuments, verifyDraftClaims } from "./claim-verifier.ts";
 import { readPinnedSources, type Source } from "./follow-up-sources.ts";
-import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, splitSentences, type Doc } from "./guards.ts";
+import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, RECORD_BREAK, splitSentences, type Doc } from "./guards.ts";
 import { termMismatch } from "./quantities.ts";
 import type { RunStore } from "./store.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
@@ -525,7 +525,7 @@ export function validateReportGrounding(
   const fullRecord = [
     ...sources.map(({ text }) => text),
     ...(options.extraRecordText ? [options.extraRecordText] : []),
-  ].join("\n");
+  ].join(RECORD_BREAK);
   const badDates = missingDates(substantiveLines.join("\n"), fullRecord);
   if (badDates.length) {
     issues.push({

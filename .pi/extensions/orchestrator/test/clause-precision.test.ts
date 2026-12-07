@@ -304,6 +304,34 @@ File the signed calibration certificate within sixteen days after dismantling th
     /Clause 51\.7 .*Clause 51\.8/);
 });
 
+test("a period split across two cited clauses is not the period the clause states", () => {
+  // Cited passages are joined with a blank line, which the quantity reader treats as a hard break:
+  // a clause ending "by day twelve" and one starting "months of storage" never read as "twelve months",
+  // whether a semicolon or a paragraph break with no closing punctuation separates them.
+  const doc = { name: "pump-servicing.md", text: `## Clause 61.1
+Return the spare impeller assembly to the depot by day twelve; months of storage after that are charged to the operator.
+## Clause 61.2
+Return the spare impeller assembly to the depot within twelve months.` };
+  assert.match(structural("Clause 61.1 requires returning the spare impeller assembly to the depot within twelve months.", [doc])[0]?.message,
+    /Clause 61\.1 .*Clause 61\.2/);
+  const paragraphs = { ...doc, text: doc.text.replace("day twelve; months", "day twelve\n\nMonths") };
+  assert.match(structural("Clause 61.1 requires returning the spare impeller assembly to the depot within twelve months.", [paragraphs])[0]?.message,
+    /Clause 61\.1 .*Clause 61\.2/);
+  // A period stated whole at the very end, or the very start, of one cited sentence still grounds.
+  const atEnd = { name: "pump-servicing.md", text: `## Clause 61.1
+Return the spare impeller assembly to the depot within twelve months.
+Storage after that is charged to the operator.
+## Clause 61.2
+Return the spare impeller assembly to the depot within eighteen months.` };
+  assert.equal(structural("Clause 61.1 requires returning the spare impeller assembly to the depot within twelve months.", [atEnd]).length, 0);
+  const atStart = { name: "pump-servicing.md", text: `## Clause 61.1
+Storage is charged to the operator after the return.
+Twelve months is the deadline to return the spare impeller assembly to the depot.
+## Clause 61.2
+Eighteen months is the deadline to return the spare impeller assembly to the depot.` };
+  assert.equal(structural("Clause 61.1 sets twelve months as the deadline to return the spare impeller assembly to the depot.", [atStart]).length, 0);
+});
+
 test("a sibling with equal lexical overlap cannot displace the cited clause", () => {
   const doc = { name: "pressure-testing.md", text: `## Section 57.21
 Use a digital gauge to record the level of vibration measured for the hydraulic rig while issuing a permit.

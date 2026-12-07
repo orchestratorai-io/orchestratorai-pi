@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { buildClausePrecisionIndex } from "./clause-precision.ts";
 import { markdownLines } from "./attorney-checklist.ts";
-import { locateVerbatimQuote, splitSentences, type Doc } from "./guards.ts";
+import { locateVerbatimQuote, RECORD_BREAK, splitSentences, type Doc } from "./guards.ts";
 import { readQuantities } from "./quantities.ts";
 
 export interface ClaimIssue {
@@ -902,7 +902,7 @@ export function verifyDraftClaims(
   const fullRecord = [
     ...sources.map(({ text }) => text),
     ...(options.extraRecordText ? [options.extraRecordText] : []),
-  ].join("\n");
+  ].join(RECORD_BREAK);
 
   const knownDocNames = new Set<string>();
   for (const d of [...sources, ...recordDocs]) {

@@ -448,3 +448,14 @@ test("verifyDraftClaims does not bind a change range across an auxiliary and adv
   const draft = "Payment volume increased and is now retracing from $10M to $8M.";
   assert.deepEqual(verifyDraftClaims(draft, [docAlpha]), []);
 });
+
+test("verifyDraftClaims never finds market wording across two separate sources", () => {
+  const terms = { name: "room/01-terms.md", text: "# Terms\nPricing follows the market" };
+  const annex = { name: "room/02-annex.md", text: "standard set out in the annex." };
+  const draft = "# Review\n## Analysis\nThe pricing is market-standard.";
+  const market = (docs: { name: string; text: string }[]) =>
+    verifyDraftClaims(draft, docs).filter((issue) => issue.message.startsWith("Unsupported market-standard assertion"));
+  assert.equal(market([terms, annex]).length, 1, "\"the market\" + \"standard set out\" is not market-standard wording");
+  assert.equal(market([{ ...terms, text: terms.text + " standard." }, annex]).length, 0);
+  assert.equal(market([terms, { ...annex, text: "Market standard terms are set out in the annex." }]).length, 0);
+});

@@ -340,6 +340,8 @@ export function buildClausePrecisionIndex(docs: readonly Doc[]) {
         if (match) {
           const { entry, heading } = match;
           const overlapsQuote = (candidate: Passage) => quotes.some(quote => locateVerbatimQuote(candidate.text, quote));
+          // A blank line is a hard break to the quantity reader, so no period or rate reads across two
+          // cited passages ("by day twelve" + "months of storage" is not "twelve months"). Keep it blank.
           const citedText = heading.passages.map(candidate => candidate.text).join("\n\n");
           const citedMismatch = termMismatch(claimText, citedText);
           const claimSize = new Set(claim).size;
