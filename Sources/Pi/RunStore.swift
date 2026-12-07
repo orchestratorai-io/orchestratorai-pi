@@ -253,6 +253,9 @@ final class RunStore: @unchecked Sendable {
         let url = projectDirectory.appendingPathComponent("data/orchestrator.sqlite")
         path = url.path
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // SQLite would open a pipe at any of these and then wait on it for a writer,
+        // holding the store-open queue for good. Checked with lstat/stat, which never block.
+        guard Self.journalFilesAreRegular(path) else { return nil }
         guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
             // SQLite can return a connection even when the open fails.
             if let db { sqlite3_close(db) }
@@ -268,6 +271,26 @@ final class RunStore: @unchecked Sendable {
             sqlite3_close(db)
             db = nil
             return nil
+        }
+    }
+
+    /// The database and the sidecars SQLite may open beside it.
+    static let journalSuffixes = ["", "-wal", "-shm", "-journal"]
+
+    /// True when each journal file is absent (SQLite creates it) or a regular file,
+    /// directly or through a link. A pipe, device, socket or folder, a dangling link
+    /// and a link loop all fail closed.
+    static func journalFilesAreRegular(_ databasePath: String) -> Bool {
+        journalSuffixes.allSatisfy { isAbsentOrRegular(databasePath + $0) }
+    }
+
+    private static func isAbsentOrRegular(_ path: String) -> Bool {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return errno == ENOENT }
+        switch info.st_mode & S_IFMT {
+        case S_IFREG: return true
+        case S_IFLNK: return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
+        default: return false
         }
     }
 

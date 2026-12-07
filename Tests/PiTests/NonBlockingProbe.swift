@@ -24,15 +24,18 @@ extension XCTestCase {
                             _ work: @escaping () -> T) -> T? {
         let done = expectation(description: "returned without waiting for a writer")
         let probe = LockedProbe(work)
+        let finished = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
             probe.run()
             done.fulfill()
+            finished.signal()
         }
         if XCTWaiter().wait(for: [done], timeout: 3) != .completed {
             XCTFail("blocked waiting on a pipe", file: file, line: line)
             let writer = open(fifo.path, O_WRONLY | O_NONBLOCK)
             if writer >= 0 { close(writer) }
-            _ = XCTWaiter().wait(for: [done], timeout: 5)
+            // An expectation can be waited on only once, so wait for the release on the semaphore.
+            _ = finished.wait(timeout: .now() + 5)
         }
         return probe.value
     }
