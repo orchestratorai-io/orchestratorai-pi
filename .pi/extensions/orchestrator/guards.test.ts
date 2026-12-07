@@ -691,6 +691,93 @@ test("citation guard requires review when a record document cannot be decoded as
   assert.equal(calls, 1);
 });
 
+/** A record folder with one grounding document and a second document the test rewrites, plus a counting citation guard. */
+function byteRecord(t: { after: (fn: () => void) => void }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guards-bytes-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "room"));
+  const report = "Counsel received the signed agreement on May 14, 2024.";
+  fs.writeFileSync(path.join(dir, "room", "agreement.md"), report);
+  const record = {
+    dir,
+    extra: path.join(dir, "room", "extra.md"),
+    calls: 0,
+    check: () => runGuards({ client, rubrics }, { step: "report", checks: [{ guard: "citations", record: ["room"] }] }, {
+      report, params: {}, projectDir: dir,
+    }),
+    noHostPath: (text: string) => !text.includes(dir) && !text.includes(os.tmpdir()) && !/\/(?:Users|private|var|tmp|home)\//.test(text),
+    loadError: (max?: number) => {
+      try {
+        loadDocs(["room/extra.md"], dir, 200, max);
+      } catch (e) {
+        return e as Error;
+      }
+      return assert.fail("expected the record document to be rejected");
+    },
+  };
+  const client = stub(() => {
+    record.calls++;
+    return { asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 };
+  });
+  return record;
+}
+const RECORD_CAP = 512 * 1024;
+
+test("citation guard requires review for a record document over the per-file byte cap, naming no host path", async (t) => {
+  const r = byteRecord(t);
+  fs.writeFileSync(r.extra, "a".repeat(RECORD_CAP + 1));
+  const error = r.loadError();
+  assert.equal(error.message, `Record document 'room/extra.md' could not be read (larger than ${RECORD_CAP} bytes)`);
+  assert.ok(r.noHostPath(error.message));
+  const result = await r.check();
+  assert.equal(result.decision, "review");
+  assert.match(result.markdown, /Record document 'room\/extra.md' could not be read \(larger than 524288 bytes\)/);
+  assert.ok(r.noHostPath(result.markdown));
+  assert.equal(r.calls, 0);
+  fs.writeFileSync(r.extra, "x".repeat(65));
+  assert.equal(r.loadError(64).message, "Record document 'room/extra.md' could not be read (larger than 64 bytes)");
+});
+
+test("citation guard requires review for a record document containing a NUL byte, naming no host path", async (t) => {
+  const r = byteRecord(t);
+  fs.writeFileSync(r.extra, Buffer.from("The parties met\0 to negotiate.", "utf8"));
+  const error = r.loadError();
+  assert.equal(error.message, "Record document 'room/extra.md' could not be read (contains a NUL byte)");
+  assert.ok(r.noHostPath(error.message));
+  const result = await r.check();
+  assert.equal(result.decision, "review");
+  assert.match(result.markdown, /Record document 'room\/extra.md' could not be read \(contains a NUL byte\)/);
+  assert.ok(r.noHostPath(result.markdown));
+  assert.equal(r.calls, 0);
+});
+
+test("citation guard requires review for invalid UTF-8 bytes in a record document, naming no host path", async (t) => {
+  const r = byteRecord(t);
+  for (const bad of [Buffer.from([0xff, 0xfe, 0x41]), Buffer.from([0x41, 0x80, 0x42])]) {
+    fs.writeFileSync(r.extra, bad);
+    const error = r.loadError();
+    assert.equal(error.message, "Record document 'room/extra.md' is not valid UTF-8");
+    assert.ok(r.noHostPath(error.message));
+    const result = await r.check();
+    assert.equal(result.decision, "review");
+    assert.match(result.markdown, /Record document 'room\/extra.md' is not valid UTF-8/);
+    assert.ok(r.noHostPath(result.markdown));
+  }
+  assert.equal(r.calls, 0);
+});
+
+test("valid UTF-8 record documents of exactly the byte cap still load and ground", async (t) => {
+  const r = byteRecord(t);
+  const exact = "é".repeat(32);
+  fs.writeFileSync(r.extra, exact);
+  assert.deepEqual(loadDocs(["room/extra.md"], r.dir, 200, 64), [{ name: "room/extra.md", text: exact }]);
+  fs.writeFileSync(r.extra, "The parties met " + "b".repeat(RECORD_CAP - 16));
+  assert.equal(fs.statSync(r.extra).size, RECORD_CAP);
+  assert.equal(loadDocs(["room/extra.md"], r.dir)[0].text.length, RECORD_CAP);
+  assert.equal((await r.check()).decision, "pass");
+  assert.equal(r.calls, 1);
+});
+
 test("citations: an invented date blocks even when the model calls it supported", async () => {
   const rubric = rubrics.get("citation-in-record")!;
   const client = stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 }));

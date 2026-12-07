@@ -15,6 +15,7 @@ import * as path from "node:path";
 import { runRubric, type DecisionClient, type Rubric, type RubricResult } from "./decisions/index.ts";
 import { attorneyChecklist, CHECKLIST_VERSION, markdownLines, type ChecklistItem } from "./attorney-checklist.ts";
 import { termMismatch, type TermMismatch } from "./quantities.ts";
+import { PINNED_SOURCE_MAX_FILE_BYTES } from "./follow-up-sources.ts";
 
 export type Decision = "pass" | "review" | "block";
 export const GUARDS = ["citations", "severity", "privilege", "signals", "coaching"] as const;
@@ -40,6 +41,30 @@ const unreadable = (name: string, cause: unknown) => {
   return new Error(`Record document '${name}' could not be read${typeof code === "string" ? ` (${code})` : ""}`);
 };
 
+/** A rejected record document: only the record-relative name and a fixed reason, never a host path. */
+const rejected = (name: string, reason: string) => new Error(`Record document '${name}' could not be read (${reason})`);
+
+/** Read at most `max + 1` bytes from `fd`, retrying on EINTR, so a file that grows after fstat still cannot read unbounded bytes. */
+function readBounded(fd: number, size: number, max: number, name: string): Buffer {
+  if (size > max) throw rejected(name, `larger than ${max} bytes`);
+  const buffer = Buffer.alloc(Math.min(size, max) + 1);
+  let count = 0;
+  while (count < buffer.length) {
+    let n: number;
+    try {
+      n = fs.readSync(fd, buffer, count, buffer.length - count, count);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === "EINTR") continue;
+      throw unreadable(name, cause);
+    }
+    if (n === 0) break;
+    count += n;
+  }
+  if (count > max) throw rejected(name, `larger than ${max} bytes`);
+  if (count !== size) throw rejected(name, "changed while being read");
+  return buffer.subarray(0, count);
+}
+
 const inside = (root: string, full: string) => {
   const rel = path.relative(root, full);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -52,9 +77,11 @@ const inside = (root: string, full: string) => {
  * the workspace root (or, for a selection outside it, from the selected path) down to each document is
  * checked with lstat, documents open with O_NOFOLLOW, and each canonical path must stay inside the
  * canonical root, so neither ".." nor a linked ancestor folder can reach outside text. Errors name only
- * the record-relative path, never an absolute host path.
+ * the record-relative path, never an absolute host path. Each document is read through a bounded
+ * descriptor read capped at `maxBytes` (the pinned-source per-file limit by default), must contain no
+ * NUL byte (NUL is the cross-document RECORD_BREAK barrier) and must decode as strict UTF-8.
  */
-export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[] {
+export function loadDocs(paths: string[], baseDir: string, maxFiles = 200, maxBytes = PINNED_SOURCE_MAX_FILE_BYTES): Doc[] {
   const out: Doc[] = [];
   const seen = new Set<string>();
   const base = path.resolve(baseDir);
@@ -111,14 +138,11 @@ export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[
         throw unreadable(name, cause);
       }
       if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) throw notRegularFile(name);
-      try {
-        bytes = fs.readFileSync(fd);
-      } catch (cause) {
-        throw unreadable(name, cause);
-      }
+      bytes = readBounded(fd, opened.size, maxBytes, name);
     } finally {
       fs.closeSync(fd);
     }
+    if (bytes.includes(0)) throw rejected(name, "contains a NUL byte");
     let text: string;
     try {
       text = recordDecoder.decode(bytes);
