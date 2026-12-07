@@ -58,7 +58,38 @@ final class RunStoreDataDirectoryTests: XCTestCase {
         XCTAssertTrue(isDirectory.boolValue)
     }
 
-    /// A pipe that appears after the store's lstat checks reaches SQLite's own open
+    /// Links above the project folder are the user's (on macOS /var itself is one):
+    /// only `data` is held to being a real folder.
+    func testLinkAboveTheProjectStillOpens() throws {
+        let linked = root.appendingPathComponent("linked-parent")
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: root)
+        XCTAssertNotNil(RunStore(projectDirectory: linked.appendingPathComponent("project", isDirectory: true)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: data.appendingPathComponent("orchestrator.sqlite").path))
+    }
+
+    /// The pinned opener hands back a descriptor of the real `data` folder, and nil
+    /// for a link, file or pipe in its place.
+    func testOpenDataDirectoryReturnsOnlyARealFolder() throws {
+        let fm = FileManager.default
+        let opened = try XCTUnwrap(RunStore.openDataDirectory(in: project))
+        var info = stat()
+        XCTAssertEqual(fstat(opened, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFDIR)
+        close(opened)
+        let cases: [(String, () throws -> Void)] = [
+            ("link to a folder", { try fm.createSymbolicLink(at: self.data, withDestinationURL: self.outside) }),
+            ("file", { XCTAssertTrue(fm.createFile(atPath: self.data.path, contents: Data("x".utf8))) }),
+            ("pipe", { XCTAssertEqual(mkfifo(self.data.path, 0o600), 0) }),
+        ]
+        for (name, make) in cases {
+            try fm.removeItem(at: data)
+            try make()
+            XCTAssertNil(RunStore.openDataDirectory(in: project), name)
+            XCTAssertFalse(RunStore.makeDataDirectory(in: project), name)
+        }
+    }
+
+    /// A pipe that appears after the store's checks reaches SQLite's own open
     /// (here, of a rollback journal on its first write): that open must fail at once
     /// instead of waiting for a writer.
     func testPipeSwappedInAfterTheChecksDoesNotBlockSQLite() throws {

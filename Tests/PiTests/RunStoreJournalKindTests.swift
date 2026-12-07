@@ -87,9 +87,9 @@ final class RunStoreJournalKindTests: XCTestCase {
         }
     }
 
-    /// The happy paths keep working: a fresh store is created with no sidecars,
-    /// reopens over its own WAL files, and a link to a real database still opens.
-    func testRegularStoresAndLinksToThemStillOpen() throws {
+    /// The happy paths keep working: a fresh store is created with no sidecars and
+    /// reopens over its own WAL and shared-memory files.
+    func testRegularStoresStillOpen() throws {
         XCTAssertFalse(FileManager.default.fileExists(atPath: data.appendingPathComponent("orchestrator.sqlite").path))
         var store = RunStore(projectDirectory: project)
         XCTAssertNotNil(store)
@@ -97,16 +97,53 @@ final class RunStoreJournalKindTests: XCTestCase {
         XCTAssertNotNil(second, "a second connection opens over the live WAL and shared-memory files")
         store = nil
         _ = second
+    }
 
-        let elsewhere = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: elsewhere) }
-        let linkedData = elsewhere.appendingPathComponent("data", isDirectory: true)
-        try FileManager.default.createDirectory(at: linkedData, withIntermediateDirectories: true)
-        try FileManager.default.copyItem(at: data.appendingPathComponent("orchestrator.sqlite"),
-                                         to: linkedData.appendingPathComponent("real.sqlite"))
-        try FileManager.default.createSymbolicLink(atPath: linkedData.appendingPathComponent("orchestrator.sqlite").path,
-                                                   withDestinationPath: "real.sqlite")
-        XCTAssertNotNil(RunStore(projectDirectory: elsewhere))
+    /// A link at the database or a sidecar fails closed even when it names a regular
+    /// file in `data`: SQLite follows a linked database and puts its WAL beside the
+    /// target, so a link could move every later write out of the project.
+    func testLinkToARegularFileAtAnyJournalPathFailsClosed() throws {
+        let fm = FileManager.default
+        for suffix in RunStore.journalSuffixes {
+            try? fm.removeItem(at: data)
+            try fm.createDirectory(at: data, withIntermediateDirectories: true)
+            seedStore()
+            let database = data.appendingPathComponent("orchestrator.sqlite")
+            let target = data.appendingPathComponent("real" + suffix)
+            try fm.copyItem(at: database, to: target)
+            if suffix.isEmpty { try fm.removeItem(at: database) }
+            try fm.createSymbolicLink(atPath: database.path + suffix, withDestinationPath: target.lastPathComponent)
+            XCTAssertNil(RunStore(projectDirectory: project), "link at orchestrator.sqlite\(suffix)")
+            try fm.removeItem(atPath: database.path + suffix)
+            if suffix.isEmpty { try fm.moveItem(at: target, to: database) }
+            XCTAssertNotNil(RunStore(projectDirectory: project), "opens again once the link at orchestrator.sqlite\(suffix) is gone")
+        }
+    }
+
+    /// The pinned check itself, on a `data` descriptor: absent and regular pass,
+    /// every other kind (including a link to a regular file) fails.
+    func testPinnedJournalCheckRefusesEveryNonRegularKind() throws {
+        let fm = FileManager.default
+        let folder = open(data.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(folder, 0)
+        defer { close(folder) }
+        XCTAssertTrue(RunStore.journalFilesAreRegular(in: folder, named: "orchestrator.sqlite"), "all absent")
+        XCTAssertTrue(fm.createFile(atPath: data.appendingPathComponent("orchestrator.sqlite").path, contents: Data()))
+        XCTAssertTrue(RunStore.journalFilesAreRegular(in: folder, named: "orchestrator.sqlite"), "regular database")
+        let plants: [(String, (String) throws -> Void)] = [
+            ("link to a regular file", { try fm.createSymbolicLink(atPath: $0, withDestinationPath: "orchestrator.sqlite") }),
+            ("dangling link", { try fm.createSymbolicLink(atPath: $0, withDestinationPath: "missing") }),
+            ("folder", { try fm.createDirectory(atPath: $0, withIntermediateDirectories: false) }),
+            ("pipe", { XCTAssertEqual(mkfifo($0, 0o600), 0) }),
+        ]
+        for suffix in RunStore.journalSuffixes.dropFirst() {
+            for (label, plant) in plants {
+                let name = data.appendingPathComponent("orchestrator.sqlite" + suffix).path
+                try plant(name)
+                XCTAssertFalse(RunStore.journalFilesAreRegular(in: folder, named: "orchestrator.sqlite"), "\(label) at \(suffix)")
+                try fm.removeItem(atPath: name)
+            }
+        }
     }
 
     /// The app is never left "opening" when a journal file is a pipe: attach returns,

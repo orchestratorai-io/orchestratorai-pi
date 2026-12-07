@@ -134,15 +134,24 @@ test("checkedStorePath never creates the data folder", () => {
   assert.ok(!fs.existsSync(data));
 });
 
-test("a link to a regular database file inside data/ still opens, as in RunStore.swift", () => {
-  const { project, data, db } = fixture();
-  fs.mkdirSync(data);
-  assert.equal(openStore(project), "OPENED");
-  fs.renameSync(db, path.join(data, "real.sqlite"));
-  for (const suffix of SUFFIXES.slice(1)) fs.rmSync(db + suffix, { force: true });
-  fs.symlinkSync("real.sqlite", db);
-  assert.equal(openStore(project), "OPENED");
-});
+for (const suffix of SUFFIXES) {
+  const name = `orchestrator.sqlite${suffix}`;
+  test(`a link to a regular file at ${name}, even inside data/, fails closed as in RunStore.swift`, () => {
+    const { root, project, data, db } = fixture();
+    fs.mkdirSync(data);
+    assert.equal(openStore(project), "OPENED");
+    for (const s of SUFFIXES.slice(1)) fs.rmSync(db + s, { force: true });
+    const target = path.join(data, `real${suffix}`);
+    fs.copyFileSync(db, target);
+    if (suffix === "") fs.rmSync(db);
+    fs.symlinkSync(path.basename(target), db + suffix);
+    assertRefused(openStore(project), JOURNAL_MESSAGE, root);
+    assertRefused(openStore(project, "checkedStorePath"), JOURNAL_MESSAGE, root);
+    fs.rmSync(db + suffix);
+    if (suffix === "") fs.renameSync(target, db);
+    assert.equal(openStore(project), "OPENED", "the store opens again once the link is moved aside");
+  });
+}
 
 /** Runs guard-check (not --dry) against a project with no catalog workflows. */
 function guardCheck(project: string) {

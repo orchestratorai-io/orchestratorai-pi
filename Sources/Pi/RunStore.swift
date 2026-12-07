@@ -253,11 +253,14 @@ final class RunStore: @unchecked Sendable {
         let url = projectDirectory.appendingPathComponent("data/orchestrator.sqlite")
         path = url.path
         // The journal lives in the project's own `data` folder: a link there could put
-        // it, and every later write, anywhere on the disk.
-        guard Self.makeDataDirectory(in: projectDirectory) else { return nil }
-        // SQLite would open a pipe at any of these and then wait on it for a writer,
-        // holding the store-open queue for good. Checked with lstat/stat, which never block.
-        guard Self.journalFilesAreRegular(path) else { return nil }
+        // it, and every later write, anywhere on the disk. SQLite would also open a pipe
+        // at the database or a sidecar and then wait on it for a writer, holding the
+        // store-open queue for good. Both are checked through the one `data` folder
+        // descriptor, with fstatat, which never blocks.
+        guard let dataFolder = Self.openDataDirectory(in: projectDirectory) else { return nil }
+        let journalSafe = Self.journalFilesAreRegular(in: dataFolder, named: url.lastPathComponent)
+        _ = close(dataFolder)
+        guard journalSafe else { return nil }
         // The checks above can be raced: SQLite opens by path afterwards. Its own opens
         // refuse a pipe or device that appeared in between, without waiting on it.
         guard Self.installOpenGuard() else { return nil }
@@ -281,22 +284,39 @@ final class RunStore: @unchecked Sendable {
 
     /// Makes `<project>/data` if it is missing and accepts it only as a real folder:
     /// a link (even to a folder), a file, a pipe or a dangling link fails closed.
-    /// `mkdir` never follows a link at its last component, so a link put there at
-    /// the same moment makes it fail instead of creating a folder elsewhere.
     static func makeDataDirectory(in projectDirectory: URL) -> Bool {
-        let data = projectDirectory.appendingPathComponent("data", isDirectory: true).path
-        var info = stat()
-        if lstat(data, &info) != 0 {
-            guard errno == ENOENT else { return false }
+        guard let folder = openDataDirectory(in: projectDirectory) else { return false }
+        _ = close(folder)
+        return true
+    }
+
+    /// Opens `<project>/data`, making it if it is missing, and returns its descriptor
+    /// (the caller closes it), or nil unless it is a real folder. The project folder is
+    /// opened by path, so links above it (such as /var on macOS) still work; `data` is
+    /// made with `mkdirat` and opened with `O_NOFOLLOW` inside that descriptor, so a
+    /// link, file or pipe put there, even at the same moment, fails closed instead of
+    /// moving the store elsewhere.
+    static func openDataDirectory(in projectDirectory: URL) -> Int32? {
+        let folderFlags = O_SEARCH | O_DIRECTORY | O_CLOEXEC
+        var project = DurableFile.retryingInterrupts { open(projectDirectory.path, folderFlags) }
+        if project < 0 {
             // The project folder itself is the one the user picked; only `data` is ours.
-            if lstat(projectDirectory.path, &info) != 0 {
-                guard errno == ENOENT,
-                      (try? FileManager.default.createDirectory(at: projectDirectory, withIntermediateDirectories: true)) != nil
-                else { return false }
-            }
-            guard mkdir(data, 0o755) == 0 || errno == EEXIST, lstat(data, &info) == 0 else { return false }
+            guard errno == ENOENT,
+                  (try? FileManager.default.createDirectory(at: projectDirectory, withIntermediateDirectories: true)) != nil
+            else { return nil }
+            project = DurableFile.retryingInterrupts { open(projectDirectory.path, folderFlags) }
+            guard project >= 0 else { return nil }
         }
-        return info.st_mode & S_IFMT == S_IFDIR
+        defer { _ = close(project) }
+        guard DurableFile.retryingInterrupts({ mkdirat(project, "data", 0o755) }) == 0 || errno == EEXIST else { return nil }
+        let data = DurableFile.retryingInterrupts { openat(project, "data", folderFlags | O_NOFOLLOW) }
+        guard data >= 0 else { return nil }
+        var info = stat()
+        guard DurableFile.retryingInterrupts({ fstat(data, &info) }) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+            _ = close(data)
+            return nil
+        }
+        return data
     }
 
     private typealias OpenCall = @convention(c) (UnsafePointer<CChar>?, Int32, Int32) -> Int32
@@ -365,20 +385,17 @@ final class RunStore: @unchecked Sendable {
     /// The database and the sidecars SQLite may open beside it.
     static let journalSuffixes = ["", "-wal", "-shm", "-journal"]
 
-    /// True when each journal file is absent (SQLite creates it) or a regular file,
-    /// directly or through a link. A pipe, device, socket or folder, a dangling link
-    /// and a link loop all fail closed.
-    static func journalFilesAreRegular(_ databasePath: String) -> Bool {
-        journalSuffixes.allSatisfy { isAbsentOrRegular(databasePath + $0) }
-    }
-
-    private static func isAbsentOrRegular(_ path: String) -> Bool {
-        var info = stat()
-        guard lstat(path, &info) == 0 else { return errno == ENOENT }
-        switch info.st_mode & S_IFMT {
-        case S_IFREG: return true
-        case S_IFLNK: return stat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
-        default: return false
+    /// True when the database and each sidecar in the open `data` folder is absent
+    /// (SQLite creates it) or a regular file itself. A link (even to a regular file:
+    /// SQLite would follow it and put the WAL beside its target), pipe, device, socket
+    /// or folder fails closed.
+    static func journalFilesAreRegular(in dataFolder: Int32, named database: String) -> Bool {
+        journalSuffixes.allSatisfy { suffix in
+            var info = stat()
+            guard DurableFile.retryingInterrupts({ fstatat(dataFolder, database + suffix, &info, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+                return errno == ENOENT
+            }
+            return info.st_mode & S_IFMT == S_IFREG
         }
     }
 

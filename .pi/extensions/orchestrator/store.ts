@@ -348,7 +348,7 @@ export const JOURNAL_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
 export const UNSAFE_DATA_DIRECTORY =
   "The project's data folder is not a real folder (a link, file or pipe is in its place). Move it aside and try again.";
 export const UNSAFE_JOURNAL_FILE =
-  "A run store file in the project's data folder is not a regular file (a pipe, folder, device or broken link). Move it aside and try again.";
+  "A run store file in the project's data folder is not a regular file (a link, pipe, folder or device). Move it aside and try again.";
 
 function errorCode(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | undefined)?.code;
@@ -398,24 +398,17 @@ export function makeDataDirectory(projectDir: string, create = true): string {
 
 /**
  * Fails closed unless the database and each sidecar is absent (SQLite creates it)
- * or a regular file, directly or through a link. SQLite would open a pipe at any of
- * these and wait on it for a writer, hanging the process; a folder, device, socket,
- * dangling link or link loop is refused too. lstat/stat never block. Mirrors
+ * or a regular file itself. SQLite would open a pipe at any of these and wait on it
+ * for a writer, hanging the process; a folder, device or socket is refused too, and
+ * so is any link, even to a regular file: SQLite follows a linked database and puts
+ * its WAL beside the target, outside the project. lstat never blocks. Mirrors
  * `RunStore.journalFilesAreRegular` in RunStore.swift.
  */
 export function assertJournalFilesRegular(databasePath: string): void {
   for (const suffix of JOURNAL_SUFFIXES) {
-    const file = databasePath + suffix;
-    const entry = lstatOrAbsent(file);
+    const entry = lstatOrAbsent(databasePath + suffix);
     if (entry === undefined) continue;
     if (entry !== "error" && entry.isFile()) continue;
-    if (entry !== "error" && entry.isSymbolicLink()) {
-      try {
-        if (fs.statSync(file).isFile()) continue;
-      } catch {
-        // dangling link or link loop: fall through and refuse
-      }
-    }
     throw new Error(UNSAFE_JOURNAL_FILE);
   }
 }
