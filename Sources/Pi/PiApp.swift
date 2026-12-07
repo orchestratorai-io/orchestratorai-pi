@@ -160,8 +160,9 @@ enum SourcePreview: Equatable, Sendable {
     }
 
     /// Lists an already-opened folder; takes ownership of `descriptor`. Reading
-    /// stops after `maxScannedEntries + 1` visible entries; a read error fails
-    /// closed rather than showing a partial listing as complete.
+    /// stops after `maxScannedEntries + 1` visible entries; a read error or an
+    /// undecodable entry name fails closed rather than showing a partial
+    /// listing as complete.
     private static func listDirectory(descriptor: Int32, maxEntries: Int, maxScannedEntries: Int) -> SourcePreview {
         guard let stream = fdopendir(descriptor) else {
             close(descriptor)
@@ -178,8 +179,13 @@ enum SourcePreview: Equatable, Sendable {
                 guard errno == 0 else { return .unreadableFolder }
                 break
             }
-            let name = withUnsafeBytes(of: entry.pointee.d_name) { raw in
-                String(decoding: raw.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+            // Decoded within the record's own bytes; a name that is not strict
+            // UTF-8 fails the listing closed rather than being shown garbled or dropped.
+            let name: String
+            switch DirectoryEntryName(record: UnsafeRawPointer(entry)) {
+            case .name(let decoded): name = decoded
+            case .dotEntry: continue
+            case .invalidName, .malformedRecord: return .unreadableFolder
             }
             guard !name.hasPrefix(".") else { continue }
             var info = stat()

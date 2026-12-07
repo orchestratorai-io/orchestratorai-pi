@@ -902,28 +902,24 @@ struct WorkflowCustomization: Sendable {
     /// problem when the bytes are not valid UTF-8, so a name Pi cannot read
     /// is never silently left out of the collision index.
     static func workflowEntryName<Bytes: Collection>(_ bytes: Bytes) throws -> String? where Bytes.Element == UInt8 {
-        guard !bytes.contains(0), let name = String(bytes: bytes, encoding: .utf8) else {
-            throw Problem(message: "Could not access .pi/workflows safely. A file name is not valid UTF-8.")
-        }
-        return name == "." || name == ".." ? nil : name
+        try workflowEntryName(DirectoryEntryName(bytes: bytes))
     }
 
-    /// The name of the packed `readdir` record at `record`. `readdir` hands
-    /// back records only `d_reclen` bytes long, shorter than a full `dirent`,
-    /// so neither the record nor its `d_name` tuple is ever copied by value:
-    /// the header is read field by field and only the `d_namlen` name bytes
-    /// are viewed. A length that does not fit inside the record fails closed.
+    /// The name of the packed `readdir` record at `record`, decoded within its
+    /// own `d_reclen` bytes; a length that does not fit fails closed.
     static func workflowEntryName(_ record: UnsafeRawPointer) throws -> String? {
-        func field<Value: BinaryInteger>(_ path: KeyPath<dirent, Value>) -> Int? {
-            MemoryLayout<dirent>.offset(of: path).map { Int(record.loadUnaligned(fromByteOffset: $0, as: Value.self)) }
-        }
-        guard let nameOffset = MemoryLayout<dirent>.offset(of: \dirent.d_name),
-              let reclen = field(\dirent.d_reclen), let namlen = field(\dirent.d_namlen),
-              reclen >= nameOffset, namlen <= reclen - nameOffset else {
+        try workflowEntryName(DirectoryEntryName(record: record))
+    }
+
+    private static func workflowEntryName(_ decoded: DirectoryEntryName) throws -> String? {
+        switch decoded {
+        case .name(let name): return name
+        case .dotEntry: return nil
+        case .invalidName:
+            throw Problem(message: "Could not access .pi/workflows safely. A file name is not valid UTF-8.")
+        case .malformedRecord:
             throw Problem(message: "Could not access .pi/workflows safely. A folder entry could not be read.")
         }
-        let name = UnsafeRawBufferPointer(start: record.advanced(by: nameOffset), count: namlen)
-        return try workflowEntryName(name)
     }
 
     /// Lists the pinned directory without following any name in it. A read

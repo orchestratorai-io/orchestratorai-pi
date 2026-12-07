@@ -20,8 +20,13 @@ enum PiEnvironment {
     }
 
     /// The managed launcher and both locked npm graphs live in the selected workspace.
+    /// Only an executable regular file counts: a folder or pipe at the launcher
+    /// path passes an execute-permission check but can never run, so it reads as
+    /// a missing runtime (with the setup message) instead of a failed launch.
     static func findPiExecutable(projectDirectory: URL) -> String? {
         let launcher = projectDirectory.appendingPathComponent(".pi/runtime/pi").path
+        var info = stat()
+        guard stat(launcher, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         return FileManager.default.isExecutableFile(atPath: launcher) ? launcher : nil
     }
 
