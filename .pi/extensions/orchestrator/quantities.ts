@@ -180,14 +180,43 @@ export function readQuantities(text: string): NumberReading {
   };
   // The currency mark right before the digits at `i`, on the same line: "$5", "€ 5", "USD 5", "USD5".
   const currencyAt = (i: number) => currency(i - 1) && /^[^\S\n]*$/.test(between(i - 1, i));
+  // The currency mark right after an abbreviated scale touching the digits at
+  // `i`, on the same line: "5M USD", "2.5B EUR", "5M€", "5M €". A code must
+  // end a word as well as start one ("5M USDX" and "5M USD_X" are names), and
+  // a mark that leads digits of its own on the same line ("5m USD 10",
+  // "5m €10") belongs to them, so it does not make the number before it money.
+  // A reference stays one: "Rule 5k USD" cites a rule.
+  const trailingAt = (i: number) => {
+    const t = tokens[i], scale = tokens[i + 1], c = tokens[i + 2], next = tokens[i + 3];
+    return Boolean(t && "num" in t && !t.percent && !reference(i) && scale && "word" in scale &&
+      scale.word in COMPACT_SCALES && scale.at === t.to && c && currency(i + 2) &&
+      /^[^\S\n]*$/.test(between(i + 1, i + 2)) &&
+      !("word" in c && /[\p{L}\p{N}_]/u.test(text[c.to] ?? "")) &&
+      !(next && "num" in next && /^[^\S\n]*$/.test(between(i + 2, i + 3))));
+  };
+  // A range of money whose currency follows its right bound: "5-10M USD",
+  // "5M-10M USD", "5 to 10M EUR", "5–10M GBP". The left bound takes the
+  // currency after the range, on the same line. An em dash stays a clause
+  // break here, so "Tranche 2 — 5M USD" does not make 2 an amount, and a
+  // reference stays one: "Section 5M-10M USD" cites a section.
+  const trailingRangeAt = (i: number) => {
+    const t = tokens[i];
+    if (!t || !("num" in t) || t.percent || reference(i)) return false;
+    const s = word(i + 1);
+    const j = s !== undefined && s in COMPACT_SCALES && tokens[i + 1]!.at === t.to ? i + 2 : i + 1;
+    const connector = word(j) ?? mark(j);
+    return connector !== undefined && connector !== "\u2014" && MONEY_RANGE.has(connector) && trailingAt(j + 1) &&
+      !between(i, j + 3).includes("\n");
+  };
   // An abbreviated scale touching the digits at `i` of an amount of money
   // ("$5M"), and not running on into more digits ("$5M2" is a label).
-  // `money` marks the right bound of a range whose left bound is money
-  // ("USD 5-10M"), which takes the currency before the range.
+  // `money` marks a bound of a range of money that takes its currency from
+  // the other bound: "USD 5-10M" before the range, "5M-10M USD" after it.
   const compactAt = (i: number, money = false) => {
     const t = tokens[i], w = word(i + 1), next = tokens[i + 2];
-    if (!t || !("num" in t) || t.percent || w === undefined || !(w in COMPACT_SCALES) || !(money || currencyAt(i)) ||
-        tokens[i + 1]!.at !== t.to || next && "num" in next && next.at === tokens[i + 1]!.to) return;
+    if (!t || !("num" in t) || t.percent || w === undefined || !(w in COMPACT_SCALES) ||
+        !(money || currencyAt(i) || trailingAt(i)) || tokens[i + 1]!.at !== t.to ||
+        next && "num" in next && next.at === tokens[i + 1]!.to) return;
     return COMPACT_SCALES[w];
   };
 
@@ -309,7 +338,8 @@ export function readQuantities(text: string): NumberReading {
   const quantities: Quantity[] = [];
   let contradictions = 0;
   for (let i = 0; i < tokens.length;) {
-    const first = value(i);
+    const trailingRange = trailingRangeAt(i);
+    const first = value(i, false, trailingRange);
     if (!first) { i++; continue; }
     const parts = [first];
     let end = first.end;
@@ -319,9 +349,10 @@ export function readQuantities(text: string): NumberReading {
     // "USD 5-10M", "$5 to 10M", "USD 5M—10M": the right bound of a range of
     // money on one line is money too, so its abbreviated scale binds. An em
     // dash is otherwise a clause break, so it joins a range only of money
-    // whose right bound is scaled.
-    const moneyRange = connector !== undefined && MONEY_RANGE.has(connector) && currencyAt(i) && !first.unit &&
-      !first.spelled && !between(i, secondAt).includes("\n");
+    // whose right bound is scaled. "5-10M USD", "5 to 10M EUR": a currency
+    // after the range makes both bounds money as well.
+    const moneyRange = trailingRange || connector !== undefined && MONEY_RANGE.has(connector) && currencyAt(i) &&
+      !first.unit && !first.spelled && !between(i, secondAt).includes("\n");
     const ranged = connector && (RANGE_WORDS.has(connector) || connector === "-")
       ? value(secondAt, false, moneyRange) : undefined;
     const dashed = connector === "\u2014" && moneyRange ? value(secondAt, false, true) : undefined;
@@ -335,7 +366,7 @@ export function readQuantities(text: string): NumberReading {
     // period. "Section 5 and 10 million" stays a reference and an amount.
     let shared = false;
     if (second) {
-      const money = currency(i - 1) || currency(secondAt - 1);
+      const money = currency(i - 1) || currency(secondAt - 1) || trailingRange || trailingAt(secondAt);
       if (second.scale !== undefined && first.scale === undefined && !first.unit && !first.spelled &&
           !reference(i)) {
         first.scale = second.scale;

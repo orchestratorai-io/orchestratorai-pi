@@ -1352,3 +1352,60 @@ test("a currency code joined to an identifier, or one that is also an English or
   }
   assert.deepEqual(scales("(USD 5M) [EUR 2B] \"GBP 3K\""), [6, 9, 3]);
 });
+
+test("an abbreviated scale before a trailing ISO currency code or currency symbol is part of the amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ value, scale }) => [value, scale]);
+  assert.deepEqual(scales("5M USD, 10B EUR, 2.5M GBP, 3K CHF, 1.5MM JPY, 4bn CAD, 2T AUD, 5M€ and 7M €"),
+    [[5, 6], [10, 9], [2.5, 6], [3, 3], [1.5, 6], [4, 9], [2, 12], [5, 6], [7, 6]]);
+  assert.deepEqual(scales("(5M USD) [10B EUR] \"3K GBP\""), [[5, 6], [10, 9], [3, 3]]);
+  // A misstated scale, or a bare number, is held to the quote.
+  for (const [claim, quote] of [["5B USD", "5M USD"], ["5", "5M USD"], ["5M USD", "5B USD"], ["5", "5M€"]]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${quote}.`), true, `${claim} / ${quote}`);
+  }
+  // A correct abbreviation is supported by the amount written out, in either direction.
+  for (const [claim, quote] of [
+    ["5M USD", "USD 5,000,000"], ["5M USD", "$5,000,000"], ["USD 5,000,000", "5M USD"], ["2.5B EUR", "€2,500,000,000"],
+  ]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${quote}.`), false, `${claim} / ${quote}`);
+  }
+});
+
+test("a range of money with a trailing currency code carries the scale to both bounds", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  for (const range of ["5-10M USD", "5M-10M USD", "5 to 10M EUR", "5–10M EUR", "5 through 10M GBP", "(5-10M GBP)",
+    "5-10M€"]) {
+    assert.deepEqual(read(range), [[5, 6, undefined], [10, 6, undefined]], range);
+    assert.equal(unsupportedNumbers("The cap is 5,000,000 to 10,000,000.", `The cap is ${range}.`), false, range);
+    for (const claim of ["10", "5", "10B USD", "USD 10B", "5B USD"]) {
+      assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${range}.`), true, `${claim} / ${range}`);
+    }
+  }
+  assert.deepEqual(read("(5M GBP)"), [[5, 6, undefined]]);
+  assert.equal(unsupportedNumbers("The cap is 5,000,000.", "The cap is (5M GBP)."), false);
+  assert.equal(unsupportedNumbers("The cap is 5.", "The cap is (5M GBP)."), true);
+  // A trailing-currency range of money takes no period after it.
+  assert.deepEqual(read("5 to 10M USD days"), [[5, 6, undefined], [10, 6, undefined]]);
+});
+
+test("a trailing code that is not an upper-case ISO currency code on the same line does not make an amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ scale }) => scale);
+  for (const text of ["5M usd", "5M Usd", "5M USD_X", "5M USDX", "5M TRY", "5M SAR", "5M\nUSD", "5M ABC", "5M widgets",
+    "5m", "5-10m", "Section 5b USD", "5m USD 10", "5m €10", "5M_USD"]) {
+    assert.ok(scales(text).every((scale) => scale === undefined), text);
+    assert.equal(unsupportedNumbers("The figure is 5,000,000.", `The figure is ${text}.`), true, text);
+  }
+  assert.equal(unsupportedNumbers("The figure is 5.", "The figure is 5M USDX."), false);
+  // A cited section is not part of the amount after it.
+  assert.deepEqual(readQuantities("Section 5M-10M USD").quantities.map(({ value, scale }) => [value, scale]),
+    [[5, undefined], [10, 6]]);
+  // A wrapped range shares its right bound's scale as "5 -\n10 million" does; the code binds only "10M" on its line.
+  const pairs = (text: string) => readQuantities(text).quantities.map(({ value, scale }) => [value, scale]);
+  assert.deepEqual(pairs("5 -\n10M USD"), pairs("5 -\n10 million"));
+  // An em dash is a clause break, so the number before it is not part of the amount after it.
+  for (const text of ["10 items — 5M USD", "10 — 5M USD", "Tranche 10 — 5M EUR"]) {
+    assert.deepEqual(readQuantities(text).quantities.map(({ value, scale }) => [value, scale]),
+      [[10, undefined], [5, 6]], text);
+    assert.equal(unsupportedNumbers("The figure is 10.", `The figure is ${text}.`), false, text);
+    assert.equal(unsupportedNumbers("The figure is 10,000,000.", `The figure is ${text}.`), true, text);
+  }
+});
