@@ -206,9 +206,36 @@ enum PiEnvironment {
         }
     }
 
-    /// The trust file's bytes, nil when it does not exist yet.
+    /// The trust file's bytes for a read-only check, nil when the trust folder or
+    /// the file does not exist. Nothing is made: the folder above the trust folder
+    /// is opened as the user set it up (so `/var -> /private/var` still works), the
+    /// trust folder itself is opened without following a link, and `trust.json`
+    /// is read through that one open folder. A linked or non-folder trust folder
+    /// throws, so the caller fails closed instead of trusting a redirected file.
     private static func trustFileContents(_ trustFile: URL) throws -> Data? {
-        try trustFileContents(readSettingsFile(trustFile, maxBytes: maximumTrustFileBytes), trustFile)
+        let path = trustFile.path as NSString
+        let folderPath = path.deletingLastPathComponent
+        let folderName = (folderPath as NSString).lastPathComponent
+        let parentPath = (folderPath as NSString).deletingLastPathComponent
+        guard folderPath.hasPrefix("/"), parentPath != folderPath,
+              DurableFile.Entry.isValidName(folderName), DurableFile.Entry.isValidName(path.lastPathComponent) else {
+            throw TrustFileError.unsafeFolder
+        }
+        let parent = DurableFile.retryingInterrupts { open(parentPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+        guard parent >= 0 else {
+            if errno == ENOENT { return nil }
+            throw unsafeFolderError()
+        }
+        defer { _ = close(parent) }
+        let folder = DurableFile.retryingInterrupts {
+            openat(parent, folderName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard folder >= 0 else {
+            if errno == ENOENT { return nil }
+            throw unsafeFolderError()
+        }
+        let entry = try DurableFile.Entry(directory: folder, name: path.lastPathComponent)
+        return try trustFileContents(readSettingsFile(entry, maxBytes: maximumTrustFileBytes), trustFile)
     }
 
     private static func trustFileContents(_ read: SettingsFileRead, _ trustFile: URL) throws -> Data? {
@@ -232,17 +259,17 @@ enum PiEnvironment {
             throw TrustFileError.unsafeFolder
         }
         if !isTrustFolder {
-            let existing = retryingInterrupts { open(folderPath, O_SEARCH | O_DIRECTORY | O_CLOEXEC) }
+            let existing = DurableFile.retryingInterrupts { open(folderPath, O_SEARCH | O_DIRECTORY | O_CLOEXEC) }
             if existing >= 0 { return existing }
             guard errno == ENOENT else { throw unsafeFolderError() }
         }
         let parent = try openTrustFolder(parentPath, isTrustFolder: false)
         defer { _ = close(parent) }
         let flags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        var folder = retryingInterrupts { openat(parent, name, flags) }
+        var folder = DurableFile.retryingInterrupts { openat(parent, name, flags) }
         if folder < 0, errno == ENOENT {
             guard mkdirat(parent, name, 0o755) == 0 || errno == EEXIST else { throw DurableFile.fileError() }
-            folder = retryingInterrupts { openat(parent, name, flags) }
+            folder = DurableFile.retryingInterrupts { openat(parent, name, flags) }
         }
         guard folder >= 0 else { throw unsafeFolderError() }
         return folder
@@ -252,12 +279,6 @@ enum PiEnvironment {
     /// without its path; any other failure keeps its system error.
     private static func unsafeFolderError() -> Error {
         [ELOOP, ENOTDIR, ENOENT].contains(errno) ? TrustFileError.unsafeFolder : DurableFile.fileError()
-    }
-
-    private static func retryingInterrupts(_ open: () -> Int32) -> Int32 {
-        var descriptor: Int32
-        repeat { descriptor = open() } while descriptor < 0 && errno == EINTR
-        return descriptor
     }
 
     /// The decisions in a trust file: a JSON object whose values are booleans or null.

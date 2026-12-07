@@ -26,10 +26,7 @@ enum DurableFile {
         /// the folder is opened.
         convenience init(folder: URL, name: String) throws {
             guard Self.isValidName(name) else { throw POSIXError(.EINVAL) }
-            var directory: Int32
-            repeat {
-                directory = open(folder.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
-            } while directory < 0 && errno == EINTR
+            let directory = retryingInterrupts { open(folder.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC) }
             guard directory >= 0 else { throw fileError() }
             try self.init(directory: directory, name: name)
         }
@@ -68,21 +65,22 @@ enum DurableFile {
         var preservedMode: mode_t?
         if preservesExistingMode {
             var existing = stat()
-            let result = fstatat(directory, name, &existing, AT_SYMLINK_NOFOLLOW)
+            let result = retryingInterrupts { fstatat(directory, name, &existing, AT_SYMLINK_NOFOLLOW) }
             if result != 0, errno != ENOENT { throw fileError() }
             if result == 0, existing.st_mode & S_IFMT == S_IFREG { preservedMode = existing.st_mode & 0o777 }
         }
 
         let staged = "\(stagingPrefix)\(UUID().uuidString).tmp"
         let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
-        let file = openat(directory, staged, flags, preservedMode == nil ? newFileMode : 0o600)
+        let mode = preservedMode == nil ? newFileMode : 0o600
+        let file = retryingInterrupts { openat(directory, staged, flags, mode) }
         guard file >= 0 else { throw fileError() }
         do {
             // The handle owns the descriptor: it is closed exactly once, either by
             // `close()` below or when the handle is released on an earlier error.
             let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
             try handle.write(contentsOf: data)
-            if let preservedMode, fchmod(file, preservedMode) != 0 { throw fileError() }
+            if let preservedMode, retryingInterrupts({ fchmod(file, preservedMode) }) != 0 { throw fileError() }
             try synchronize(handle)
             try handle.close()
             guard renameat(directory, staged, directory, name) == 0 else { throw fileError() }
@@ -90,6 +88,15 @@ enum DurableFile {
             _ = unlinkat(directory, staged, 0)
             throw error
         }
+    }
+
+    /// Repeats a call that failed only because a signal interrupted it. `close`
+    /// is never retried (the descriptor may already be gone), nor is `renameat`,
+    /// whose interrupted attempt may already have moved the staged file.
+    static func retryingInterrupts(_ call: () -> Int32) -> Int32 {
+        var result: Int32
+        repeat { result = call() } while result < 0 && errno == EINTR
+        return result
     }
 
     static func fileError() -> POSIXError {
