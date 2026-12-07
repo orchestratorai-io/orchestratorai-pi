@@ -533,6 +533,78 @@ final class P3CleanupsTests: XCTestCase {
         }
     }
 
+    /// A saved workflow input swapped for a symlink (file, parent folder, or
+    /// folder) between the containment check and the read must fail closed
+    /// instead of previewing content from outside the workspace.
+    func testSavedSourcePreviewFailsClosedWhenPathIsSwappedAfterContainmentCheck() async throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("pi-swap-\(UUID().uuidString)")
+        let project = base.appendingPathComponent("workspace")
+        let outside = base.appendingPathComponent("outside")
+        defer { try? fm.removeItem(at: base) }
+        try fm.createDirectory(at: project.appendingPathComponent("Matter"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: project.appendingPathComponent("Exhibits"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside.appendingPathComponent("Matter"), withIntermediateDirectories: true)
+        try Data("inside".utf8).write(to: project.appendingPathComponent("notes.md"))
+        try Data("inside".utf8).write(to: project.appendingPathComponent("Matter/notes.md"))
+        try Data("inside".utf8).write(to: project.appendingPathComponent("Exhibits/inside.md"))
+        try Data("outside secret".utf8).write(to: outside.appendingPathComponent("secret.md"))
+        try Data("outside secret".utf8).write(to: outside.appendingPathComponent("Matter/notes.md"))
+
+        func swap(_ relative: String, to target: URL) -> @Sendable () -> Void {
+            let victim = project.appendingPathComponent(relative)
+            return {
+                try? FileManager.default.removeItem(at: victim)
+                try? FileManager.default.createSymbolicLink(at: victim, withDestinationURL: target)
+            }
+        }
+
+        let file = await SourcePreview.load(
+            project.appendingPathComponent("notes.md"), inWorkspace: project,
+            afterContainmentCheck: swap("notes.md", to: outside.appendingPathComponent("secret.md"))
+        )
+        XCTAssertEqual(file, .unreadable)
+
+        let parent = await SourcePreview.load(
+            project.appendingPathComponent("Matter/notes.md"), inWorkspace: project,
+            afterContainmentCheck: swap("Matter", to: outside.appendingPathComponent("Matter"))
+        )
+        XCTAssertEqual(parent, .unreadable)
+
+        let folder = await SourcePreview.load(
+            project.appendingPathComponent("Exhibits"), inWorkspace: project,
+            afterContainmentCheck: swap("Exhibits", to: outside)
+        )
+        XCTAssertEqual(folder, .unreadable)
+    }
+
+    func testWorkspaceFolderPreviewListsThroughDescriptorsAndReportsUnlistableFolders() async throws {
+        let fm = FileManager.default
+        let project = fm.temporaryDirectory.appendingPathComponent("pi-ws-\(UUID().uuidString)")
+        let folder = project.appendingPathComponent("Exhibits")
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? fm.removeItem(at: project)
+        }
+        try fm.createDirectory(at: folder.appendingPathComponent("schedules"), withIntermediateDirectories: true)
+        for name in ["b.md", "a.pdf", "doc10.md", "doc2.md", ".DS_Store"] {
+            try Data("x".utf8).write(to: folder.appendingPathComponent(name))
+        }
+        let listed = await SourcePreview.load(folder, inWorkspace: project)
+        XCTAssertEqual(listed, .folder(entries: ["a.pdf", "b.md", "doc2.md", "doc10.md", "schedules/"], more: 0))
+        let limited = await SourcePreview.load(folder, inWorkspace: project, maxEntries: 2)
+        XCTAssertEqual(limited, .folder(entries: ["a.pdf", "b.md"], more: 3))
+        let text = await SourcePreview.load(folder.appendingPathComponent("b.md"), inWorkspace: project)
+        XCTAssertEqual(text, .text("x"))
+
+        try fm.setAttributes([.posixPermissions: 0o100], ofItemAtPath: folder.path)
+        guard (try? fm.contentsOfDirectory(atPath: folder.path)) == nil else {
+            throw XCTSkip("Current user can list folders without read permission")
+        }
+        let unavailable = await SourcePreview.load(folder, inWorkspace: project)
+        XCTAssertEqual(unavailable, .unreadableFolder)
+    }
+
     @MainActor
     func testFolderSourcePreviewListsTheFolder() async throws {
         let fm = FileManager.default

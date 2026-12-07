@@ -56,22 +56,116 @@ enum SourcePreview: Equatable, Sendable {
         return String(validatingCString: resolved)
     }
 
-    static func load(_ url: URL, inWorkspace project: URL? = nil, maxEntries: Int = 200) async -> SourcePreview {
+    /// `afterContainmentCheck` runs between the workspace containment check and
+    /// the read; tests use it to swap paths underneath the preview.
+    static func load(
+        _ url: URL,
+        inWorkspace project: URL? = nil,
+        maxEntries: Int = 200,
+        afterContainmentCheck: (@Sendable () -> Void)? = nil
+    ) async -> SourcePreview {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let readableURL: URL
-                if let project {
-                    guard let contained = workspaceURL(for: url.path, project: project) else {
-                        continuation.resume(returning: .unreadable)
-                        return
-                    }
-                    readableURL = contained
-                } else {
-                    readableURL = url
+                guard let project else {
+                    continuation.resume(returning: read(url, maxEntries: maxEntries))
+                    return
                 }
-                continuation.resume(returning: read(readableURL, maxEntries: maxEntries))
+                guard let root = canonicalPath(project.path),
+                      let contained = workspaceURL(for: url.path, project: project) else {
+                    continuation.resume(returning: .unreadable)
+                    return
+                }
+                afterContainmentCheck?()
+                continuation.resume(returning: readContained(contained.path, root: root, maxEntries: maxEntries))
             }
         }
+    }
+
+    /// Reads a workspace source through descriptors opened component by
+    /// component from the canonical workspace root, refusing every symlink, so a
+    /// path swapped after the containment check fails closed instead of being
+    /// followed outside the workspace.
+    private static func readContained(_ path: String, root: String, maxEntries: Int) -> SourcePreview {
+        let prefix = root == "/" ? root : root + "/"
+        let relative: Substring
+        if path.utf8.elementsEqual(root.utf8) {
+            relative = ""
+        } else if path.utf8.starts(with: prefix.utf8) {
+            relative = path.dropFirst(prefix.count)
+        } else {
+            return .unreadable
+        }
+        let components = relative.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !components.contains(where: { $0 == "." || $0 == ".." }) else { return .unreadable }
+
+        let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var current = open(root, directoryFlags)
+        guard current >= 0 else { return .unreadable }
+        for name in components.dropLast() {
+            let next = openat(current, name, directoryFlags)
+            close(current)
+            guard next >= 0 else { return .unreadable }
+            current = next
+        }
+        if let last = components.last {
+            let next = openat(current, last, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard next >= 0 else {
+                // A real (non-symlink) folder that cannot be opened is a listing failure.
+                var info = stat()
+                let isFolder = fstatat(current, last, &info, AT_SYMLINK_NOFOLLOW) == 0
+                    && (info.st_mode & S_IFMT) == S_IFDIR
+                close(current)
+                return isFolder ? .unreadableFolder : .unreadable
+            }
+            close(current)
+            current = next
+        }
+
+        var info = stat()
+        guard fstat(current, &info) == 0 else {
+            close(current)
+            return .unreadable
+        }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR:
+            return listDirectory(descriptor: current, maxEntries: maxEntries)
+        case S_IFREG:
+            let handle = FileHandle(fileDescriptor: current, closeOnDealloc: true)
+            guard let data = try? handle.readToEnd() ?? Data(),
+                  let text = String(data: data, encoding: .utf8) else { return .unreadable }
+            return .text(text)
+        default:
+            close(current)
+            return .unreadable
+        }
+    }
+
+    /// Lists an already-opened folder; takes ownership of `descriptor`.
+    private static func listDirectory(descriptor: Int32, maxEntries: Int) -> SourcePreview {
+        guard let stream = fdopendir(descriptor) else {
+            close(descriptor)
+            return .unreadableFolder
+        }
+        defer { closedir(stream) }
+        let folder = dirfd(stream)
+        var names: [String] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { return .unreadableFolder }
+                break
+            }
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { raw in
+                String(decoding: raw.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+            }
+            guard !name.hasPrefix(".") else { continue }
+            var info = stat()
+            guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            guard info.st_flags & UInt32(UF_HIDDEN) == 0 else { continue }
+            names.append(name + ((info.st_mode & S_IFMT) == S_IFDIR ? "/" : ""))
+        }
+        names.sort { $0.localizedStandardCompare($1) == .orderedAscending }
+        return .folder(entries: Array(names.prefix(maxEntries)), more: max(0, names.count - maxEntries))
     }
 
     private static func read(_ url: URL, maxEntries: Int) -> SourcePreview {
