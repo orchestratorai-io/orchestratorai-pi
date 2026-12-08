@@ -498,3 +498,72 @@ test('prepare checks reused memo paths and rejects linked journals, inputs and o
   assert.deepEqual(await readFile(prompt), promptBytes);
   assert.deepEqual(await readFile(proof), proofBytes);
 });
+
+test('offline replay re-anchors judge excerpts that only drop emphasis, and still refuses altered words', async (context) => {
+  const { directory, evaluator, fixtureRevision, fixture, content } = await fixtureHarness(context);
+  // A scorer revision with the pinned scorer's contract: every unsupported-claim excerpt must be in the report.
+  const strict = path.join(evaluator, 'scripts/legal-benchmark/score.mjs');
+  await writeFile(strict, `const fold = (text) => text.replace(/\\s+/gu, ' ').trim();
+export const grade = ({ report }, verdict) => {
+  for (const claim of verdict.unsupported_claims) {
+    if (!fold(report).includes(fold(claim.excerpt))) throw new Error('Invalid judge proof: unsupported claim with report excerpt');
+  }
+  return { score: verdict.score, unsupported: verdict.unsupported_claims.length };
+};`);
+  const git = (...args) => execFileSync('git', ['-C', evaluator, ...args], { encoding: 'utf8' }).trim();
+  git('add', '.');
+  git('commit', '-qm', 'Strict synthetic scorer');
+  const scorerRevision = git('rev-parse', 'HEAD');
+  const shared = await loadHarness(evaluator, { fixtureRevision }, path.join(directory, 'trusted'));
+  const evidence = path.join(directory, 'private');
+  const caseDir = path.join(evidence, runId, fixture.workflow);
+  await mkdir(caseDir, { recursive: true, mode: 0o700 });
+  await chmod(evidence, 0o700);
+  const report = '# Synthetic report\n\n**Section 4 (Assignment):** Requires prior written consent.\nMultiply 2 * 3 units.';
+  const date = '2000-01-01T00:00:00.000Z';
+  const record = {
+    stack: 'pi', run_id: runId, workflow: fixture.workflow, showcase_case: fixture.showcase_case,
+    fixture_revision: fixtureRevision, status: 'completed',
+    input: { documents: [{ document: 'D1', name: 'source.md', file_sha256: sha256(content), input_text_sha256: sha256(content) }] },
+    runs: [{ workflow: fixture.workflow, status: 'completed', started_at: date, completed_at: date,
+      report: report + '\n\n## Guard outcome', metrics: { requests: [] },
+      checkpoints: [], guards: [], steps: [{ type: 'node_completed', label: 'summary-generation', detail: report }] }],
+  };
+  const prompt = shared.buildPrompt({ fixture, sources: shared.sources[fixture.workflow], report });
+  const recordBytes = JSON.stringify(record);
+  await writeFile(path.join(caseDir, 'record.json'), recordBytes, { mode: 0o600 });
+  await writeFile(path.join(caseDir, 'judge-prompt.txt'), prompt, { mode: 0o600 });
+  await writeJson(path.join(caseDir, 'input-proof.json'), { record_sha256: sha256(recordBytes), prompt_sha256: sha256(prompt), documents: record.input.documents });
+  const judge = async (excerpts) => {
+    const bytes = JSON.stringify({ prompt_sha256: sha256(prompt), envelope: { modelUsage: { 'saved-judge': {} },
+      structured_output: { score: 5, unsupported_claims: excerpts.map((excerpt) => ({ excerpt })) } } });
+    await writeFile(path.join(caseDir, 'judge.json'), bytes, { mode: 0o600 });
+    return bytes;
+  };
+  const replay = () => spawnSync(process.execPath, [cli, 'replay', `--evaluator=${evaluator}`, `--fixture-revision=${fixtureRevision}`,
+    `--scorer-revision=${scorerRevision}`, `--evidence=${evidence}`, `--run=${runId}`, `--case=${fixture.workflow}`,
+    '--judge-model=saved-judge'], { encoding: 'utf8' });
+  const resultFile = path.join(caseDir, `replay-${scorerRevision}.json`);
+
+  const saved = await judge(['Section 4 (Assignment): Requires prior written consent.', 'Multiply 2 * 3 units.']);
+  const accepted = replay();
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const result = JSON.parse(await readFile(resultFile, 'utf8'));
+  assert.equal(result.unsupported, 2);
+  assert.deepEqual(result.provenance.judge_excerpt_anchoring, { revision: 'emphasis-tolerant-v1', reanchored: 1 });
+  assert.equal(result.provenance.judge_response_sha256, sha256(saved), 'the saved verdict bytes are what the scorecard binds');
+  assert.equal(await readFile(path.join(caseDir, 'judge.json'), 'utf8'), saved, 'the saved verdict is not rewritten');
+
+  for (const altered of [
+    'Section 4 (Assignment): Requires prior oral consent.',
+    'Section 4 (Assignment): Requires the prior written consent.',
+    'Section 4 (Assignment): Requires written consent.',
+    'Multiply 2 3 units.',
+  ]) {
+    await rm(resultFile, { force: true });
+    await judge([altered]);
+    const refused = replay();
+    assert.equal(refused.status, 1, altered);
+    assert.match(refused.stderr, /Invalid judge proof/);
+  }
+});

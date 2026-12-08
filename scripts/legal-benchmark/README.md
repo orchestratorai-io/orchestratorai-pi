@@ -153,6 +153,8 @@ node scripts/legal-benchmark/run.mjs replay \
   --evidence="$evidence" --run="$run" --case="$case_id" --judge-model="$judge_model"
 ```
 
+Judges sometimes quote report text without its Markdown emphasis, for example `Section 4 (Assignment): Requires` for `**Section 4 (Assignment):** Requires`. Before grading, replay re-anchors each judge excerpt that is not already in the report to the exact report span it matches once `*` emphasis markers are ignored (`judge-excerpts.mjs`). Words, numbers, punctuation and order must match exactly and the span must start and end on whole tokens; a `*` with spaces on both sides (`2 * 3`) or inside a word or number stays literal. The pinned scorer then checks the span with its own rules, the saved verdict is not rewritten, and the output records how many excerpts were re-anchored under `provenance.judge_excerpt_anchoring`.
+
 To apply a shared scorer correction, add `--scorer-revision="$corrected_scorer_commit"` while keeping the fixture pin and saved verdict the same. Each scorer writes a separate `replay-<scorer-commit>.json`. The output records both pins and the scorer digest. Compare both stacks only under the same scoring revision. An offline replay verifies the saved evidence and calculation. A single accepted generation per case establishes a baseline on synthetic material. The benchmark does not establish repeatability or attorney calibration.
 
 ```sh
