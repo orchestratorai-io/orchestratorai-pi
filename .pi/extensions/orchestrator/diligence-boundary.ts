@@ -243,14 +243,45 @@ export function bindInventory(value: unknown, cwd: string, project: string, pins
   return { documents, sources, coverage, perDocumentBytes };
 }
 
-/** Find a contiguous, delivered fragment of a rejected quote to offer for reconsideration. */
-function exactQuoteExcerpt(source: string, rejected: string, witnessed: (value: string) => boolean): string | undefined {
+/**
+ * Quotation marks folded to one character, one UTF-16 unit for one, so an index in the folded
+ * text is the same index in the original: a straight ' or " in a rejected quote still finds the
+ * source's own marks, and the fragment offered is always sliced from the source itself.
+ */
+const foldQuoteMarks = (text: string) => text.replace(/['"\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F\u2032\u2033]/gu, "\"");
+
+/**
+ * Find a contiguous, delivered fragment of a rejected quote to offer for reconsideration. The
+ * fragment is always exact source text. With `names`, only a fragment naming it verbatim counts.
+ */
+function exactQuoteExcerpt(source: string, rejected: string, witnessed: (value: string) => boolean, names?: string): string | undefined {
+  const folded = foldQuoteMarks(source);
   const words = [...rejected.matchAll(/\S+/gu)];
   for (let count = words.length; count >= 4; count--) {
     for (let i = 0; i + count <= words.length; i++) {
       const last = words[i + count - 1];
       const excerpt = rejected.slice(words[i].index, last.index + last[0].length);
-      if (!/\r|\n/u.test(excerpt) && source.includes(excerpt) && witnessed(excerpt)) return excerpt;
+      if (/\r|\n/u.test(excerpt)) continue;
+      const target = foldQuoteMarks(excerpt);
+      for (let at = folded.indexOf(target); at >= 0; at = folded.indexOf(target, at + 1)) {
+        const exact = source.slice(at, at + excerpt.length);
+        if (names !== undefined && !locateVerbatimQuote(exact, names)) continue;
+        if (witnessed(exact)) return exact;
+      }
+    }
+  }
+}
+
+/** The longest run of a missing material's own words that its quotation names verbatim, if any. */
+function namedMaterialFragment(material: string, quote: string): string | undefined {
+  const words = [...material.matchAll(/\S+/gu)];
+  for (let count = words.length; count >= 1; count--) {
+    for (let i = 0; i + count <= words.length; i++) {
+      const last = words[i + count - 1];
+      const run = material.slice(words[i].index, last.index + last[0].length)
+        .replace(/^[^\p{L}\p{N}$]+|[^\p{L}\p{N}%)]+$/gu, "")
+        .replace(/^\((?=[^)]*$)|(?<=^[^(]*)\)$/gu, "");
+      if (/[\p{L}\p{N}]{3}/u.test(run) && locateVerbatimQuote(quote, run)) return run;
     }
   }
 }
@@ -290,8 +321,19 @@ export function resultProblem(result: AnalystResult, source: Source, budget: num
     const fields = badLiterals.slice(0, 6);
     const fieldNames = fields.map(([field]) => field).join(", ");
     const excerpts = fields.flatMap(([field, value]) => {
-      const excerpt = field.endsWith(".quote") ? exactQuoteExcerpt(source.text, value, witnessed) : undefined;
-      return excerpt === undefined ? [] : [`${field}: ${JSON.stringify(excerpt)}`];
+      if (!field.endsWith(".quote")) return [];
+      // A missing material's quote must also name the material: prefer a fragment that does, and
+      // never offer one that drops the name without saying so.
+      const material = /^missingMaterials\[(\d+)\]/u.exec(field);
+      const name = material ? result.missingMaterials[Number(material[1])]?.material : undefined;
+      const naming = name?.trim() ? exactQuoteExcerpt(source.text, value, witnessed, name) : undefined;
+      const excerpt = naming ?? exactQuoteExcerpt(source.text, value, witnessed);
+      if (excerpt === undefined) return [];
+      const named = name !== undefined && naming === undefined ? namedMaterialFragment(name, excerpt) : undefined;
+      const note = name !== undefined && naming === undefined
+        ? ` (does not name the material ${JSON.stringify(name.slice(0, 60))} verbatim; ${named === undefined ? "name the material only with words the final quotation contains" : `it names ${JSON.stringify(named)}, so use that as the material if this passage supports it`})`
+        : "";
+      return [`${field}: ${JSON.stringify(excerpt)}${note}`];
     });
     const guidance = excerpts.length
       ? `\nExact delivered fragments. Use a fragment only if it supports the finding after any needed narrowing:\n${excerpts.join("\n")}`
@@ -307,10 +349,17 @@ export function resultProblem(result: AnalystResult, source: Source, budget: num
     return `Read the pinned source lines supporting each submitted source field and quotation. Unread field(s): ${fields}.`;
   }
   const badMissing = result.missingMaterials
-    .map(({ material, quote }, i) => (!locateVerbatimQuote(quote, material) ? `missingMaterials[${i}].material ("${material.slice(0, 60)}")` : undefined))
+    .map(({ material, quote }, i) => {
+      if (locateVerbatimQuote(quote, material)) return undefined;
+      const named = namedMaterialFragment(material, quote);
+      const hint = named === undefined
+        ? "its quotation names none of these words"
+        : `its quotation names only ${JSON.stringify(named)}`;
+      return `missingMaterials[${i}].material (${JSON.stringify(material.slice(0, 60))}: ${hint})`;
+    })
     .filter((entry): entry is string => entry !== undefined);
   if (badMissing.length) {
-    return `Each missing material must be named verbatim, on whole words, in its supporting quotation. Fix: ${badMissing.slice(0, 4).join(", ")}, or move unresolved questions to unsupported and call pi_agents_submit_result again.`;
+    return `Each missing material must be named verbatim, on whole words, in its supporting quotation. Fix: ${badMissing.slice(0, 4).join(", ")}. Keep the same quotation and copy the material name from its words, or quote one exact passage that both names the material and states it is missing, or move unresolved questions to unsupported, then call pi_agents_submit_result again.`;
   }
 }
 

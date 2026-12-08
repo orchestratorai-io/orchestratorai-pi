@@ -350,6 +350,65 @@ test("rejected quotes suggest only contiguous delivered source text", () => {
   assert.match(resultProblem(result, pin, 1, () => true) ?? "", /by \d+ bytes after quote selections are expanded/);
 });
 
+test("a rejected missing-material quote is offered as exact source text that still names the material", () => {
+  const original = 'Schedule B defining "permitted liens" has not been finalized. The parties must agree whether "permitted liens" covers (i) tax liens, (ii) purchase-money liens, or (iii) statutory liens.\n';
+  const pin = { ...source(doc), text: original };
+  const result: AnalystResult = {
+    ...reviewed(pin),
+    findings: [],
+    missingMaterials: [{
+      material: "Schedule B",
+      // Straight single quotes for the source's double quotes, and "..." joining two passages.
+      quote: "Schedule B defining 'permitted liens' has not been finalized. The parties must agree whether 'permitted liens' covers (i) tax liens... or (iii) statutory liens.",
+    }],
+  };
+  const message = resultProblem(result, pin, 4000, value => original.includes(value)) ?? "";
+  const offered = /missingMaterials\[0\]\.quote: ("(?:[^"\\]|\\.)*")/u.exec(message);
+  assert.ok(offered, message);
+  const fragment = JSON.parse(offered[1]) as string;
+  assert.ok(original.includes(fragment), "the offered fragment is not exact source text");
+  assert.match(fragment, /^Schedule B defining "permitted liens" has not been finalized\./u);
+  result.missingMaterials[0].material = "Schedule B (Lien Register)";
+  assert.match(resultProblem(result, pin, 4000, value => original.includes(value)) ?? "",
+    /\(does not name the material "Schedule B \(Lien Register\)" verbatim; it names "Schedule B", so use that as the material/u);
+  result.missingMaterials[0].material = "Schedule B";
+  // Following the offer clears both the verbatim rule and the material-name rule.
+  result.missingMaterials[0].quote = fragment;
+  assert.equal(resultProblem(result, pin, 4000, value => original.includes(value)), undefined);
+  // Quote-mark folding only locates text: an unfixed quote is still rejected.
+  result.missingMaterials[0].quote = "Schedule B defining 'permitted liens' has not been finalized.";
+  assert.match(resultProblem(result, pin, 4000, () => true) ?? "", /verbatim from the pinned original/);
+});
+
+test("a fragment that drops the missing material's name says so", () => {
+  const original = "The parties must agree prior to execution whether the lien register is complete. Schedule B is attached.\n";
+  const pin = { ...source(doc), text: original };
+  const result: AnalystResult = {
+    ...reviewed(pin),
+    findings: [],
+    missingMaterials: [{ material: "Schedule B", quote: "Schedule B was never delivered. The parties must agree prior to execution whether" }],
+  };
+  const message = resultProblem(result, pin, 4000, () => true) ?? "";
+  assert.match(message, /missingMaterials\[0\]\.quote: "The parties must agree prior to execution whether" \(does not name the material "Schedule B" verbatim/u);
+});
+
+test("a missing material not named in its quotation is told which of its words the quotation names", () => {
+  const text = 'Schedule B defining "permitted liens" has not been finalized.\n';
+  const pin = source(doc, text);
+  const missing = (material: string): AnalystResult => ({
+    ...reviewed(pin), findings: [], missingMaterials: [{ material, quote: 'Schedule B defining "permitted liens" has not been finalized.' }],
+  });
+  const problem = (result: AnalystResult) => resultProblem(result, pin, 4000, () => true) ?? "";
+  assert.equal(resultProblem(missing("Schedule B"), pin, 4000, () => true), undefined);
+  assert.match(problem(missing("Schedule B (Lien Register)")),
+    /missingMaterials\[0\]\.material \("Schedule B \(Lien Register\)": its quotation names only "Schedule B"\)/u);
+  assert.match(problem(missing("Schedule B — Lien Register")), /its quotation names only "Schedule B"/u);
+  assert.match(problem(missing("Escrow agreement")), /its quotation names none of these words/u);
+  assert.match(problem(missing("Schedule B (Lien Register)")), /Keep the same quotation and copy the material name from its words/u);
+  // The hint never relaxes the rule: a partial name is still rejected.
+  assert.match(problem(missing("Schedule B (Lien Register)")), /named verbatim, on whole words/u);
+});
+
 test("analyst retries include schema-invalid submissions and stop with a native error", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-analyst-retries-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
