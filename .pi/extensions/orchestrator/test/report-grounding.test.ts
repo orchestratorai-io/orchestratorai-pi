@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { extractAnalystJson } from "../diligence-analyst.ts";
 import { resultProblem } from "../diligence-boundary.ts";
-import { buildVerifiedDiligenceQuotes, closestSourceLine, EMPTY_TURN_PROMPT, registerReportGrounding, sanitizeUnverifiedQuotes, validateReportGrounding } from "../report-grounding.ts";
+import { buildVerifiedDiligenceQuotes, closestSourceLine, EMPTY_TURN_PROMPT, extractAdaptedMarkdown, registerReportGrounding, sanitizeUnverifiedQuotes, validateReportGrounding } from "../report-grounding.ts";
 import { createSourceManifest } from "../follow-up-sources.ts";
 import { RunStore } from "../store.ts";
 import { RESULT_RECOVERY_PROMPT } from "../submission-recovery.ts";
@@ -991,4 +991,35 @@ test("validateReportGrounding never reads an attachment reference across two sep
     validateReportGrounding(draft, docs, { checkChecklist: false }).filter((issue) => /Exhibit B/.test(issue.message));
   assert.equal(missing([terms, annex]).length, 1);
   assert.equal(missing([{ ...terms, text: terms.text + " B." }, annex]).length, 0);
+});
+
+test("extractAdaptedMarkdown fails closed on JSON that is not a clean result envelope and checks length after the lead is dropped", () => {
+  const report = { workflow: "due-diligence", step: "report", checkChecklist: true, validate: true, maxAdapted: 24_000, requiredHeading: "# Due diligence - " } as const;
+  const synthesis = { workflow: "due-diligence", step: "synthesis", checkChecklist: false, validate: true, maxAdapted: 20_000 } as const;
+  const filler = "The target holds the contracts listed in the record and no further obligations were found. ".repeat(4).trim();
+  const reportMd = `# Due diligence - Acme\n\n## Findings\n\n${filler}`;
+  const synthMd = `### Heading\n\n${filler}`;
+
+  const bad = (md: string) => [
+    `{"result": ${JSON.stringify(md).slice(0, -20)}`,
+    `{"result": ${JSON.stringify(md)}, "note": "done"}`,
+    `{"error": "could not finish", "detail": ${JSON.stringify(md)}}`,
+    "```json\n" + `{"result": ${JSON.stringify(md).slice(0, -5)}\n` + "```",
+    "```json\n" + `{"result": ${JSON.stringify(md)}`,
+    "```\n" + `{"result": ${JSON.stringify(md)}, "extra": 1}\n` + "```",
+    `{"result": "intro\n${md}`,
+  ];
+  for (const [stage, md] of [[report, reportMd], [synthesis, synthMd]] as const) {
+    for (const text of bad(md)) assert.equal(extractAdaptedMarkdown(text, stage), undefined, text.slice(0, 60));
+    assert.equal(extractAdaptedMarkdown(JSON.stringify({ result: md }), stage), md);
+    assert.equal(extractAdaptedMarkdown("```json\n" + JSON.stringify({ result: md }) + "\n```", stage), md);
+    assert.equal(extractAdaptedMarkdown(md, stage), md);
+    assert.equal(extractAdaptedMarkdown("```markdown\n" + md + "\n```", stage), md);
+  }
+  assert.equal(extractAdaptedMarkdown(`Here is the report:\n${reportMd}`, report), reportMd);
+  assert.equal(extractAdaptedMarkdown(`Here is the synthesis:\n\n${synthMd}`, synthesis), synthMd);
+
+  const lead = "Preamble ".repeat(40).trim();
+  assert.equal(extractAdaptedMarkdown(`${lead}\n# Due diligence - Acme\n\nShort.`, report), undefined);
+  assert.equal(extractAdaptedMarkdown(`${lead.slice(0, 300)}:\n\n### Heading\n\nShort.`, synthesis), undefined);
 });

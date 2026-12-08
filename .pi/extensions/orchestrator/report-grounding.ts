@@ -799,14 +799,24 @@ function printedResultEnvelope(text: string): string | undefined {
   return keys.length === 1 && keys[0] === "result" && typeof result === "string" ? result : undefined;
 }
 
+/** A turn that opens as a JSON object, bare or inside a ```json or generic code fence. */
+function looksLikeJson(text: string): boolean {
+  if (text.startsWith("{")) return true;
+  if (/^```json\b/i.test(text)) return true;
+  const generic = /^```[ \t]*\r?\n/.exec(text);
+  return !!generic && text.slice(generic[0].length).trimStart().startsWith("{");
+}
+
 /** Extract a clean Markdown deliverable from an assistant stop-text turn, stripping any outer markdown fence or brief preamble before a required heading. */
 export function extractAdaptedMarkdown(raw: string, stage: StageInfo): string | undefined {
   let trimmed = raw.trim();
   const printed = printedResultEnvelope(trimmed);
   if (printed !== undefined) trimmed = printed.trim();
+  // JSON that is not a clean result envelope (malformed, truncated, extra keys, an error
+  // envelope) is never a deliverable: fail closed instead of mining headings out of it.
+  else if (looksLikeJson(trimmed)) return;
   const fenced = /^```(?:markdown|md)?\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
   if (fenced) trimmed = fenced[1].trim();
-  if (trimmed.length < 200) return;
   let body = trimmed;
   if (stage.requiredHeading) {
     const idx = trimmed.indexOf(stage.requiredHeading);
@@ -820,7 +830,7 @@ export function extractAdaptedMarkdown(raw: string, stage: StageInfo): string | 
     const lead = body.slice(0, heading.index).trim();
     if (lead && lead.length <= 400 && !/\r?\n/.test(lead) && lead.endsWith(":")) body = body.slice(heading.index).trim();
   }
-  if (body.length > stage.maxAdapted) return;
+  if (body.length < 200 || body.length > stage.maxAdapted) return;
   return body;
 }
 
