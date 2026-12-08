@@ -1,7 +1,119 @@
 #!/bin/sh
 set -eu
 
-runtime_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# PATH is rebuilt before any outside program runs. Only absolute folders are
+# kept: an empty entry, `.`, `bin` or `./bin` is looked up from the current
+# folder (usually the workspace), so a planted `node`, `dirname` or `pi` there
+# could run in place of the real one. An entry with a `..` component or a CR or
+# LF is dropped too, as Swift's PiEnvironment.isSafePathEntry does. A `:` can
+# never appear inside a split entry, so a folder added below is checked for it.
+nl='
+'
+cr=$(printf '\r')
+
+pi_safe_dir() {
+  case "$1" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *:* | *"$nl"* | *"$cr"* | */../* | */..) return 1 ;;
+  esac
+  return 0
+}
+
+pi_path=
+pi_add_dir() {
+  pi_safe_dir "$1" || return 0
+  case ":$pi_path:" in
+    *":$1:"*) return 0 ;;
+  esac
+  if [ -z "$pi_path" ]; then pi_path=$1; else pi_path=$pi_path:$1; fi
+}
+
+# The launcher's own folder goes first so delegated children invoked as `pi`
+# stay on this launcher. It is found without `dirname`, which would be looked
+# up through the unchecked PATH.
+case "$0" in
+  */*) runtime_dir=${0%/*} ;;
+  *) runtime_dir=. ;;
+esac
+[ -n "$runtime_dir" ] || runtime_dir=/
+runtime_dir=$(CDPATH= cd -- "$runtime_dir" && pwd)
+pi_add_dir "$runtime_dir"
+
+# Split by hand: no IFS field splitting, so no globbing and no lost or extra
+# empty fields from a leading, trailing or doubled `:`.
+pi_rest=${PATH-/usr/bin:/bin}:
+while [ -n "$pi_rest" ]; do
+  pi_add_dir "${pi_rest%%:*}"
+  pi_rest=${pi_rest#*:}
+done
+
+pi_add_dir /opt/homebrew/bin
+pi_add_dir /usr/local/bin
+
+# nvm's installed Node versions, newest first by numeric (major, minor, patch).
+# `.nvm`, `versions`, `node`, each version folder and its `bin` must be real
+# folders, not links, and only names of the exact form v<digits>.<digits>.<digits>
+# (1 to 9 digits each) count. At most 512 version folders are looked at.
+pi_nvm_versions=
+pi_nvm_node=${HOME-}/.nvm/versions/node
+if [ -n "${HOME-}" ] && pi_safe_dir "$pi_nvm_node" \
+  && [ ! -L "$HOME/.nvm" ] && [ -d "$HOME/.nvm" ] \
+  && [ ! -L "$HOME/.nvm/versions" ] && [ -d "$HOME/.nvm/versions" ] \
+  && [ ! -L "$pi_nvm_node" ] && [ -d "$pi_nvm_node" ]; then
+  pi_count=0
+  for pi_entry in "$pi_nvm_node"/v*; do
+    pi_count=$((pi_count + 1))
+    [ "$pi_count" -le 512 ] || break
+    pi_name=${pi_entry##*/}
+    pi_digits=${pi_name#v}
+    case "$pi_digits" in
+      "" | *[!0-9.]* | .* | *. | *..*) continue ;;
+    esac
+    pi_major=${pi_digits%%.*}
+    pi_minor_patch=${pi_digits#*.}
+    [ "$pi_minor_patch" != "$pi_digits" ] || continue
+    pi_minor=${pi_minor_patch%%.*}
+    pi_patch=${pi_minor_patch#*.}
+    [ "$pi_patch" != "$pi_minor_patch" ] || continue
+    case "$pi_patch" in *.*) continue ;; esac
+    [ "${#pi_major}" -le 9 ] && [ "${#pi_minor}" -le 9 ] && [ "${#pi_patch}" -le 9 ] || continue
+    [ ! -L "$pi_entry" ] && [ -d "$pi_entry" ] || continue
+    [ ! -L "$pi_entry/bin" ] && [ -d "$pi_entry/bin" ] || continue
+    pi_nvm_versions="$pi_nvm_versions $pi_name"
+  done
+fi
+
+# Repeatedly take the highest remaining version. Names are checked above, so
+# they hold no spaces or glob characters and split safely.
+while [ -n "$pi_nvm_versions" ]; do
+  pi_best=
+  for pi_name in $pi_nvm_versions; do
+    if [ -z "$pi_best" ]; then pi_best=$pi_name; continue; fi
+    pi_a=${pi_name#v} pi_b=${pi_best#v}
+    pi_a1=${pi_a%%.*} pi_b1=${pi_b%%.*}
+    pi_a=${pi_a#*.} pi_b=${pi_b#*.}
+    pi_a2=${pi_a%%.*} pi_b2=${pi_b%%.*}
+    pi_a3=${pi_a#*.} pi_b3=${pi_b#*.}
+    if [ "$pi_a1" -gt "$pi_b1" ] \
+      || { [ "$pi_a1" -eq "$pi_b1" ] && [ "$pi_a2" -gt "$pi_b2" ]; } \
+      || { [ "$pi_a1" -eq "$pi_b1" ] && [ "$pi_a2" -eq "$pi_b2" ] && [ "$pi_a3" -gt "$pi_b3" ]; }; then
+      pi_best=$pi_name
+    fi
+  done
+  pi_add_dir "$pi_nvm_node/$pi_best/bin"
+  pi_left=
+  for pi_name in $pi_nvm_versions; do
+    [ "$pi_name" = "$pi_best" ] || pi_left="$pi_left $pi_name"
+  done
+  pi_nvm_versions=$pi_left
+done
+
+PATH=$pi_path
+export PATH
+
 node_bin=$(command -v node) || {
   echo "Pi runtime preflight: Node 22.19.0 or newer is required. Select a supported Node on PATH." >&2
   exit 78
@@ -10,9 +122,4 @@ if [ "${1:-}" = "--check" ]; then
   exec "$node_bin" "$runtime_dir/preflight.cjs" --check
 fi
 "$node_bin" "$runtime_dir/preflight.cjs" || exit 78
-# pi-agents invokes delegated Pi by name. Keep every child on this same launcher.
-case "$PATH" in
-  "$runtime_dir":*) ;;
-  *) PATH="$runtime_dir:$PATH"; export PATH ;;
-esac
 exec "$node_bin" "$runtime_dir/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" "$@"

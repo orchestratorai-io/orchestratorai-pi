@@ -145,6 +145,91 @@ test("checks leading, following and enumerated exceptions at the rule level", ()
   }
 });
 
+test("an express unless condition qualifies the source rule it belongs to", () => {
+  const rule = "The tenant has exclusive use of the freight elevator";
+  const condition = "unless the fire alarm sounds";
+  const claim = "Section 73.4 states that the tenant has exclusive use of the freight elevator";
+  const sourceWithClause = (text: string) => [{
+    name: "freight-access.md", text: `## Section 73.4 — Freight access\n${text}`,
+  }];
+  for (const text of [
+    `${rule} ${condition}.`,
+    `Unless the fire alarm sounds, the tenant has exclusive use of the freight elevator.`,
+    `${rule}; ${condition}.`,
+    `${rule}.\n(a) Unless the fire alarm sounds.`,
+  ]) {
+    const docs = sourceWithClause(text);
+    const problems = exceptions(`${claim}.`, docs);
+    assert.equal(problems.length, 1, text);
+    assert.match(problems[0].message, /Section 73\.4 in `freight-access\.md`/);
+    assert.ok(validateReportGrounding(`${claim}.`, docs).some(({ message }) => message === problems[0].message));
+    assert.deepEqual(issuesFor(`${claim} ${condition}.`, docs), [], text);
+  }
+
+  const separateRule = `${rule}; the custodian may open the loading bay unless the fire alarm sounds.`;
+  assert.deepEqual(issuesFor(`${claim}.`, sourceWithClause(separateRule)), []);
+});
+
+test("a condition introduced by only if, when, or while limits the categorical rule", () => {
+  const rule = "the operator has exclusive access to the instrument cabinet";
+  const claim = `Section 46.8 states that ${rule}`;
+  const docsFor = (text: string) => [{
+    name: "instrument-access.md", text: `## Section 46.8 — Access\n${text}`,
+  }];
+  for (const [source, qualification] of [
+    [`${rule} only if the supervisor issues written clearance.`, "only if the supervisor issues written clearance"],
+    [`Only when the supervisory console displays a green indicator, ${rule}.`,
+      "only when the supervisory console displays a green indicator"],
+    [`${rule}; but only while the ventilation system is running.`, "only while the ventilation system is running"],
+    [`${rule}.\n(a) Only while the ventilation system is running.`, "only while the ventilation system is running"],
+  ]) {
+    const docs = docsFor(source);
+    const problems = exceptions(`${claim}.`, docs);
+    assert.equal(problems.length, 1, source);
+    assert.match(problems[0].message, /Section 46\.8 in `instrument-access\.md`/);
+    assert.ok(validateReportGrounding(`${claim}.`, docs).some(({ message }) => message === problems[0].message));
+    assert.deepEqual(issuesFor(`${claim} ${qualification}.`, docs), [], source);
+    assert.deepEqual(validateReportGrounding(`${claim} ${qualification}.`, docs), [], source);
+  }
+
+  const independent = `${rule}; the custodian may close the enclosure only if the supervisor issues written clearance.`;
+  assert.deepEqual(issuesFor(`${claim}.`, docsFor(independent)), []);
+  assert.deepEqual(validateReportGrounding(`${claim}.`, docsFor(independent)), []);
+});
+
+test("provided always that limits the categorical rule it qualifies", () => {
+  const rule = "the licensee has exclusive access to the calibration chamber";
+  const claim = `Section 24.6 states that ${rule}`;
+  const condition = "the ventilation system remains operational";
+  const docsFor = (text: string) => [{
+    name: "facility-licence.md", text: `## Section 24.6 — Chamber access\n${text}`,
+  }];
+  for (const source of [
+    `${rule}, provided always that ${condition}.`,
+    `Provided always that ${condition}, ${rule}.`,
+    `${rule}; provided always that ${condition}.`,
+    `${rule}.\n(a) Provided always that ${condition}.`,
+  ]) {
+    const docs = docsFor(source);
+    const problems = exceptions(`${claim}.`, docs);
+    assert.equal(problems.length, 1, source);
+    assert.match(problems[0].message, /Section 24\.6 in `facility-licence\.md`/);
+    assert.ok(validateReportGrounding(`${claim}.`, docs).some(({ message }) => message === problems[0].message));
+    for (const qualified of [
+      `${claim}, provided always that ${condition}.`,
+      `${claim} only while ${condition}.`,
+      `${claim}. Provided always that ${condition}.`,
+    ]) {
+      assert.deepEqual(issuesFor(qualified, docs), [], qualified);
+      assert.deepEqual(validateReportGrounding(qualified, docs), [], qualified);
+    }
+  }
+
+  const independent = docsFor(`${rule}; the custodian may run a pressure test, provided always that ${condition}.`);
+  assert.deepEqual(issuesFor(`${claim}.`, independent), []);
+  assert.deepEqual(validateReportGrounding(`${claim}.`, independent), []);
+});
+
 test("retains scoped exceptions and avoids borrowing qualifications from adjacent rules", () => {
   const doc = { name: "access-protocols.md", text: `## Section 55.31 — Access
 Access to the service tunnel is unconditional.
@@ -217,6 +302,34 @@ File the signed calibration certificate within sixteen days after dismantling th
   assert.equal(structural("Clause 51.7 requires filing the signed calibration certificate within 6 days after dismantling the drive assembly.", [doc]).length, 0);
   assert.match(structural("Clause 51.7 requires sending the signed calibration certificate within 20 days.", [doc])[0]?.message,
     /Clause 51\.7 .*Clause 51\.8/);
+});
+
+test("a period split across two cited clauses is not the period the clause states", () => {
+  // Cited passages are joined with a blank line, which the quantity reader treats as a hard break:
+  // a clause ending "by day twelve" and one starting "months of storage" never read as "twelve months",
+  // whether a semicolon or a paragraph break with no closing punctuation separates them.
+  const doc = { name: "pump-servicing.md", text: `## Clause 61.1
+Return the spare impeller assembly to the depot by day twelve; months of storage after that are charged to the operator.
+## Clause 61.2
+Return the spare impeller assembly to the depot within twelve months.` };
+  assert.match(structural("Clause 61.1 requires returning the spare impeller assembly to the depot within twelve months.", [doc])[0]?.message,
+    /Clause 61\.1 .*Clause 61\.2/);
+  const paragraphs = { ...doc, text: doc.text.replace("day twelve; months", "day twelve\n\nMonths") };
+  assert.match(structural("Clause 61.1 requires returning the spare impeller assembly to the depot within twelve months.", [paragraphs])[0]?.message,
+    /Clause 61\.1 .*Clause 61\.2/);
+  // A period stated whole at the very end, or the very start, of one cited sentence still grounds.
+  const atEnd = { name: "pump-servicing.md", text: `## Clause 61.1
+Return the spare impeller assembly to the depot within twelve months.
+Storage after that is charged to the operator.
+## Clause 61.2
+Return the spare impeller assembly to the depot within eighteen months.` };
+  assert.equal(structural("Clause 61.1 requires returning the spare impeller assembly to the depot within twelve months.", [atEnd]).length, 0);
+  const atStart = { name: "pump-servicing.md", text: `## Clause 61.1
+Storage is charged to the operator after the return.
+Twelve months is the deadline to return the spare impeller assembly to the depot.
+## Clause 61.2
+Eighteen months is the deadline to return the spare impeller assembly to the depot.` };
+  assert.equal(structural("Clause 61.1 sets twelve months as the deadline to return the spare impeller assembly to the depot.", [atStart]).length, 0);
 });
 
 test("a sibling with equal lexical overlap cannot displace the cited clause", () => {

@@ -4,11 +4,11 @@ import { termMismatch } from "./quantities.ts";
 
 const LABEL = /(?<![\p{L}\p{N}-])(?:(?<modifier>disclosure|amended(?:\s+and\s+restated)?|restated|supplemental|revised)\s+)?(?<kind>sections?|sec\.?|articles?|clauses?|schedules?|exhibits?|annex(?:es)?|appendix|appendices|§)(?:(?<=§)\s*|\s+)(?<id>\d+(?:\.\d+)*(?:[A-Z](?![a-z]))?(?:\([a-z0-9]+\))*|[A-Z]{1,8}(?:[-.]\d+(?:\.\d+)*)?)(?![\p{L}\p{N}]|\.\d|\([a-z0-9]+\))/giu;
 const BARE_HEADING = /^(\d+(?:\.\d+)+(?:\([a-z0-9]+\))*)\.?\s+(?=[\p{Lu}])/u;
-const QUALIFIER = /\b(?:except(?:ing)?(?:\s+(?:that|for))?|other\s+than|subject\s+to|exclud(?:ing|es?|ed)|save\s+for|provided(?:,\s*however,)?\s+that)\b/i;
+const QUALIFIER = /\b(?:except(?:ing)?(?:\s+(?:that|for))?|unless|(?:but\s+)?only\s+(?:if|when|while)|other\s+than|subject\s+to|exclud(?:ing|es?|ed)|save\s+for|provided(?:,\s*however,|\s+always)?\s+that)\b/i;
 const DRAFT_QUALIFIER = new RegExp(
   String.raw`(?:^|[,;(]\s*)(?<carved>with\s+[^,;().]+?\bcarved\s+out|[^,;().]+?\b(?:is|are)\s+carved\s+out)\b|` +
   QUALIFIER.source +
-  String.raw`|\b(?:unless|outside(?:\s+of)?|only\s+(?:if|when|while)|conditional\s+on|apart\s+from|aside\s+from|this\s+does\s+not\s+apply\s+to|exceptions?|carve-?outs?|carv(?:e|ed|ing)\s+out|subject\s+only\s+to)\b`,
+  String.raw`|\b(?:outside(?:\s+of)?|conditional\s+on|apart\s+from|aside\s+from|this\s+does\s+not\s+apply\s+to|exceptions?|carve-?outs?|carv(?:e|ed|ing)\s+out|subject\s+only\s+to)\b`,
   "i",
 );
 const CONTINUED_QUALIFIER = /^(?:[\s*_'"`“>]+|(?:[-+]\s+|\(?[a-z0-9]+[.)]\s+))*(?:(?:however|nevertheless)[,\s]+)?/i;
@@ -340,6 +340,8 @@ export function buildClausePrecisionIndex(docs: readonly Doc[]) {
         if (match) {
           const { entry, heading } = match;
           const overlapsQuote = (candidate: Passage) => quotes.some(quote => locateVerbatimQuote(candidate.text, quote));
+          // A blank line is a hard break to the quantity reader, so no period or rate reads across two
+          // cited passages ("by day twelve" + "months of storage" is not "twelve months"). Keep it blank.
           const citedText = heading.passages.map(candidate => candidate.text).join("\n\n");
           const citedMismatch = termMismatch(claimText, citedText);
           const claimSize = new Set(claim).size;

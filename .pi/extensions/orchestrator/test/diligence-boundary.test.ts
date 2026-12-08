@@ -112,6 +112,14 @@ test("delivery requires pinned read bytes and supports legitimate continuation a
   assert.equal(resultProblem(reviewed(pin), pin, 1024, value => ranges.some(r => text.slice(r.start, r.end).includes(value))), undefined);
 });
 
+test("delivery accepts a native read truncated at the byte limit", () => {
+  const page = "Supporting records. ".repeat(1600);
+  const source = page + "\n" + "Additional records. ".repeat(1600);
+  const details = { truncation: { content: page, truncatedBy: "bytes" } };
+  const output = page + "\n\n[Showing lines 1-1 of 2 (50.0KB limit). Use offset=2 to continue.]";
+  assert.deepEqual(deliveredRead(source, {}, output, details), { start: 0, end: page.length });
+});
+
 test("exact selection copies a bounded literal or the entire unambiguous span between exact anchors", () => {
   const text = "NOVABRIDGE SOFTWARE INC.\n$6,001 thousand remains outstanding.\nNext section.";
   const whole = [{ start: 0, end: text.length }];
@@ -433,6 +441,33 @@ test("v2 resume requires completed coverage and preserves legacy partial invento
   assert.equal(buildResumeFlow({ ...run, flow_json: saved() }, partial, new Map(), root).resumeAt, 1);
 });
 
+test("pinned reads require successful canonical containment checks", t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "pi-pin-containment-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const room = path.join(root, "room");
+  const file = path.join(root, doc);
+  fs.mkdirSync(room);
+  fs.writeFileSync(file, "Financial results.\n");
+  const pins = [source(doc)];
+  const resolve = () => resolvePinnedSourcePath(doc, root, root, pins, [room]);
+
+  assert.equal(resolve(), file);
+  const realpath = fs.realpathSync.native;
+  let failedPath: string;
+  let canonicalFile = file;
+  t.mock.method(fs.realpathSync, "native", (input: string) => {
+    if (input === failedPath) throw Object.assign(new Error("Filesystem lookup failed"), { code: "ENOENT" });
+    if (input === file) return canonicalFile;
+    return realpath(input);
+  });
+  for (failedPath of [file, room]) {
+    assert.equal(resolve(), undefined);
+  }
+  failedPath = "";
+  canonicalFile = path.join(root, "other-room", "report.md");
+  assert.equal(resolve(), undefined);
+});
+
 test("resolvePinnedSourcePath safely resolves unprefixed matter-relative paths without escaping matter root", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-resolve-pinned-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -480,6 +515,11 @@ test("resolvePinnedSourcePath safely resolves unprefixed matter-relative paths w
   const okRead = { toolName: "read", toolCallId: "read-1", input: { path: "01-term-sheet.md", offset: 1, limit: 10 } };
   assert.equal(handlers.get("tool_call")!(okRead, ctx), undefined);
   assert.equal(okRead.input.path, path.join(realRoot, "room/01-term-sheet.md"));
+
+  const otherRead = { toolName: "read", toolCallId: "other-read", input: { path: "other.md", offset: 1, limit: 10 } };
+  assert.deepEqual(handlers.get("tool_call")!(otherRead, ctx), {
+    block: true, reason: 'Read only the requested pinned source "room/01-term-sheet.md".',
+  });
 
   const escapeRead = { toolName: "read", toolCallId: "read-2", input: { path: "../secret.md", offset: 1, limit: 10 } };
   const blocked = handlers.get("tool_call")!(escapeRead, ctx);

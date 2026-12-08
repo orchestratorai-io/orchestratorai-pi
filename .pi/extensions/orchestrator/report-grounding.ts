@@ -3,10 +3,11 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { attorneyChecklist, markdownLines } from "./attorney-checklist.ts";
 import { formatClaimVerificationBrief, parseRecordDocuments, verifyDraftClaims } from "./claim-verifier.ts";
-import { readPinnedSources } from "./follow-up-sources.ts";
-import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, splitSentences, type Doc } from "./guards.ts";
+import { readPinnedSources, type Source } from "./follow-up-sources.ts";
+import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, RECORD_BREAK, splitSentences, type Doc } from "./guards.ts";
 import { termMismatch } from "./quantities.ts";
 import type { RunStore } from "./store.ts";
+import { CORRUPT_FINDINGS, parseStoredJson } from "./stored-json.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
 const RESULT_TOOL = "pi_agents_submit_result";
@@ -525,7 +526,7 @@ export function validateReportGrounding(
   const fullRecord = [
     ...sources.map(({ text }) => text),
     ...(options.extraRecordText ? [options.extraRecordText] : []),
-  ].join("\n");
+  ].join(RECORD_BREAK);
   const badDates = missingDates(substantiveLines.join("\n"), fullRecord);
   if (badDates.length) {
     issues.push({
@@ -787,6 +788,10 @@ type SourceResolution =
   | { ok: true; sources: Doc[]; extraRecordText?: string; summaryOnly?: boolean }
   | { ok: false; error: string };
 
+function groundingDocument({ document, text, sha256 }: Source): Doc {
+  return { name: document, text, sha256 };
+}
+
 function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd: string) => RunStore): SourceResolution {
   try {
     const db = openStore(ctx.cwd);
@@ -802,9 +807,9 @@ function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd
       }
       const handoff = db.verifyDealMemoHandoff(run);
       const parentSources = handoff.parent
-        ? db.diligenceSourceContext(handoff.parent).filter(({ state }) => state === "searched").map(({ document, text }) => ({ name: document, text }))
+        ? db.diligenceSourceContext(handoff.parent).filter(({ state }) => state === "searched").map(groundingDocument)
         : [];
-      const sources = parentSources.length ? parentSources : [{ name: handoff.source.document, text: handoff.source.text }];
+      const sources = parentSources.length ? parentSources : [groundingDocument(handoff.source)];
       return { ok: true, sources, summaryOnly: !parentSources.length, extraRecordText: run.params_json ?? undefined };
     }
     if (stage.workflow === "due-diligence") {
@@ -813,7 +818,7 @@ function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd
       }
       const sources = readPinnedSources(db.projectDir, run.source_manifest_json)
         .filter(({ state }) => state === "searched")
-        .map(({ document, text }) => ({ name: document, text }));
+        .map(groundingDocument);
       if (!sources.length) {
         return { ok: false, error: "The pinned Due Diligence source manifest has no searched source documents to verify against." };
       }
@@ -823,7 +828,7 @@ function resolveSources(stage: StageInfo, ctx: ExtensionContext, openStore: (cwd
       if (run && run.workflow === "contract-review" && run.source_manifest_json) {
         const sources = readPinnedSources(db.projectDir, run.source_manifest_json)
           .filter(({ state }) => state === "searched")
-          .map(({ document, text }) => ({ name: document, text }));
+          .map(groundingDocument);
         if (!sources.length) {
           return { ok: false, error: "The pinned contract-review source manifest has no searched source documents to verify against." };
         }
@@ -878,12 +883,12 @@ export function buildVerifiedDiligenceQuotes(
 
     const searchedSources = readPinnedSources(db.projectDir, run.source_manifest_json)
       .filter(({ state }) => state === "searched")
-      .map(({ document, text }) => ({ name: document, text }));
+      .map(groundingDocument);
 
     let quotesBlock: string | undefined;
     const rawFindings = db.latestStepOutput(run.id, "analyse", "findings");
     if (rawFindings) {
-      const analysts: unknown = JSON.parse(rawFindings);
+      const analysts: unknown = parseStoredJson(rawFindings, CORRUPT_FINDINGS);
       if (!Array.isArray(analysts)) {
         warn(`Unexpected non-array diligence findings payload for run ${run.id}; skipping verified quote injection.`);
       } else if (analysts.length) {

@@ -14,6 +14,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { createSourceManifest, readPinnedSources, type Source } from "./follow-up-sources.ts";
 import { renderRevision, type FollowUpPass } from "./follow-up-report.ts";
+import { CorruptRecordError, isRecord, parseStoredJson } from "./stored-json.ts";
 
 export const STORE_RELATIVE_PATH = "data/orchestrator.sqlite";
 /** Title of the attorney's final-review checkpoint (RunStore.swift uses the same). */
@@ -295,6 +296,146 @@ interface DealMemoHandoff {
 const wrappedDiligence = "# Completed diligence report\n\n";
 const textDigest = (text: string) => createHash("sha256").update(text).digest("hex");
 const handoffError = (reason: string) => new Error(`Deal Memo handoff rejected: ${reason} Start a new Deal Memo from the intended diligence export.`);
+const HANDOFF_FORMATS = new Set<unknown>(["export", "draft", "wrapped-draft"]);
+const isText = (value: unknown): value is string => typeof value === "string";
+
+/** A saved handoff is null (a legacy row), a recorded rejection, or a pinned input; anything else is corrupt. */
+function savedHandoff(raw: string | null): DealMemoHandoff | { error: string } | null {
+  const unreadable = () => handoffError("The pinned Deal Memo input record is unreadable.");
+  let saved: unknown;
+  try {
+    saved = JSON.parse(raw ?? "null");
+  } catch {
+    throw unreadable();
+  }
+  if (saved === null) return null;
+  if (!isRecord(saved)) throw unreadable();
+  if ("error" in saved) {
+    if (!isText(saved.error)) throw unreadable();
+    return { error: saved.error };
+  }
+  const { document, inputSha256, parent } = saved;
+  if (!isText(document) || !isText(inputSha256)) throw unreadable();
+  if (parent === undefined) return { document, inputSha256 };
+  if (!isRecord(parent) || !isText(parent.id) || !isText(parent.exportSha256) || !HANDOFF_FORMATS.has(parent.format)) throw unreadable();
+  return { document, inputSha256, parent: { id: parent.id, exportSha256: parent.exportSha256, format: parent.format as HandoffFormat } };
+}
+
+const CORRUPT_PASS = "A saved partner follow-up pass for this run is corrupt. Its report revision cannot be rebuilt.";
+const SOURCE_STATES = new Set<unknown>(["searched", "unreadable", "limit_exceeded", "excluded"]);
+const FINDING_STATUSES = new Set<unknown>(["found", "partial", "not_found_in_record"]);
+const SEVERITIES = new Set<unknown>(["HIGH", "MEDIUM", "LOW", "INFO"]);
+
+/** Decode one saved pass, failing closed on anything renderRevision could misreport. */
+function savedPass(raw: string): FollowUpPass {
+  const pass = parseStoredJson(raw, CORRUPT_PASS);
+  const valid = isRecord(pass) && isText(pass.requestedBy) && isText(pass.requestedAt) && isText(pass.model) &&
+    Array.isArray(pass.sources) && pass.sources.every((source) => isRecord(source) && isText(source.document) &&
+      SOURCE_STATES.has(source.state) && (source.reason === undefined || isText(source.reason))) &&
+    Array.isArray(pass.findings) && pass.findings.every((finding) => isRecord(finding) && isText(finding.topic) &&
+      FINDING_STATUSES.has(finding.status) && SEVERITIES.has(finding.severity) &&
+      isText(finding.analysis) && isText(finding.suggested_action) &&
+      Array.isArray(finding.verbatim_quotes) && finding.verbatim_quotes.every((quote) => isRecord(quote) &&
+        isText(quote.document) && isText(quote.location) && isText(quote.text)));
+  if (!valid) throw new CorruptRecordError(CORRUPT_PASS);
+  return pass as unknown as FollowUpPass;
+}
+
+const CORRUPT_STATE = "A stored run state value is corrupt. Replace it with a set write before appending or merging.";
+
+/** The database and the sidecars SQLite may open beside it (RunStore.swift uses the same). */
+export const JOURNAL_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
+export const UNSAFE_DATA_DIRECTORY =
+  "The project's data folder is not a real folder (a link, file or pipe is in its place). Move it aside and try again.";
+export const UNSAFE_JOURNAL_FILE =
+  "A run store file in the project's data folder is not a regular file (a link, pipe, folder or device). Move it aside and try again.";
+
+function errorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+/** lstat that reports a missing entry as undefined and any other failure as "error". */
+function lstatOrAbsent(file: string): fs.Stats | undefined | "error" {
+  try {
+    return fs.lstatSync(file);
+  } catch (error) {
+    return errorCode(error) === "ENOENT" ? undefined : "error";
+  }
+}
+
+/**
+ * Makes `<project>/data` if it is missing and accepts it only as a real folder:
+ * a link (even to a folder), a file, a pipe or a dangling link fails closed, so
+ * the journal and every later write stay inside the project. `mkdir` never
+ * follows a link at its last component, so a link put there at the same moment
+ * makes it fail instead of creating a folder elsewhere. Mirrors
+ * `RunStore.makeDataDirectory` in RunStore.swift. Errors never name a path.
+ */
+export function makeDataDirectory(projectDir: string, create = true): string {
+  const data = path.join(projectDir, path.dirname(STORE_RELATIVE_PATH));
+  let entry = lstatOrAbsent(data);
+  if (entry === undefined && create) {
+    // The project folder itself is the one the user picked; only `data` is ours.
+    if (lstatOrAbsent(projectDir) === undefined) {
+      try {
+        fs.mkdirSync(projectDir, { recursive: true });
+      } catch {
+        throw new Error(UNSAFE_DATA_DIRECTORY);
+      }
+    }
+    try {
+      fs.mkdirSync(data, 0o755);
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw new Error(UNSAFE_DATA_DIRECTORY);
+    }
+    entry = lstatOrAbsent(data);
+  }
+  if (!entry || entry === "error" || entry.isSymbolicLink() || !entry.isDirectory()) {
+    throw new Error(UNSAFE_DATA_DIRECTORY);
+  }
+  return data;
+}
+
+/**
+ * Fails closed unless the database and each sidecar is absent (SQLite creates it)
+ * or a regular file itself. SQLite would open a pipe at any of these and wait on it
+ * for a writer, hanging the process; a folder, device or socket is refused too, and
+ * so is any link, even to a regular file: SQLite follows a linked database and puts
+ * its WAL beside the target, outside the project. lstat never blocks. Mirrors
+ * `RunStore.journalFilesAreRegular` in RunStore.swift.
+ */
+export function assertJournalFilesRegular(databasePath: string): void {
+  for (const suffix of JOURNAL_SUFFIXES) {
+    const entry = lstatOrAbsent(databasePath + suffix);
+    if (entry === undefined) continue;
+    if (entry !== "error" && entry.isFile()) continue;
+    throw new Error(UNSAFE_JOURNAL_FILE);
+  }
+}
+
+/**
+ * The store's database path after checking, without creating anything, that
+ * `<project>/data` is a real folder and the journal files are absent or regular.
+ * For read-only openers such as guard-check.
+ */
+export function checkedStorePath(projectDir: string): string {
+  makeDataDirectory(projectDir, false);
+  const file = path.join(projectDir, STORE_RELATIVE_PATH);
+  assertJournalFilesRegular(file);
+  return file;
+}
+
+/**
+ * Like checkedStorePath, but a project with no store yet (no `data` folder, or no
+ * database in it) is undefined rather than an error. Anything unsafe in their place
+ * still fails closed. For read-only openers such as guard-check.
+ */
+export function existingStorePath(projectDir: string): string | undefined {
+  const data = path.join(projectDir, path.dirname(STORE_RELATIVE_PATH));
+  if (lstatOrAbsent(data) === undefined) return undefined;
+  const file = checkedStorePath(projectDir);
+  return lstatOrAbsent(file) === undefined ? undefined : file;
+}
 
 export class RunStore {
   readonly path: string;
@@ -303,7 +444,10 @@ export class RunStore {
 
   constructor(projectDir: string) {
     this.path = path.join(projectDir, STORE_RELATIVE_PATH);
-    fs.mkdirSync(path.dirname(this.path), { recursive: true });
+    makeDataDirectory(projectDir);
+    // node:sqlite offers no hook on SQLite's own opens, so these checks can be raced
+    // by a swap after them; they still keep an ordinary pipe or link from hanging Pi.
+    assertJournalFilesRegular(this.path);
     this.projectDir = fs.realpathSync.native(projectDir);
     this.db = new DatabaseSync(this.path);
     // Install the busy handler before WAL negotiation: journal_mode itself needs
@@ -564,7 +708,10 @@ export class RunStore {
         throw new Error("Follow-up requires the current attorney review gate or a completed run.");
       }
 
-      if (this.db.prepare("SELECT 1 FROM follow_up_requests WHERE run_id = ? AND lease_until > ?").get(runId, Date.now())) {
+      // An attempt can only save to its own stage. A closed gate's lease may
+      // remain after the reviewing process is interrupted.
+      if (this.db.prepare("SELECT 1 FROM follow_up_requests WHERE run_id = ? AND stage = ? AND lease_until > ?")
+        .get(runId, scope.stage, Date.now())) {
         throw new Error("A follow-up is already in progress for this run. Retry shortly.");
       }
       const token = randomUUID();
@@ -635,7 +782,9 @@ export class RunStore {
   }
 
   private followUpPasses(revisions: ReportRevisionRow[]): FollowUpPass[] {
-    return revisions.flatMap(({ pass_json }) => pass_json ? [JSON.parse(pass_json) as FollowUpPass] : []);
+    // Only a base revision has no pass. An empty or damaged pass fails closed: dropping it
+    // would rebuild the report without findings the partner already saved.
+    return revisions.flatMap(({ pass_json }) => pass_json === null ? [] : [savedPass(pass_json)]);
   }
 
   private insertRevision(runId: string, version: number, stage: string, markdown: string, pass?: FollowUpPass): void {
@@ -653,11 +802,20 @@ export class RunStore {
 
   /** Values of completed top-level steps, by original step index (latest wins). */
   completedStepValues(runId: string): Map<number, unknown> {
+    // Select the authoritative events before decoding. A superseded, malformed
+    // value must not prevent resume, but a malformed latest value still fails.
     const rows = this.db
-      .prepare("SELECT step_index, value_json FROM run_events WHERE run_id = ? AND type = 'node_completed' AND step_index IS NOT NULL ORDER BY seq")
+      .prepare(`SELECT step_index, value_json FROM run_events WHERE seq IN (
+                  SELECT MAX(seq) FROM run_events
+                  WHERE run_id = ? AND type = 'node_completed' AND step_index IS NOT NULL
+                  GROUP BY step_index
+                ) ORDER BY seq`)
       .all(runId) as Array<{ step_index: number; value_json: string | null }>;
     const out = new Map<number, unknown>();
-    for (const r of rows) out.set(r.step_index, r.value_json === null ? null : JSON.parse(r.value_json));
+    for (const r of rows) {
+      out.set(r.step_index, r.value_json === null ? null :
+        parseStoredJson(r.value_json, `The saved result of step ${r.step_index + 1} is corrupt. Re-run or override that step.`));
+    }
     return out;
   }
 
@@ -676,7 +834,8 @@ export class RunStore {
     const rows = this.db
       .prepare("SELECT step_index, value_json FROM step_overrides WHERE run_id = ?")
       .all(runId) as Array<{ step_index: number; value_json: string }>;
-    return new Map(rows.map((r) => [r.step_index, JSON.parse(r.value_json)]));
+    return new Map(rows.map((r) => [r.step_index,
+      parseStoredJson(r.value_json, `The saved override for step ${r.step_index + 1} is corrupt. Remove or re-enter it.`)]));
   }
 
   /** Atomically reserve a stopped/failed run while pi-agents starts its resume. */
@@ -739,17 +898,22 @@ export class RunStore {
       .get(runId, key) as { value_json: string; reducer: string; version: number } | undefined;
     if (row && row.reducer !== reducer) throw new Error(`state key '${key}' uses reducer '${row.reducer}', not '${reducer}'`);
     let next: unknown;
-    const current = row ? JSON.parse(row.value_json) : undefined;
+    // A set replaces the stored value without reading it, so it also repairs a damaged one.
+    // Append and merge only ever store an array or an object: anything else stored is
+    // corrupt, and reducing over it would silently discard what was there.
+    const current = row && reducer !== "set" ? parseStoredJson(row.value_json, CORRUPT_STATE) : undefined;
     switch (reducer) {
       case "set": next = incoming; break;
       case "append": {
+        if (row && !Array.isArray(current)) throw new CorruptRecordError(CORRUPT_STATE);
         const base = Array.isArray(current) ? current : [];
         next = base.concat(Array.isArray(incoming) ? incoming : [incoming]);
         break;
       }
       case "merge": {
         if (incoming === null || typeof incoming !== "object" || Array.isArray(incoming)) throw new Error(`merge into '${key}' needs an object`);
-        next = { ...(current && typeof current === "object" && !Array.isArray(current) ? current : {}), ...(incoming as object) };
+        if (row && !isRecord(current)) throw new CorruptRecordError(CORRUPT_STATE);
+        next = { ...(isRecord(current) ? current : {}), ...(incoming as object) };
         break;
       }
     }
@@ -767,7 +931,7 @@ export class RunStore {
     const rows = (key
       ? this.db.prepare("SELECT key, value_json FROM run_state WHERE run_id = ? AND key = ?").all(runId, key)
       : this.db.prepare("SELECT key, value_json FROM run_state WHERE run_id = ?").all(runId)) as Array<{ key: string; value_json: string }>;
-    return Object.fromEntries(rows.map((r) => [r.key, JSON.parse(r.value_json)]));
+    return Object.fromEntries(rows.map((r) => [r.key, parseStoredJson(r.value_json, CORRUPT_STATE)]));
   }
 
   // -------------------------------------------------------------- events
@@ -839,7 +1003,7 @@ export class RunStore {
 
   /** Verify the same authorized input at each stage. A standalone file cannot acquire a parent later. */
   verifyDealMemoHandoff(run: RunRow): { source: Source; parent?: RunRow } {
-    const saved = JSON.parse(run.deal_memo_handoff_json ?? "null") as DealMemoHandoff | { error: string } | null;
+    const saved = savedHandoff(run.deal_memo_handoff_json);
     if (!saved) throw handoffError("This run predates pinned Deal Memo inputs.");
     if ("error" in saved) throw new Error(saved.error);
     const source = this.memoInput(run.source_manifest_json, saved.document);
@@ -946,17 +1110,38 @@ export class RunStore {
    * decision. Ordered by event seq, since the app writes decided_at in a
    * different timestamp format. */
   gateDecisionReusable(checkpoint: CheckpointRow): boolean {
-    const delivered = this.db
-      .prepare(
-        `SELECT MIN(seq) AS seq FROM run_events
-         WHERE run_id = ? AND type = 'gate_decided' AND payload_json LIKE ?`,
-      )
-      .get(checkpoint.run_id, `%${checkpoint.id}%`) as { seq: number | null } | undefined;
-    if (delivered?.seq == null) return true; // decided, but no step has received it yet
+    const delivered = this.gateDecisionDeliverySeq(checkpoint);
+    if (delivered === null) return true;
     const movedOn = this.db
       .prepare("SELECT 1 FROM run_events WHERE run_id = ? AND type IN ('node_completed', 'resume') AND seq > ? LIMIT 1")
-      .get(checkpoint.run_id, delivered.seq);
+      .get(checkpoint.run_id, delivered);
     return !movedOn;
+  }
+
+  private gateDecisionDeliverySeq(checkpoint: CheckpointRow): number | null {
+    const row = this.db
+      .prepare(
+        `SELECT MIN(seq) AS seq FROM run_events
+         WHERE run_id = ? AND type = 'gate_decided'
+           AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.checkpointId') END = ?`,
+      )
+      .get(checkpoint.run_id, checkpoint.id) as { seq: number | null };
+    return row.seq;
+  }
+
+  /** gate_decided marks delivery to Pi, including for decisions saved by older app versions. */
+  recordGateDecisionDelivery(checkpoint: CheckpointRow): void {
+    if (checkpoint.status !== "approved" && checkpoint.status !== "changes_requested") return;
+    this.transaction(() => {
+      if (this.gateDecisionDeliverySeq(checkpoint) !== null) return;
+      this.appendEvent({
+        runId: checkpoint.run_id,
+        type: "gate_decided",
+        summary: `Attorney ${checkpoint.status.replace("_", " ")} — ${checkpoint.title}`,
+        detail: checkpoint.decision_comment?.trim() || "(no comment)",
+        payload: { checkpointId: checkpoint.id },
+      });
+    });
   }
 
   /** Cancels gates with this title that were still waiting when the run was
@@ -1014,13 +1199,14 @@ export class RunStore {
     return Number(result.changes) > 0;
   }
 
-  cancelPendingCheckpoints(runId: string, reason: string): void {
+  cancelPendingCheckpoints(runId: string, reason: string): number {
     const at = nowIso();
-    this.db
+    const result = this.db
       .prepare(
         `UPDATE checkpoints SET status = 'cancelled', decision_comment = ?, decided_at = ?
          WHERE run_id = ? AND status = 'pending'`,
       )
       .run(reason, at, runId);
+    return Number(result.changes);
   }
 }

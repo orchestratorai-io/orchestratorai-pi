@@ -133,6 +133,72 @@ final class WorkflowsAndModelsTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(catalog.first { $0.id == "kb-query" }).isReady)
     }
 
+    func testTruncatedWorkflowBodiesCannotAdvertiseReady() throws {
+        let metadata = """
+            name: contract-review
+            description: Review the document.
+            doc: |-
+              ```orchestrator-launch
+              group: document-management
+              ```
+
+            """
+        let dir = try project([
+            "contract-review.yaml": metadata,
+            "local-review.yaml": metadata.replacingOccurrences(of: "contract-review", with: "local-review") + "flow:\n",
+        ])
+        let file = dir.appendingPathComponent(".pi/workflows/contract-review.yaml")
+        for truncatedBody in ["", "flow:\n", "flow: {}\n", "profile: reviewer\n", "task:\n"] {
+            try (metadata + truncatedBody).write(to: file, atomically: true, encoding: .utf8)
+            let catalog = LegalWorkflowCatalog.workflows(projectDirectory: dir)
+            let entry = try XCTUnwrap(catalog.first { $0.id == "contract-review" })
+            XCTAssertEqual(entry.status, .launchBlocked, truncatedBody)
+            XCTAssertNil(entry.launch, truncatedBody)
+            XCTAssertFalse(entry.isReady, truncatedBody)
+            XCTAssertNil(catalog.first { $0.id == "local-review" })
+            XCTAssertEqual(catalog.first { $0.id == "due-diligence" }?.status, .comingSoon)
+        }
+
+        for body in ["flow: { kind: agent, task: Review }\n", "profile: reviewer\ntask: Review\n", "task: Review\n"] {
+            try (metadata + body).write(to: file, atomically: true, encoding: .utf8)
+            let repaired = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: "contract-review", projectDirectory: dir))
+            XCTAssertTrue(repaired.isReady, body)
+        }
+    }
+
+    func testWorkflowLaunchParsingRequiresACompleteBody() throws {
+        let header = "name: document-review\ndescription: Review the document.\n"
+        let dir = try project(["document-review.yaml": header])
+        let file = dir.appendingPathComponent(".pi/workflows/document-review.yaml")
+        let incompleteBodies = [
+            "",
+            "task: '  '\n",
+            "flow: { kind: agent, profile: reviewer }\n",
+            "flow: { kind: sequence }\n",
+            "flow: { kind: sequence, steps: [] }\n",
+            "flow: { kind: sequence, steps: [{ kind: agent, profile: reviewer }] }\n",
+        ]
+        for body in incompleteBodies {
+            let yaml = header + body
+            try yaml.write(to: file, atomically: true, encoding: .utf8)
+            XCTAssertNil(WorkflowLaunchSpec.parse(yaml: yaml), body)
+            XCTAssertNil(WorkflowLaunchSpec.load(from: file), body)
+        }
+
+        let completeBodies = [
+            "task: Review the document.\n",
+            "profile: reviewer\ntask: Review the document.\n",
+            "flow: { kind: agent, task: Review the document. }\n",
+            "flow: { kind: sequence, steps: [{ kind: agent, task: Review the document. }] }\n",
+        ]
+        for body in completeBodies {
+            let yaml = header + body
+            try yaml.write(to: file, atomically: true, encoding: .utf8)
+            let parsed = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: yaml), body)
+            XCTAssertEqual(WorkflowLaunchSpec.load(from: file), parsed, body)
+        }
+    }
+
     func testRequiredFieldsAreCheckedForFileAndFolderWorkflowsToo() throws {
         let params = "  - { name: document }\n  - { name: matter, required: true }\n"
         for kind in ["file", "folder"] {
@@ -150,6 +216,46 @@ final class WorkflowsAndModelsTests: XCTestCase {
             XCTAssertFalse(launch.canStart(hasInput: false, values: ["matter": "Acme"]), kind)
             XCTAssertTrue(launch.canStart(hasInput: true, values: ["matter": "Acme"]), kind)
         }
+    }
+
+    func testInvalidLaunchInputKindIsUnavailableUntilCorrected() throws {
+        let dir = try project([
+            "due-diligence.yaml": workflowYAML(name: "due-diligence", launch: """
+                ```orchestrator-launch
+                file: { kind: foler, param: document }
+                ```
+                """),
+            "contract-review.yaml": workflowYAML(name: "contract-review", launch: """
+                ```orchestrator-launch
+                file: { kind: [file], param: document }
+                ```
+                """),
+            "deal-memo.yaml": workflowYAML(name: "deal-memo", launch: """
+                ```orchestrator-launch
+                file: { label: report, param: document }
+                ```
+                """),
+        ])
+        let catalog = LegalWorkflowCatalog.workflows(projectDirectory: dir)
+        for id in ["due-diligence", "contract-review"] {
+            let entry = try XCTUnwrap(catalog.first { $0.id == id })
+            XCTAssertNil(entry.launch, id)
+            XCTAssertFalse(entry.isReady, id)
+        }
+        let defaultEntry = try XCTUnwrap(catalog.first { $0.id == "deal-memo" })
+        XCTAssertTrue(defaultEntry.isReady)
+        XCTAssertEqual(defaultEntry.launch?.inputKind, .file)
+
+        let corrected = workflowYAML(name: "due-diligence", launch: """
+            ```orchestrator-launch
+            file: { kind: folder, param: document }
+            ```
+            """)
+        try corrected.write(to: dir.appendingPathComponent(".pi/workflows/due-diligence.yaml"),
+                            atomically: true, encoding: .utf8)
+        let reloaded = try XCTUnwrap(LegalWorkflowCatalog.workflow(id: "due-diligence", projectDirectory: dir))
+        XCTAssertTrue(reloaded.isReady)
+        XCTAssertEqual(reloaded.launch?.inputKind, .folder)
     }
 
     func testEveryShippedWorkflowStillLoadsAsReady() throws {

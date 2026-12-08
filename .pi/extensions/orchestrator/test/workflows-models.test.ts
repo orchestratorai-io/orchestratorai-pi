@@ -12,6 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
+import { DEFAULT_MATTER_RECORD, MATTER_RECORD_TOOL } from "../matter-record-write.ts";
 import { RunStore } from "../store.ts";
 import { Journal, buildResumeFlow, type AgentsApi } from "../journal.ts";
 import { ollamaThinkingPayload } from "../ollama-thinking.ts";
@@ -350,6 +351,18 @@ test("trial simulator bounds scenario context and labels simulated conclusions",
 
 test("persistent case team bounds living state and scores only the incoming batch", () => {
   const wf = YAML.parse(readRepo(".pi/workflows/persistent-case-team.yaml"));
+  assert.equal(wf.params.find(({ name }: { name: string }) => name === "matter_record").default, DEFAULT_MATTER_RECORD);
+  for (const [agent, tools] of Object.entries({
+    "document-inventory": ["read", "grep", "find", "ls"],
+    "matter-entity-extractor": ["read"],
+    "matter-timeline-extractor": ["read"],
+    "matter-document-indexer": ["read"],
+    "matter-record-writer": [MATTER_RECORD_TOOL],
+    "matter-record-validator": ["read", MATTER_RECORD_TOOL],
+    "matter-report-writer": [],
+  })) {
+    assert.deepEqual(YAML.parse(readRepo(`.pi/agents/${agent}.md`).split("---")[1]).tools, tools, agent);
+  }
   const guards = YAML.parse(wf.doc.split("```orchestrator-guards")[1].split("```")[0]);
   assert.deepEqual(guards.checks[0].record, ["{params.target}"], "generated record cannot support itself");
   const inventory = wf.flow.steps.find((s: { label?: string }) => s.label === "inventory");

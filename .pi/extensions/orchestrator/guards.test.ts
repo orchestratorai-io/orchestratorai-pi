@@ -2,6 +2,7 @@
 // Run: npm test (from .pi/extensions/orchestrator). No network, no Clef.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -90,6 +91,29 @@ function checklistRun(workflow: string, body: string, sources: Doc[] = [pinnedTe
     report: body, params: {}, projectDir, checklistRecord: sources, citationRecord: sources,
   });
 }
+
+test("report guard settings require record_steps to be a list of non-empty labels", () => {
+  for (const value of ["notes", "null", "{ label: notes }", "[notes, 3]", "[notes, null]", '[""]']) {
+    const raw = YAML.parse(`checks: [{ guard: citations, record_steps: ${value} }]`);
+    assert.throws(() => validateSpec(raw), /record_steps must be a list of non-empty step labels/, value);
+  }
+});
+
+test("report guard settings reject whitespace-only record_steps labels", () => {
+  for (const label of [" ", "\t\n", "\u00a0\u0085"]) {
+    const raw = YAML.parse(`checks: [{ guard: severity }, { guard: citations, record_steps: [notes, ${JSON.stringify(label)}] }]`);
+    assert.throws(() => validateSpec(raw), /record_steps must be a list of non-empty step labels/);
+  }
+});
+
+test("report guard settings preserve optional and explicit record_steps lists", () => {
+  for (const [config, expected] of [
+    ["", undefined], [", record_steps: []", []], [", record_steps: [notes, ' review notes ']", ["notes", " review notes "]],
+  ] as const) {
+    const raw = YAML.parse(`checks: [{ guard: citations${config} }]`);
+    assert.deepEqual(validateSpec(raw).checks[0].record_steps, expected);
+  }
+});
 
 test("the saved Deal Memo and Due Diligence checklists re-grade and flag missing evidence", async () => {
   for (const [workflow, item] of [["deal-memo", savedMemoItem], ["due-diligence", savedDiligenceItem]]) {
@@ -523,6 +547,237 @@ test("folders load recursively and skip READMEs", () => {
   assert.throws(() => loadDocs(["missing.md"], dir), /not found/);
 });
 
+test("citation guard requires review instead of following a symbolic link out of the record folder", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guards-symlink-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "room"));
+  fs.mkdirSync(path.join(dir, "elsewhere"));
+  const report = "Counsel received the signed agreement on May 14, 2024.";
+  fs.writeFileSync(path.join(dir, "room", "agreement.md"), "The parties met to negotiate.");
+  fs.writeFileSync(path.join(dir, "elsewhere", "other-matter.md"), report);
+  fs.symlinkSync(path.join(dir, "elsewhere", "other-matter.md"), path.join(dir, "room", "linked.md"));
+
+  let calls = 0;
+  const client = stub(() => {
+    calls++;
+    return { asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 };
+  });
+  const result = await runGuards({ client, rubrics }, { step: "report", checks: [{ guard: "citations", record: ["room"] }] }, {
+    report, params: {}, projectDir: dir,
+  });
+  assert.equal(result.decision, "review");
+  assert.match(result.markdown, /Record document 'room\/linked.md' is a symbolic link or not a regular file/);
+  assert.equal(calls, 0);
+  assert.throws(() => loadDocs(["room/linked.md"], dir), /'room\/linked.md' is a symbolic link or not a regular file/);
+  fs.symlinkSync(path.join(dir, "room"), path.join(dir, "room-link"));
+  assert.throws(() => loadDocs(["room-link"], dir), /'room-link' is a symbolic link or not a regular file/);
+  assert.throws(() => loadDocs(["room"], dir), /symbolic link/);
+  fs.rmSync(path.join(dir, "room", "linked.md"));
+  assert.deepEqual(loadDocs(["room"], dir).map((d) => d.name), ["room/agreement.md"]);
+});
+
+test("citation guard requires review instead of reading through a symbolic link to an outside folder above the document", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guards-ancestor-link-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "guards-outside-"));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+  const report = "Counsel received the signed agreement on May 14, 2024.";
+  fs.mkdirSync(path.join(dir, "room"));
+  fs.writeFileSync(path.join(dir, "room", "agreement.md"), "The parties met to negotiate.");
+  fs.writeFileSync(path.join(outside, "doc.md"), report);
+  fs.symlinkSync(outside, path.join(dir, "room", "sub"));
+
+  let calls = 0;
+  const client = stub(() => {
+    calls++;
+    return { asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 };
+  });
+  const result = await runGuards({ client, rubrics }, { step: "report", checks: [{ guard: "citations", record: ["room/sub/doc.md"] }] }, {
+    report, params: {}, projectDir: dir,
+  });
+  assert.equal(result.decision, "review");
+  assert.match(result.markdown, /Record document 'room\/sub' is a symbolic link or not a regular file/);
+  assert.doesNotMatch(result.markdown, /May 14, 2024\./);
+  assert.ok(!result.markdown.includes(dir) && !result.markdown.includes(outside), "no absolute host path in the reason");
+  assert.equal(calls, 0);
+  assert.throws(() => loadDocs(["room/sub/doc.md"], dir), /'room\/sub' is a symbolic link/);
+  assert.throws(() => loadDocs([path.join(dir, "room", "sub", "doc.md")], dir), /'room\/sub' is a symbolic link/);
+  assert.throws(() => loadDocs(["room/sub"], dir), /'room\/sub' is a symbolic link/);
+  assert.throws(() => loadDocs(["room/../../" + path.basename(outside) + "/doc.md"], dir), /outside the workspace/);
+  assert.deepEqual(loadDocs(["room/agreement.md"], dir).map((d) => d.name), ["room/agreement.md"]);
+});
+
+test("citation guard requires review at once for a FIFO named like a record document", { skip: process.platform === "win32" }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guards-fifo-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "room"));
+  fs.writeFileSync(path.join(dir, "room", "agreement.md"), "The parties met to negotiate.");
+  execFileSync("mkfifo", [path.join(dir, "room", "pipe.md")]);
+
+  let calls = 0;
+  const client = stub(() => {
+    calls++;
+    return { asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 };
+  });
+  for (const record of ["room", "room/pipe.md"]) {
+    const result = await runGuards({ client, rubrics }, { step: "report", checks: [{ guard: "citations", record: [record] }] }, {
+      report: "Counsel received the signed agreement on May 14, 2024.", params: {}, projectDir: dir,
+    });
+    assert.equal(result.decision, "review");
+    assert.match(result.markdown, /Record document 'room\/pipe.md' is a symbolic link or not a regular file/);
+    assert.ok(!result.markdown.includes(dir), "no absolute host path in the reason");
+  }
+  assert.equal(calls, 0);
+});
+
+test("record documents that cannot be opened fail with a reason that names no absolute host path", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guards-unreadable-"));
+  const locked = path.join(dir, "room", "locked.md");
+  t.after(() => {
+    fs.chmodSync(locked, 0o600);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(dir, "room"));
+  fs.writeFileSync(locked, "Counsel received the signed agreement on May 14, 2024.");
+  fs.chmodSync(locked, 0o000);
+
+  let error: unknown;
+  try {
+    loadDocs(["room/locked.md"], dir);
+  } catch (e) {
+    error = e;
+  }
+  assert.ok(error instanceof Error);
+  assert.equal(error.message, "Record document 'room/locked.md' could not be read (EACCES)");
+  assert.ok(!error.message.includes(dir) && !error.message.includes(os.tmpdir()), "no absolute host path");
+
+  const client = stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 }));
+  const result = await runGuards({ client, rubrics }, { step: "report", checks: [{ guard: "citations", record: ["room"] }] }, {
+    report: "Counsel received the signed agreement on May 14, 2024.", params: {}, projectDir: dir,
+  });
+  assert.equal(result.decision, "review");
+  assert.match(result.markdown, /Record document 'room\/locked.md' could not be read \(EACCES\)/);
+  assert.ok(!result.markdown.includes(dir) && !/\/(?:Users|private|var|tmp|home)\//.test(result.markdown), "no absolute host path in the reason");
+});
+
+test("citation guard requires review when a record document cannot be decoded as UTF-8", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guards-encoding-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "room"));
+  const report = "Counsel received the signed agreement on May 14, 2024.";
+  fs.writeFileSync(path.join(dir, "room", "agreement.md"), report);
+  const notes = path.join(dir, "room", "notes.txt");
+  fs.writeFileSync(notes, "Résumé of the meeting.", "latin1");
+
+  let calls = 0;
+  const client = stub(() => {
+    calls++;
+    return { asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 };
+  });
+  const check = () => runGuards({ client, rubrics }, { step: "report", checks: [{ guard: "citations", record: ["room"] }] }, {
+    report, params: {}, projectDir: dir,
+  });
+  const result = await check();
+  assert.equal(result.decision, "review");
+  assert.match(result.markdown, /Record document 'room\/notes.txt' is not valid UTF-8/);
+  assert.equal(calls, 0);
+
+  const text = "\uFEFFRésumé of the meeting.";
+  fs.writeFileSync(notes, text, "utf8");
+  assert.deepEqual(loadDocs(["room/notes.txt"], dir), [{ name: "room/notes.txt", text }]);
+  assert.equal((await check()).decision, "pass");
+  assert.equal(calls, 1);
+});
+
+/** A record folder with one grounding document and a second document the test rewrites, plus a counting citation guard. */
+function byteRecord(t: { after: (fn: () => void) => void }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guards-bytes-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "room"));
+  const report = "Counsel received the signed agreement on May 14, 2024.";
+  fs.writeFileSync(path.join(dir, "room", "agreement.md"), report);
+  const record = {
+    dir,
+    extra: path.join(dir, "room", "extra.md"),
+    calls: 0,
+    check: () => runGuards({ client, rubrics }, { step: "report", checks: [{ guard: "citations", record: ["room"] }] }, {
+      report, params: {}, projectDir: dir,
+    }),
+    noHostPath: (text: string) => !text.includes(dir) && !text.includes(os.tmpdir()) && !/\/(?:Users|private|var|tmp|home)\//.test(text),
+    loadError: (max?: number) => {
+      try {
+        loadDocs(["room/extra.md"], dir, 200, max);
+      } catch (e) {
+        return e as Error;
+      }
+      return assert.fail("expected the record document to be rejected");
+    },
+  };
+  const client = stub(() => {
+    record.calls++;
+    return { asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 };
+  });
+  return record;
+}
+const RECORD_CAP = 512 * 1024;
+
+test("citation guard requires review for a record document over the per-file byte cap, naming no host path", async (t) => {
+  const r = byteRecord(t);
+  fs.writeFileSync(r.extra, "a".repeat(RECORD_CAP + 1));
+  const error = r.loadError();
+  assert.equal(error.message, `Record document 'room/extra.md' could not be read (larger than ${RECORD_CAP} bytes)`);
+  assert.ok(r.noHostPath(error.message));
+  const result = await r.check();
+  assert.equal(result.decision, "review");
+  assert.match(result.markdown, /Record document 'room\/extra.md' could not be read \(larger than 524288 bytes\)/);
+  assert.ok(r.noHostPath(result.markdown));
+  assert.equal(r.calls, 0);
+  fs.writeFileSync(r.extra, "x".repeat(65));
+  assert.equal(r.loadError(64).message, "Record document 'room/extra.md' could not be read (larger than 64 bytes)");
+});
+
+test("citation guard requires review for a record document containing a NUL byte, naming no host path", async (t) => {
+  const r = byteRecord(t);
+  fs.writeFileSync(r.extra, Buffer.from("The parties met\0 to negotiate.", "utf8"));
+  const error = r.loadError();
+  assert.equal(error.message, "Record document 'room/extra.md' could not be read (contains a NUL byte)");
+  assert.ok(r.noHostPath(error.message));
+  const result = await r.check();
+  assert.equal(result.decision, "review");
+  assert.match(result.markdown, /Record document 'room\/extra.md' could not be read \(contains a NUL byte\)/);
+  assert.ok(r.noHostPath(result.markdown));
+  assert.equal(r.calls, 0);
+});
+
+test("citation guard requires review for invalid UTF-8 bytes in a record document, naming no host path", async (t) => {
+  const r = byteRecord(t);
+  for (const bad of [Buffer.from([0xff, 0xfe, 0x41]), Buffer.from([0x41, 0x80, 0x42])]) {
+    fs.writeFileSync(r.extra, bad);
+    const error = r.loadError();
+    assert.equal(error.message, "Record document 'room/extra.md' is not valid UTF-8");
+    assert.ok(r.noHostPath(error.message));
+    const result = await r.check();
+    assert.equal(result.decision, "review");
+    assert.match(result.markdown, /Record document 'room\/extra.md' is not valid UTF-8/);
+    assert.ok(r.noHostPath(result.markdown));
+  }
+  assert.equal(r.calls, 0);
+});
+
+test("valid UTF-8 record documents of exactly the byte cap still load and ground", async (t) => {
+  const r = byteRecord(t);
+  const exact = "é".repeat(32);
+  fs.writeFileSync(r.extra, exact);
+  assert.deepEqual(loadDocs(["room/extra.md"], r.dir, 200, 64), [{ name: "room/extra.md", text: exact }]);
+  fs.writeFileSync(r.extra, "The parties met " + "b".repeat(RECORD_CAP - 16));
+  assert.equal(fs.statSync(r.extra).size, RECORD_CAP);
+  assert.equal(loadDocs(["room/extra.md"], r.dir)[0].text.length, RECORD_CAP);
+  assert.equal((await r.check()).decision, "pass");
+  assert.equal(r.calls, 1);
+});
+
 test("citations: an invented date blocks even when the model calls it supported", async () => {
   const rubric = rubrics.get("citation-in-record")!;
   const client = stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 }));
@@ -539,6 +794,16 @@ test("citations: dates are checked against the whole record, not the excerpt", a
   const big: Doc[] = [{ name: "a.md", text: "The sessions ran in February 2026.\n\n" + "filler words here. ".repeat(800) }, { name: "b.md", text: "Scheduler v4 shipped in June 2026 after the memo." }];
   const r = await citationGuard({ client, rubrics }, "Scheduler v4 shipped in June 2026, months after the February 2026 sessions.", big, { budget: 600 });
   assert.equal(r.decision, "pass");
+});
+
+test("citations: a date is never read across two record documents", async () => {
+  const client = stub(() => ({ asserts_fact: 0.95, supported: 0.9, invented_detail: 0.1, fidelity: 2 }));
+  const split: Doc[] = [{ name: "a.md", text: "The board approved the plan in March" }, { name: "b.md", text: "2026 budgets follow in the annex." }];
+  const r = await citationGuard({ client, rubrics }, "The board approved the plan in March 2026.", split);
+  assert.equal(r.decision, "block");
+  assert.match(r.items[0].reason, /states a date the record does not \(2026-03\)/);
+  const whole: Doc[] = [{ name: "a.md", text: "The board approved the plan in March 2026" }, split[1]];
+  assert.equal((await citationGuard({ client, rubrics }, "The board approved the plan in March 2026.", whole)).decision, "pass");
 });
 
 test("citations: strict sections require verbatim quotations before the rubric can pass them", async () => {

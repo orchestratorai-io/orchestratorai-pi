@@ -15,6 +15,8 @@ import * as path from "node:path";
 import { runRubric, type DecisionClient, type Rubric, type RubricResult } from "./decisions/index.ts";
 import { attorneyChecklist, CHECKLIST_VERSION, markdownLines, type ChecklistItem } from "./attorney-checklist.ts";
 import { termMismatch, type TermMismatch } from "./quantities.ts";
+import { PINNED_SOURCE_MAX_FILE_BYTES } from "./follow-up-sources.ts";
+import { notRegularFile as notRegular, readRegularTextFile, unreadable as unreadableFile } from "./bounded-file.ts";
 
 export type Decision = "pass" | "review" | "block";
 export const GUARDS = ["citations", "severity", "privilege", "signals", "coaching"] as const;
@@ -24,38 +26,112 @@ type ReportGuardName = GuardName | "checklist-evidence";
 const RANK: Record<Decision, number> = { pass: 0, review: 1, block: 2 };
 const worst = (ds: Decision[]): Decision => ds.reduce<Decision>((a, d) => (RANK[d] > RANK[a] ? d : a), "pass");
 
-export interface Doc { name: string; text: string }
+export interface Doc { name: string; text: string; sha256?: string }
 export interface ItemResult { item: string; decision: Decision; reason: string; result?: RubricResult; error?: string }
 export interface GuardResult { guard: ReportGuardName; rubric: string; decision: Decision; reason: string; items: ItemResult[] }
 
 // ------------------------------------------------------------------ text helpers
 
 const TEXT_EXT = /\.(md|markdown|txt|text)$/i;
+const record = (name: string) => `Record document '${name}'`;
+const notRegularFile = (name: string) => notRegular(record(name));
+const unreadable = (name: string, cause: unknown) => unreadableFile(record(name), cause);
 
-/** Read files and folders (recursively) as plain-text documents. Names are relative to baseDir. */
-export function loadDocs(paths: string[], baseDir: string, maxFiles = 200): Doc[] {
+const inside = (root: string, full: string) => {
+  const rel = path.relative(root, full);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+};
+
+/**
+ * Read files and folders recursively as UTF-8 documents with names relative to baseDir.
+ * A symbolic link or special file anywhere in the record fails closed instead of being followed,
+ * so text outside the selected matter folder can never ground a report. Every path component from
+ * the workspace root (or, for a selection outside it, from the selected path) down to each document is
+ * checked with lstat, documents open with O_NOFOLLOW, and each canonical path must stay inside the
+ * canonical root, so neither ".." nor a linked ancestor folder can reach outside text. Errors name only
+ * the record-relative path, never an absolute host path. Each document is read through a bounded
+ * descriptor read capped at `maxBytes` (the pinned-source per-file limit by default), must contain no
+ * NUL byte (NUL is the cross-document RECORD_BREAK barrier) and must decode as strict UTF-8.
+ * `maxFiles` must be a positive safe integer and `maxBytes` a positive safe integer no larger than the
+ * pinned-source per-file limit; anything else (0, negative, fractional, NaN, Infinity) is a RangeError
+ * before any file is touched.
+ */
+export function loadDocs(paths: string[], baseDir: string, maxFiles = 200, maxBytes = PINNED_SOURCE_MAX_FILE_BYTES): Doc[] {
+  if (!Number.isSafeInteger(maxFiles) || maxFiles < 1) throw new RangeError("loadDocs maxFiles must be a positive safe integer");
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > PINNED_SOURCE_MAX_FILE_BYTES) {
+    throw new RangeError(`loadDocs maxBytes must be a positive safe integer no larger than ${PINNED_SOURCE_MAX_FILE_BYTES}`);
+  }
   const out: Doc[] = [];
   const seen = new Set<string>();
-  const add = (full: string) => {
+  const base = path.resolve(baseDir);
+  const display = (full: string) => (inside(base, full) ? path.relative(base, full) : "") || path.basename(full);
+  const lstat = (full: string) => {
+    try {
+      return fs.lstatSync(full, { throwIfNoEntry: false });
+    } catch (cause) {
+      throw unreadable(display(full), cause);
+    }
+  };
+  const canonical = (full: string) => {
+    try {
+      return fs.realpathSync.native(full);
+    } catch (cause) {
+      throw unreadable(display(full), cause);
+    }
+  };
+  /** The canonical path of `full`, after rejecting a symbolic link at any component below `root`. */
+  const checkedCanonical = (root: string, canonicalRoot: string, full: string) => {
+    let at = root;
+    for (const part of path.relative(root, full).split(path.sep).filter(Boolean)) {
+      at = path.join(at, part);
+      const stat = lstat(at);
+      if (!stat) throw new Error(`record path not found: ${display(full)}`);
+      if (stat.isSymbolicLink()) throw notRegularFile(display(at));
+    }
+    const resolved = canonical(full);
+    if (!inside(canonicalRoot, resolved)) {
+      throw notRegularFile(display(full));
+    }
+    return resolved;
+  };
+  const add = (full: string, root: string, canonicalRoot: string) => {
     if (out.length >= maxFiles || seen.has(full)) return;
     seen.add(full);
-    out.push({ name: path.relative(baseDir, full) || path.basename(full), text: fs.readFileSync(full, "utf8") });
+    const name = display(full);
+    checkedCanonical(root, canonicalRoot, full);
+    const text = readRegularTextFile(full, lstat(full), maxBytes, record(name));
+    out.push({ name, text });
   };
-  const walk = (full: string) => {
-    for (const e of fs.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+  const walk = (full: string, root: string, canonicalRoot: string) => {
+    checkedCanonical(root, canonicalRoot, full);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(full, { withFileTypes: true });
+    } catch (cause) {
+      throw unreadable(display(full), cause);
+    }
+    for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (e.name.startsWith(".")) continue;
       if (/^readme\.(md|markdown|txt)$/i.test(e.name)) continue; // describes the folder; not one of its documents
       const child = path.join(full, e.name);
-      if (e.isDirectory()) walk(child);
-      else if (TEXT_EXT.test(e.name)) add(child);
+      if (e.isSymbolicLink()) throw notRegularFile(display(child));
+      if (e.isDirectory()) walk(child, root, canonicalRoot);
+      else if (TEXT_EXT.test(e.name)) add(child, root, canonicalRoot);
     }
   };
   for (const p of paths) {
     if (!p || !p.trim()) continue;
-    const full = path.resolve(baseDir, p.trim());
-    if (!fs.existsSync(full)) throw new Error(`record path not found: ${p}`);
-    if (fs.statSync(full).isDirectory()) walk(full);
-    else add(full);
+    const full = path.resolve(base, p.trim());
+    if (!path.isAbsolute(p.trim()) && !inside(base, full)) throw new Error(`Record path '${p.trim()}' is outside the workspace`);
+    // Inside the workspace, every component below the workspace root is checked; an absolute selection
+    // outside it is anchored at the selected path itself, which must not be a link.
+    const root = inside(base, full) ? base : full;
+    const top = lstat(full);
+    if (!top) throw new Error(`record path not found: ${display(full)}`);
+    if (top.isSymbolicLink()) throw notRegularFile(display(full));
+    const canonicalRoot = canonical(root);
+    if (top.isDirectory()) walk(full, root, canonicalRoot);
+    else add(full, root, canonicalRoot);
   }
   return out;
 }
@@ -469,6 +545,13 @@ export function datesIn(text: string): Set<string> {
   return out;
 }
 
+/**
+ * Joins separately loaded documents for record-wide pattern checks (dates, attachment references,
+ * market wording). No such pattern matches a NUL, so "...in March" ending one document and "2026 ..."
+ * starting the next never read as "March 2026"; the newlines keep line anchors at each document's edges.
+ */
+export const RECORD_BREAK = "\n\0\n";
+
 /** Dates the claim states that the record never does. A month-and-year is found by any date in that month. */
 export function missingDates(claim: string, record: string): string[] {
   const have = datesIn(record);
@@ -566,7 +649,7 @@ export async function citationGuard(ctx: GuardContext, report: string, record: D
   const lenient = opts.unsupported === "review";
   if (!record.length) return { guard: "citations", rubric: rubric.name, decision: "review", reason: "No record was found to check the report against.", items: [] };
   if (!claims.length) return { guard: "citations", rubric: rubric.name, decision: "pass", reason: "The report makes no dated, numbered or quoted statements to check.", items: [] };
-  const fullText = record.map((d) => d.text).join("\n");
+  const fullText = record.map((d) => d.text).join(RECORD_BREAK);
   const items: ItemResult[] = [];
   for (const claim of claims) {
     if (strict.includes(claim) && unsupportedQuotes(claim, record).length) {
@@ -829,7 +912,7 @@ export interface GuardCheck {
   guard: GuardName;
   record?: string[];
   record_text?: string;
-  /** Step outputs (by label) added to the record, e.g. a transcript the report summarises. */
+  /** Step outputs (by non-empty label) added to the record, e.g. a transcript the report summarises. */
   record_steps?: string[];
   portfolio?: string;
   privilege_holders?: string;
@@ -867,6 +950,11 @@ export function validateSpec(raw: unknown): GuardSpec {
   if (!Array.isArray(checks) || !checks.length) throw new Error("orchestrator-guards: checks must be a non-empty list");
   for (const c of checks) {
     if (!GUARDS.includes((c as GuardCheck).guard)) throw new Error(`orchestrator-guards: unknown guard '${(c as GuardCheck).guard}'`);
+    const recordSteps = (c as GuardCheck).record_steps;
+    if (recordSteps !== undefined && (!Array.isArray(recordSteps) ||
+      !recordSteps.every((label) => typeof label === "string" && /\P{White_Space}/u.test(label)))) {
+      throw new Error("orchestrator-guards: record_steps must be a list of non-empty step labels");
+    }
   }
   if (o.checklist_version !== undefined && o.checklist_version !== CHECKLIST_VERSION) {
     throw new Error("orchestrator-guards: unknown checklist_version");

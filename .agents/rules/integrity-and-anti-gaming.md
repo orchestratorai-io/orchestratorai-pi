@@ -23,5 +23,5 @@ These rules apply unconditionally to every edit, prompt change, test, and commit
   - `node --test scripts/legal-benchmark/*.test.mjs`
   - `npm run guards --prefix .pi/extensions/orchestrator -- --dry`
   - `swift test`
-- Coordinate live Ollama GPU runs politely via `/tmp/orchestratorai-ollama.lock` (wait if held, release via `trap` on exit).
+- Coordinate live Ollama GPU runs politely via the private per-user lane lock, `./scripts/ollama-lock.sh [--wait <seconds>] <command>` (the same owner-only `ollama.lock` that `scripts/legal-benchmark/lane-lock.mjs` takes; wait if held, released via its `trap` on exit). Never use a fixed shared `/tmp` lock name.
 - Record any decision needed from Matt in `docs/matt-queue.md` per `CLAUDE.md`.

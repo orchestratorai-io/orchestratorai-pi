@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm, rmdir } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,9 +9,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { currentReportProjection, deliverableForJudge, diligenceRecord, fullRevision, loadHarness, markdownPacket, roomFile, stageName, text } from './interop.mjs';
 import { drive, model, modelInfo, setup, verifyJournalFiles } from './runtime.mjs';
 import { evidenceChild, openEvidence } from './evidence.mjs';
+import { withSafePath } from './safe-path.mjs';
+import { acquireLaneLock } from './lane-lock.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
-const lock = '/tmp/orchestratorai-legal-ollama.lock';
 const abort = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => abort.abort());
 const { values: options, positionals: [command, ...extra] } = parseArgs({
@@ -155,13 +156,11 @@ async function generate() {
     const runtime = await setup(root, revision, evidence, work, { inlineSourceBytes, memoThinkingOff });
     const inputs = await stageInput(runtime);
     record.runtime = { node: process.version, platform: os.platform(), arch: os.arch(), host_model: os.cpus()[0]?.model,
-      os_release: os.release(), pi: execFileSync(runtime.launcher, ['--version'], { encoding: 'utf8' }).trim(),
+      os_release: os.release(), pi: execFileSync(runtime.launcher, ['--version'], { env: withSafePath(), encoding: 'utf8' }).trim(),
       pi_agents: '0.21.0', ...await modelInfo(), timeout_sec: timeout, inline_term_sheet_max_bytes: inlineSourceBytes, memo_thinking_off: memoThinkingOff ? 'sections' : false };
     // A single case owns the lane, including both Deal Memo stages.
-    await mkdir(lock, { mode: 0o700 }).catch((error) => {
-      if (error.code === 'EEXIST') throw new Error('Exclusive Ollama lane is held by another run');
-      throw error;
-    });
+    // Owner-only lock folder, symlink-safe lock file, stale locks recovered (lane-lock.mjs).
+    const lane = await acquireLaneLock();
     try {
       const phase = stageName(fixture.workflow);
       const first = phase === 'memo-parent' ? 'due-diligence' : phase;
@@ -202,7 +201,7 @@ async function generate() {
       finalDraft(record.runs.at(-1));
       record.status = 'completed';
     } finally {
-      await rmdir(lock);
+      await lane.release();
     }
   } catch (error) {
     record.error = error.message;

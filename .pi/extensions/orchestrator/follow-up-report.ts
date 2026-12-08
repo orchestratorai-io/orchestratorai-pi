@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, unsupportedQuotes } from "./guards.ts";
+import { hasVerbatimQuoteBoundaries, MIN_QUOTE_WORDS, missingDates, quoteWords, unsupportedQuotes } from "./guards.ts";
 import { unsupportedNumbers } from "./quantities.ts";
 import type { Source, SourceAudit } from "./follow-up-sources.ts";
 
@@ -195,17 +195,26 @@ function precedingHeading(lines: string[]): string | undefined {
   return visible ? visible + label.slice(heading.text.length) : undefined;
 }
 
+/** Joins separately verified quotes so the date and number checks never read across two of them. */
+const QUOTE_BREAK = "\n\0\n";
+
 /** The longest follow-up quote `verifyQuote` accepts, in characters. */
 export const MAX_QUOTE_LENGTH = 900;
 
 function verifyQuote(passage: Passage, text: string): VerifiedQuote | undefined {
   if (text.length > MAX_QUOTE_LENGTH || quoteWords(text).length < MIN_QUOTE_WORDS) return;
-  // A second whole-word occurrence makes the quote ambiguous; a partial-word one does not.
-  const match = locateVerbatimQuote(passage.text, text);
-  if (!match || locateVerbatimQuote(passage.text, text, match.start + 1)) return;
-  const start = passage.start + match.start;
-  const end = passage.start + match.end;
-  const before = passage.source.text.slice(0, start).split(/\r\n|\r|\n/);
+  const original = passage.source.text;
+  let start: number | undefined;
+  for (let at = passage.text.indexOf(text); at >= 0; at = passage.text.indexOf(text, at + 1)) {
+    const offset = passage.start + at;
+    // Only count whole-word occurrences in the cited passage. Its edges can cut through a word.
+    if (!hasVerbatimQuoteBoundaries(original, offset, offset + text.length)) continue;
+    if (start !== undefined) return;
+    start = offset;
+  }
+  if (start === undefined) return;
+  const end = start + text.length;
+  const before = original.slice(0, start).split(/\r\n|\r|\n/);
   const startLine = before.length;
   const endLine = startLine + text.trimEnd().split(/\r\n|\r|\n/).length - 1;
   before.pop(); // The current line may end in the middle of a heading.
@@ -266,7 +275,9 @@ export function groundFindings(questions: Question[], output: unknown, sources: 
 
     const claim = `${analysis}\n${suggested_action}`;
     const evidence = verbatim_quotes.map(({ document, text }) => ({ name: document, text }));
-    const evidenceText = evidence.map(({ text }) => text).join("\n");
+    // Separate quotes with a NUL break no date or quantity pattern spans. Pinned sources reject
+    // NUL, so no verified quote contains one: "in March" + "2026 fees" never reads as "March 2026".
+    const evidenceText = evidence.map(({ text }) => text).join(QUOTE_BREAK);
     const hold = rejected || !analysis.trim() || !suggested_action.trim() ||
       analysis.length > 1_200 || suggested_action.length > 800 ||
       unsupportedQuotes(claim, evidence).length > 0 ||

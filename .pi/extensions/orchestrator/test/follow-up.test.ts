@@ -261,6 +261,35 @@ test("the follow-up instructions state each rule a quote and its analysis are he
   }
 });
 
+test("a follow-up date or period must be stated within one verified quote, not across two", () => {
+  // Two separate passages of one synthetic record: each quote ends or starts where the
+  // other picks up, so only joining the quotes would read "March 2026" or "12 months".
+  const text = "## Notices\nRenewal notice is due each year in March.\nThe fee table is reset in 2026 under the pricing schedule.\n" +
+    "## Survival\nClaims may be brought for a period of 12.\nMonths after closing the escrow is released to the Seller.\n";
+  const source = { document: "synthetic-terms.md", state: "searched" as const, text };
+  const { questions, input } = prepareSearch(["Renewal notice and claim survival"], [source]);
+  assert.equal(input.passages.length, 1);
+  const run = (quotes: string[], analysis: string) => groundFindings(questions, { answers: [{
+    number: 1, status: "found", quotes: quotes.map((quote) => ({ passage_id: 1, text: quote })),
+    analysis, suggested_action: "Confirm the notice and survival terms.", severity: "MEDIUM",
+  }] }, [source])[0];
+  const dateQuotes = ["notice is due each year in March", "2026 under the pricing schedule"];
+  const periodQuotes = ["brought for a period of 12", "Months after closing the escrow"];
+  for (const quote of [...dateQuotes, ...periodQuotes]) {
+    assert.equal(run([quote], "The record addresses notice and survival.").verbatim_quotes.length, 1, quote);
+  }
+  // Each quote alone supports its own words, so these stay found.
+  assert.equal(run(dateQuotes, "Notice is due each year in March.").status, "found");
+  assert.equal(run(periodQuotes, "Claims may be brought for a period of 12.").status, "found");
+  // A date or period no single quote states is held, even though the joined quotes would read it.
+  const date = run(dateQuotes, "Renewal notice is due in March 2026.");
+  assert.equal(date.status, "partial");
+  assert.equal(date.severity, "INFO");
+  const period = run(periodQuotes, "Claims survive for 12 months after closing.");
+  assert.equal(period.status, "partial");
+  assert.equal(period.severity, "INFO");
+});
+
 test("a partial-word repeat does not make a whole-word follow-up quote ambiguous", () => {
   const text = "## Section 4 · Licence\nThe Licensee receives an exclusive licence to use the Platform. " +
     "The Licensor keeps a non-exclusive licence to use the Platform.\n";
@@ -585,6 +614,172 @@ test("an analysis that misstates a spelled survival period is held to the verifi
   assert.equal(kept.analysis, "General representations survive for twelve months after Closing.");
 });
 
+test("a scale word after digits is part of the amount", () => {
+  assert.equal(unsupportedNumbers("The cap is $5 billion.", "The cap is $5 million."), true);
+  assert.equal(unsupportedNumbers("The cap is $5 million.", "The cap is $5 billion."), true);
+  assert.equal(unsupportedNumbers("Fees of $250 thousand are due.", "Fees of $250 are due."), true);
+  assert.equal(unsupportedNumbers("The cap is $3 million.", "The cap is $3 bn."), true);
+  assert.equal(unsupportedNumbers("The cap is $1.5 million.", "The cap is $1,500,000."), false);
+  assert.equal(unsupportedNumbers("The cap is $2.3 billion.", "A cap of $2,300,000,000 applies."), false);
+  assert.equal(unsupportedNumbers("The cap is $5 million.", "The cap is $5 million."), false);
+  assert.equal(unsupportedNumbers("The cap is $5 million.", "The cap is five (5) million dollars."), false);
+  assert.equal(unsupportedNumbers("The cap is $5 billion.", "The cap is five (5) million dollars."), true);
+  // A scale word on the next line is not part of the amount, and a scaled amount keeps no later unit.
+  assert.deepEqual(readQuantities("Item 5\nMillion-dollar caps").quantities.map(({ scale }) => scale), [undefined]);
+  assert.deepEqual(readQuantities("$5 million and 5 thousand days").quantities.map(({ unit }) => unit), [undefined, "day"]);
+});
+
+test("a scale word after a range applies to both bounds", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  // An unscaled left bound shares the scale and the unit after the range.
+  assert.deepEqual(read("5 to 10 thousand days"), [[5, 3, "day"], [10, 3, "day"]]);
+  assert.equal(unsupportedNumbers("Notice within 5 days.", "Notice within 5 to 10 thousand days."), true);
+  assert.equal(termMismatch("Notice within 5 days.", "Notice within 5 to 10 thousand days."), "missing");
+  assert.equal(unsupportedNumbers("Notice within 5,000 days.", "Notice within 5 to 10 thousand days."), false);
+  assert.equal(termMismatch("Notice within 5,000 days.", "Notice within 5 to 10 thousand days."), undefined);
+  assert.equal(unsupportedNumbers("Cure within 5 business days.", "Cure within 5 or 10 thousand business days."), true);
+  assert.equal(termMismatch("Cure within 5 business days.", "Cure within 5 or 10 thousand business days."), "missing");
+  assert.equal(unsupportedNumbers("Cure within 5,000 business days.", "Cure within 5 or 10 thousand business days."), false);
+  assert.deepEqual(read("$5 to $10 million"), [[5, 6, undefined], [10, 6, undefined]]);
+  assert.equal(unsupportedNumbers("The cap is $5.", "The cap is $5 to $10 million."), true);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5 to $10 million."), false);
+  // Two scaled bounds share the unit after them, unless the left bound is an amount of money.
+  assert.deepEqual(read("5 thousand to 10 thousand days"), [[5, 3, "day"], [10, 3, "day"]]);
+  assert.equal(termMismatch("Notice within 5,000 days.", "Notice within 5 thousand to 10 thousand days."), undefined);
+  assert.deepEqual(read("$5 million to 10 thousand days"), [[5, 6, undefined], [10, 3, "day"]]);
+  assert.equal(termMismatch("Within 5,000,000 days.", "$5 million to 10 thousand days."), "missing");
+  // A range of a reference and an amount is not a scaled range.
+  assert.deepEqual(read("Section 5 and 10 million"), [[5, undefined, undefined], [10, 6, undefined]]);
+});
+
+test("a reference before a range takes neither the scale nor the unit after it", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  assert.deepEqual(read("Section 5 to 10 thousand days"), [[5, undefined, undefined], [10, 3, "day"]]);
+  for (const [quote, short, long] of [
+    ["Section 5 to 10 thousand days", "5 days", "10,000 days"],
+    ["Clause 4 or 10 thousand business days", "4 business days", "10,000 business days"],
+    ["s. 5 to 10 thousand days", "5 days", "10,000 days"],
+    ["§ 5 to 10 thousand days", "5 days", "10,000 days"],
+  ]) {
+    assert.equal(unsupportedNumbers(`Notice within ${short}.`, `${quote}.`), true, quote);
+    assert.equal(termMismatch(`Notice within ${short}.`, `${quote}.`), "missing", quote);
+    assert.equal(unsupportedNumbers(`Notice within ${long}.`, `${quote}.`), false, quote);
+    assert.equal(termMismatch(`Notice within ${long}.`, `${quote}.`), undefined, quote);
+  }
+});
+
+test("a parenthetical gloss restates a scaled amount once both sides are scaled", () => {
+  assert.equal(readQuantities("5 thousand days (5,000 days)").contradictions, 0);
+  assert.equal(unsupportedNumbers("Notice within 5,000 days.", "Notice within 5 thousand days (5,000 days)."), false);
+  assert.equal(termMismatch("Notice within 5,000 days.", "Notice within 5 thousand days (5,000 days)."), undefined);
+  assert.equal(readQuantities("5 thousand days (50 days)").contradictions, 1);
+  assert.equal(termMismatch("Notice within 5,000 days.", "Notice within 5 thousand days (50 days)."), "quote");
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5 million ($5,000,000)."), false);
+  assert.equal(termMismatch("The cap is $5,000,000.", "The cap is $5 million ($5,000,000)."), undefined);
+});
+
+test("plural scale words scale the digits before them", () => {
+  assert.deepEqual(readQuantities("$5 millions").quantities.map(({ scale }) => scale), [6]);
+  assert.equal(unsupportedNumbers("The cap is $5.", "The cap is $5 millions."), true);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5 millions."), false);
+  assert.equal(unsupportedNumbers("Fees of $2,000.", "Fees of 2 thousands."), false);
+  assert.equal(unsupportedNumbers("$3,000,000,000 and $4,000,000,000,000.", "3 billions and 4 trillions."), false);
+  // Words that only begin with a scale word are not scale words.
+  assert.deepEqual(readQuantities("5 millionth 5 bnb 5 thousandths").quantities.map(({ scale }) => scale),
+    [undefined, undefined, undefined]);
+});
+
+test("an abbreviated scale on an amount of money is part of the amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ value, scale }) => [value, scale]);
+  assert.deepEqual(scales("$5K $5k $5M $5m $5MM $5mm $5B $5b $5BN $5bn $5T $5t"), [
+    [5, 3], [5, 3], [5, 6], [5, 6], [5, 6], [5, 6], [5, 9], [5, 9], [5, 9], [5, 9], [5, 12], [5, 12],
+  ]);
+  assert.deepEqual(scales("€2M, £3B and ¥4K"), [[2, 6], [3, 9], [4, 3]]);
+  // A misstated scale is held to the quote.
+  assert.equal(unsupportedNumbers("The cap is $5B.", "The cap is $5M."), true);
+  assert.equal(unsupportedNumbers("The cap is $5B.", "The cap is $5 million."), true);
+  assert.equal(unsupportedNumbers("The cap is $5 billion.", "The cap is $5M."), true);
+  assert.equal(unsupportedNumbers("Fees of $500K are due.", "Fees of $500 are due."), true);
+  // A correct abbreviation is supported by the amount written out.
+  for (const claim of ["$5M", "$5MM", "$5m", "$5mm"]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, "The cap is $5,000,000."), false, claim);
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, "The cap is $5 million."), false, claim);
+  }
+  assert.equal(unsupportedNumbers("The cap is $1.5MM.", "The cap is $1,500,000."), false);
+  assert.equal(unsupportedNumbers("Fees of $500K are due.", "Fees of $500,000 are due."), false);
+  assert.equal(unsupportedNumbers("The cap is $2.3B.", "A cap of $2,300,000,000 applies."), false);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5M."), false);
+  assert.equal(unsupportedNumbers("The cap is $5.", "The cap is $5M."), true);
+});
+
+test("an abbreviated scale after a range of money applies to both bounds", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  assert.deepEqual(read("$5 to $10M"), [[5, 6, undefined], [10, 6, undefined]]);
+  assert.equal(unsupportedNumbers("The cap is $5.", "The cap is $5 to $10M."), true);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5 to $10M."), false);
+  assert.equal(unsupportedNumbers("The cap is $10,000,000.", "The cap is $5 to $10M."), false);
+  // An abbreviated amount takes no period after the range.
+  assert.deepEqual(read("$5M to 10 thousand days"), [[5, 6, undefined], [10, 3, "day"]]);
+});
+
+test("an amount glossed by the same amount abbreviated stays clean", () => {
+  assert.equal(readQuantities("$5M ($5,000,000)").contradictions, 0);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5M ($5,000,000)."), false);
+  assert.equal(termMismatch("The cap is $5,000,000.", "The cap is $5M ($5,000,000)."), undefined);
+  assert.equal(unsupportedNumbers("The cap is $5B.", "The cap is $5M ($5,000,000)."), true);
+  assert.equal(unsupportedNumbers("The cap is $5,000,000.", "The cap is $5,000,000 ($5M)."), false);
+});
+
+test("an abbreviation without a currency mark is not a scale", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ scale }) => scale);
+  assert.deepEqual(scales("5m 5k 5b 5t 5MM Section 5b Rule 5k"), Array(7).fill(undefined));
+  // The abbreviation must touch the digits and end there, on an amount of money.
+  assert.deepEqual(scales("$5max $5 m $5 K $5M2 $5kg $5\nM"), Array(7).fill(undefined));
+  assert.equal(unsupportedNumbers("Response within 5,000,000 units.", "Response within 5m."), true);
+  assert.equal(unsupportedNumbers("See Section 5,000,000,000.", "See Section 5b."), true);
+  assert.equal(unsupportedNumbers("Response within 5.", "Response within 5m."), false);
+  assert.equal(unsupportedNumbers("See Section 5.", "See Section 5b."), false);
+  assert.equal(unsupportedNumbers("A 5 load.", "A 5k load."), false);
+});
+
+test("an analysis that misstates an abbreviated scale of a quoted amount is held to the verified quote", () => {
+  const quote = "The aggregate liability of Seller shall not exceed $5M.";
+  const source = { document: "spa.md", state: "searched" as const, text: `# Purchase agreement\n\n## Section 9.4 · Cap\n${quote}\n` };
+  const { questions } = prepareSearch(["Liability cap"], [source]);
+  const answer = {
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: quote }],
+    analysis: "Seller liability is capped at $5B.",
+    suggested_action: "Confirm the cap is adequate.", severity: "HIGH",
+  };
+  const [held] = groundFindings(questions, { answers: [answer] }, [source]);
+  assert.equal(held.status, "partial");
+  assert.equal(held.severity, "INFO");
+  assert.doesNotMatch(held.analysis, /\$5B/);
+
+  const [kept] = groundFindings(questions, { answers: [{ ...answer, analysis: "Seller liability is capped at $5,000,000." }] }, [source]);
+  assert.equal(kept.status, "found");
+  assert.equal(kept.severity, "HIGH");
+});
+
+test("an analysis that misstates the scale of a quoted amount is held to the verified quote", () => {
+  const quote = "The aggregate liability of Seller shall not exceed $5 million.";
+  const source = { document: "spa.md", state: "searched" as const, text: `# Purchase agreement\n\n## Section 9.4 · Cap\n${quote}\n` };
+  const { questions } = prepareSearch(["Liability cap"], [source]);
+  const answer = {
+    number: 1, status: "found", quotes: [{ passage_id: 1, text: quote }],
+    analysis: "Seller liability is capped at $5 billion.",
+    suggested_action: "Confirm the cap is adequate.", severity: "HIGH",
+  };
+  const [held] = groundFindings(questions, { answers: [answer] }, [source]);
+  assert.equal(held.status, "partial");
+  assert.equal(held.severity, "INFO");
+  assert.doesNotMatch(held.analysis, /billion/);
+
+  const [kept] = groundFindings(questions, { answers: [{ ...answer, analysis: "Seller liability is capped at $5 million." }] }, [source]);
+  assert.equal(kept.status, "found");
+  assert.equal(kept.severity, "HIGH");
+});
+
 test("gate follow-up source headings keep hidden comments out of citation locations", async (t) => {
   const hidden = "<!-- hidden citation note -->";
   const escapedAndCode = "\\*Assignment\\* `API_SCOPE`";
@@ -766,6 +961,63 @@ test("completed run saves verified quotes, scoped no-match, audit and immutable 
   assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM run_events WHERE type = 'partner_follow_up'").get()?.n, 2);
 });
 
+test("Deal Memo follow-up verifies quote edges against the pinned document", async (t) => {
+  const target = "diligence-export.md";
+  const heading = "# Synthetic diligence export\n\n";
+  const licence = "exclusive licence is granted";
+  const reimbursement = "The seller will reimburse overpayment";
+  // The first window ends at offset 1400 and the second starts at offset 900.
+  const start = heading.padEnd(895, " ") + "\n";
+  const clippedStart = start + "non-" + licence + ".\n";
+  const clippedEnd = heading.padEnd(1399 - reimbursement.length, " ") + "\n" + reimbursement + "s.\n";
+  const cases = [
+    { name: "discard a missing compound prefix", source: clippedStart, passageId: 2, quote: licence, verified: false },
+    { name: "discard a truncated word at the end", source: clippedEnd, passageId: 1, quote: reimbursement, verified: false },
+    { name: "keep the intact compound from the overlapping window", source: clippedStart, passageId: 1, quote: "non-" + licence, verified: true },
+    { name: "keep a whole word at a window edge", source: start + "    " + licence + ".\n", passageId: 2, quote: licence, verified: true },
+  ];
+
+  for (const { name, source: document, passageId, quote, verified } of cases) {
+    await t.test(name, async (t) => {
+      const source = document.padEnd(1450, " ");
+      const { db, request, revisions } = fixture(t, {
+        workflow: "deal-memo", params: { target },
+        seed: (root) => fs.writeFileSync(path.join(root, target), source),
+      });
+      assert.equal(db.verifyDealMemoHandoff(db.getRun("run")!).source.text, source);
+      const analysis = "Confirm this term before signing";
+      let passage: string | undefined;
+      const ctx = fake(t, (input) => {
+        passage = input.passages.find(({ id }: { id: number }) => id === passageId)?.text;
+        return { answers: [{
+          number: 1, status: "found", quotes: [{ passage_id: passageId, text: quote }],
+          analysis, suggested_action: "Review the clause.", severity: "HIGH",
+        }] };
+      });
+      assert.deepEqual(await runFollowUp(db, { ...request, topics: ["Licence and reimbursement"] }, ctx),
+        { version: 2, stage: "completed", historical: false });
+      assert.ok(passage?.includes(quote));
+      const [base, revision] = revisions();
+      assert.equal(base.markdown, BASE);
+      const [finding] = JSON.parse(revision.pass_json!).findings;
+      assert.equal(finding.status, verified ? "found" : "partial");
+      assert.equal(finding.severity, verified ? "HIGH" : "INFO");
+      if (verified) {
+        const start = source.indexOf(quote);
+        assert.deepEqual(finding.verbatim_quotes, [{
+          document: target, location: "Synthetic diligence export · line 4",
+          start, end: start + quote.length, text: quote,
+        }]);
+        assert.ok(revision.markdown.includes(analysis));
+      } else {
+        assert.deepEqual(finding.verbatim_quotes, []);
+        assert.ok(!revision.markdown.includes(quote));
+        assert.ok(!revision.markdown.includes(analysis));
+      }
+    });
+  }
+});
+
 test("a gate pass neither decides nor advances the workflow and carries forward when it completes", async (t) => {
   const { db, sql, request, revisions } = fixture(t, { gate: true });
   const original = db.getRun("run");
@@ -811,6 +1063,50 @@ test("concurrent requests are fenced across connections and a closed gate does n
   assert.deepEqual(revisions(), []);
   assert.equal(sql.prepare("SELECT lease_until FROM follow_up_requests").get()?.lease_until, 0);
   await assert.rejects(runFollowUp(other, request, fake(t)), /requires the current attorney review gate/);
+});
+
+test("an interrupted follow-up at a closed gate does not block the next review round", async (t) => {
+  const { db, root, sql, request, revisions } = fixture(t, { gate: true });
+  const ctx = fake(t);
+  await runFollowUp(db, request, ctx);
+  const firstRound = revisions();
+  const interrupted = { ...request, requestId: randomUUID() };
+  const sent = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const lateReply = assert.rejects(runFollowUp(db, interrupted, fake(t, async (_input, answers) => {
+    sent.resolve();
+    await proceed.promise;
+    return { answers };
+  })), /The run changed during follow-up/);
+  await sent.promise;
+
+  const other = new RunStore(root);
+  t.after(() => other.close());
+  try {
+    await assert.rejects(runFollowUp(other, { ...request, requestId: randomUUID() }, ctx), /already in progress/);
+    sql.exec("UPDATE checkpoints SET status = 'approved' WHERE id = 'gate'");
+    const nextGate = other.createCheckpoint({
+      id: "next-gate", runId: "run", kind: "gate", title: "Review revised draft", summaryMarkdown: "Revised draft for review.",
+    });
+    assert.deepEqual(await runFollowUp(other, { ...request, requestId: randomUUID(), stage: nextGate.id }, ctx),
+      { version: 3, stage: nextGate.id, historical: false });
+    assert.deepEqual(other.getCheckpoint(nextGate.id), nextGate);
+  } finally {
+    proceed.resolve();
+    await lateReply;
+  }
+
+  assert.equal(revisions().length, 3);
+  assert.deepEqual(revisions().slice(0, 2), firstRound);
+  assert.match(revisions()[2].markdown, /Revised draft for review/);
+  assert.match(revisions()[2].markdown, /Pass #2/);
+  assert.deepEqual(await runFollowUp(other, request, ctx), { version: 2, stage: "gate", historical: true });
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM run_events WHERE type = 'partner_follow_up'").get()?.n, 2);
+  const abandoned = sql.prepare("SELECT stage, result_version, lease_until FROM follow_up_requests WHERE request_id = ?")
+    .get(interrupted.requestId);
+  assert.equal(abandoned?.stage, "gate");
+  assert.equal(abandoned?.result_version, null);
+  assert.equal(abandoned?.lease_until, 0);
 });
 
 test("an expired attempt cannot consume or release a subsequent reservation", async (t) => {
@@ -992,4 +1288,124 @@ test("a gate transition during asynchronous model authorization cannot start inf
   await assert.rejects(runFollowUp(db, request, ctx), /run changed/);
   await assert.rejects(runFollowUp(db, { ...request, stage: "completed" }, fake(t)), /another review stage/);
   assert.deepEqual(revisions(), []);
+});
+
+test("an abbreviated scale after an ISO currency code or any currency symbol is part of the amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ value, scale }) => [value, scale]);
+  assert.deepEqual(scales("USD 5M, EUR 2B, GBP3K, CHF 1.5MM and JPY 4bn"), [[5, 6], [2, 9], [3, 3], [1.5, 6], [4, 9]]);
+  assert.deepEqual(scales("₹5M ₩2B ₽3K ₣4T"), [[5, 6], [2, 9], [3, 3], [4, 12]]);
+  // A misstated scale is held to the quote.
+  for (const [claim, quote] of [
+    ["USD 5B", "USD 5M"], ["EUR 5M", "EUR 5K"], ["CAD 5bn", "CAD 5 million"], ["₹5B", "₹5M"], ["USD 5", "USD 5M"],
+  ]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${quote}.`), true, `${claim} / ${quote}`);
+  }
+  // A correct abbreviation is supported by the amount written out, in either direction.
+  for (const [claim, quote] of [
+    ["USD 5M", "USD 5,000,000"], ["EUR 5M", "EUR 5 million"], ["USD 5,000,000", "USD 5M"], ["₹2.5B", "₹2,500,000,000"],
+  ]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${quote}.`), false, `${claim} / ${quote}`);
+  }
+  // A range of money after a code: the scale applies to both bounds, which take no period after it.
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  assert.deepEqual(read("USD 5 to USD 10M"), [[5, 6, undefined], [10, 6, undefined]]);
+  assert.deepEqual(read("USD 5 to 10 thousand days"), [[5, 3, undefined], [10, 3, "day"]]);
+  assert.deepEqual(read("₹5 to ₹10M"), [[5, 6, undefined], [10, 6, undefined]]);
+});
+
+test("a code that is not an upper-case ISO currency code, or a code on another line, does not make an amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ scale }) => scale);
+  assert.deepEqual(scales("usd 5M Usd 5M ABC 5M SEC 5M Item 5m Rule 5k USD\n5M USDX 5M"), Array(8).fill(undefined));
+  assert.equal(unsupportedNumbers("Response within 5.", "Response within ABC 5m."), false);
+  assert.equal(unsupportedNumbers("Response within 5,000,000.", "Response within ABC 5m."), true);
+});
+
+test("a range of money carries its currency to the right bound, so an abbreviated scale binds both bounds", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  for (const range of ["USD 5-10M", "USD 5M-10M", "₹5-10M", "$5-10M", "USD 5 to 10M", "USD 5–10M", "USD 5—10M",
+    "USD 5 through 10M", "(USD 5-10M)", "[USD 5-10M]", "\"USD 5-10M\""]) {
+    assert.deepEqual(read(range), [[5, 6, undefined], [10, 6, undefined]], range);
+    // Both bounds are supported by the amounts written out, and by nothing else.
+    assert.equal(unsupportedNumbers("The cap is $5,000,000 to $10,000,000.", `The cap is ${range}.`), false, range);
+    for (const claim of ["10", "5", "USD 10B", "USD 10K", "USD 5B"]) {
+      assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${range}.`), true, `${claim} / ${range}`);
+    }
+  }
+  assert.equal(unsupportedNumbers("The cap is USD 5-10M.", "The cap is $5,000,000 to $10,000,000."), false);
+  assert.equal(unsupportedNumbers("The cap is USD 5-10M.", "The cap is $5 to $10."), true);
+  // A range that is not money, or whose right bound is on another line, stays as written.
+  for (const text of ["5-10m", "Section 5-10b", "clauses 5-10k", "USD 5 -\n10M", "Item 5 to 10M"]) {
+    assert.deepEqual(readQuantities(text).quantities.map(({ scale }) => scale), [undefined, undefined], text);
+  }
+  assert.equal(unsupportedNumbers("Within 10.", "Within 5-10m."), false);
+  assert.equal(unsupportedNumbers("Within 10,000,000.", "Within 5-10m."), true);
+  // An em dash outside a scaled range of money is still a clause break.
+  assert.deepEqual(read("USD 5 — 10 days"), [[5, undefined, undefined], [10, undefined, "day"]]);
+});
+
+test("a currency code joined to an identifier, or one that is also an English or legal word, does not make an amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ scale }) => scale);
+  for (const text of ["X_USD 5M", "FOO_USD 5M", "TRY 5M", "SAR 5M", "TRY 5k", "SAR 5m", "x_USD 5-10M"]) {
+    assert.ok(scales(text).every((scale) => scale === undefined), text);
+    assert.equal(unsupportedNumbers("The figure is 5.", `The figure is ${text}.`), false, text);
+    assert.equal(unsupportedNumbers("The figure is 5,000,000.", `The figure is ${text}.`), true, text);
+  }
+  assert.deepEqual(scales("(USD 5M) [EUR 2B] \"GBP 3K\""), [6, 9, 3]);
+});
+
+test("an abbreviated scale before a trailing ISO currency code or currency symbol is part of the amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ value, scale }) => [value, scale]);
+  assert.deepEqual(scales("5M USD, 10B EUR, 2.5M GBP, 3K CHF, 1.5MM JPY, 4bn CAD, 2T AUD, 5M€ and 7M €"),
+    [[5, 6], [10, 9], [2.5, 6], [3, 3], [1.5, 6], [4, 9], [2, 12], [5, 6], [7, 6]]);
+  assert.deepEqual(scales("(5M USD) [10B EUR] \"3K GBP\""), [[5, 6], [10, 9], [3, 3]]);
+  // A misstated scale, or a bare number, is held to the quote.
+  for (const [claim, quote] of [["5B USD", "5M USD"], ["5", "5M USD"], ["5M USD", "5B USD"], ["5", "5M€"]]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${quote}.`), true, `${claim} / ${quote}`);
+  }
+  // A correct abbreviation is supported by the amount written out, in either direction.
+  for (const [claim, quote] of [
+    ["5M USD", "USD 5,000,000"], ["5M USD", "$5,000,000"], ["USD 5,000,000", "5M USD"], ["2.5B EUR", "€2,500,000,000"],
+  ]) {
+    assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${quote}.`), false, `${claim} / ${quote}`);
+  }
+});
+
+test("a range of money with a trailing currency code carries the scale to both bounds", () => {
+  const read = (text: string) => readQuantities(text).quantities.map((q) => [q.value, q.scale, q.unit]);
+  for (const range of ["5-10M USD", "5M-10M USD", "5 to 10M EUR", "5–10M EUR", "5 through 10M GBP", "(5-10M GBP)",
+    "5-10M€"]) {
+    assert.deepEqual(read(range), [[5, 6, undefined], [10, 6, undefined]], range);
+    assert.equal(unsupportedNumbers("The cap is 5,000,000 to 10,000,000.", `The cap is ${range}.`), false, range);
+    for (const claim of ["10", "5", "10B USD", "USD 10B", "5B USD"]) {
+      assert.equal(unsupportedNumbers(`The cap is ${claim}.`, `The cap is ${range}.`), true, `${claim} / ${range}`);
+    }
+  }
+  assert.deepEqual(read("(5M GBP)"), [[5, 6, undefined]]);
+  assert.equal(unsupportedNumbers("The cap is 5,000,000.", "The cap is (5M GBP)."), false);
+  assert.equal(unsupportedNumbers("The cap is 5.", "The cap is (5M GBP)."), true);
+  // A trailing-currency range of money takes no period after it.
+  assert.deepEqual(read("5 to 10M USD days"), [[5, 6, undefined], [10, 6, undefined]]);
+});
+
+test("a trailing code that is not an upper-case ISO currency code on the same line does not make an amount", () => {
+  const scales = (text: string) => readQuantities(text).quantities.map(({ scale }) => scale);
+  for (const text of ["5M usd", "5M Usd", "5M USD_X", "5M USDX", "5M TRY", "5M SAR", "5M\nUSD", "5M ABC", "5M widgets",
+    "5m", "5-10m", "Section 5b USD", "5m USD 10", "5m €10", "5M_USD"]) {
+    assert.ok(scales(text).every((scale) => scale === undefined), text);
+    assert.equal(unsupportedNumbers("The figure is 5,000,000.", `The figure is ${text}.`), true, text);
+  }
+  assert.equal(unsupportedNumbers("The figure is 5.", "The figure is 5M USDX."), false);
+  // A cited section is not part of the amount after it.
+  assert.deepEqual(readQuantities("Section 5M-10M USD").quantities.map(({ value, scale }) => [value, scale]),
+    [[5, undefined], [10, 6]]);
+  // A wrapped range shares its right bound's scale as "5 -\n10 million" does; the code binds only "10M" on its line.
+  const pairs = (text: string) => readQuantities(text).quantities.map(({ value, scale }) => [value, scale]);
+  assert.deepEqual(pairs("5 -\n10M USD"), pairs("5 -\n10 million"));
+  // An em dash is a clause break, so the number before it is not part of the amount after it.
+  for (const text of ["10 items — 5M USD", "10 — 5M USD", "Tranche 10 — 5M EUR"]) {
+    assert.deepEqual(readQuantities(text).quantities.map(({ value, scale }) => [value, scale]),
+      [[10, undefined], [5, 6]], text);
+    assert.equal(unsupportedNumbers("The figure is 10.", `The figure is ${text}.`), false, text);
+    assert.equal(unsupportedNumbers("The figure is 10,000,000.", `The figure is ${text}.`), true, text);
+  }
 });

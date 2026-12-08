@@ -13,6 +13,7 @@ final class PiRunner: ObservableObject {
             // Reads are off the main thread now: until the new run's arrive, show
             // nothing rather than the previous run's journal under the new title.
             guard selectedRunId != oldValue else { return }
+            status = "Ready"
             events = []
             stepOutputs = []
             liveText = []
@@ -43,15 +44,21 @@ final class PiRunner: ObservableObject {
     @Published var status = "Ready"
     @Published var isRunning = false
     @Published var errorMessage: String?
-    @Published var storeUnavailable = false
+    @Published private(set) var failedRunDeletions: Set<String> = []
+    @Published private(set) var storeUnavailable = false
+    @Published private(set) var isOpeningStore = false
 
     private(set) var store: RunStore?
     private let trustFile: URL?
+    private let followUpTimeoutDuration: Duration
     private var projectDirectory: URL?
+    private var storeOpenID: UUID?
+    private var storeOpenQueues: [URL: (queue: DispatchQueue, lastOpenID: UUID)] = [:]
     private var process: Process?
     private var inputPipe: Pipe?
     private var outputPipe: Pipe?
     private var followUpProcess: Process?
+    private var followUpProcessGroup: Int32?
     private var followUpOutput: Pipe?
     private var followUpTimeout: Task<Void, Never>?
     private var activeRunId: String?
@@ -71,12 +78,18 @@ final class PiRunner: ObservableObject {
     private var fallbackTimer: Timer?
     private var refreshCoalescer: DispatchWorkItem?
 
-    init(trustFile: URL? = nil) {
+    init(trustFile: URL? = nil, followUpTimeoutDuration: Duration = .seconds(150)) {
         self.trustFile = trustFile
+        self.followUpTimeoutDuration = followUpTimeoutDuration
     }
 
     var selectedRun: RunRecord? {
         runs.first { $0.id == selectedRunId }
+    }
+
+    private var isViewingActiveRun: Bool {
+        guard let activeRunId, let activeRunStore else { return false }
+        return selectedRunId == activeRunId && store?.path == activeRunStore.path
     }
 
     func checkpoints(for runId: String) -> [CheckpointRecord] {
@@ -106,29 +119,83 @@ final class PiRunner: ObservableObject {
 
     // MARK: Store
 
-    func attach(projectDirectory: URL) {
+    @discardableResult
+    func attach(projectDirectory: URL) async -> Bool {
         let project = projectDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        if self.projectDirectory != project {
+        let switchingWorkspace = self.projectDirectory != project
+        guard switchingWorkspace || !isOpeningStore else { return false }
+
+        let openID = UUID()
+        storeOpenID = openID
+        if switchingWorkspace { failedRunDeletions.removeAll() }
+        isOpeningStore = true
+        stopWatching()
+        refreshCoalescer?.cancel()
+        store = nil
+        reader = nil
+        readInFlight = false
+        readQueued = false
+        if switchingWorkspace {
             tearDownFollowUp()
             followUpResults = [:]
             selectedRunId = nil
             status = "Ready"
             errorMessage = nil
+            storeUnavailable = false
             apply(RunSnapshot())
         }
         self.projectDirectory = project
-        readInFlight = false
-        readQueued = false
-        store = RunStore(projectDirectory: project)
-        // Background reads get their own connection: the app's writes (decisions, Stop,
-        // Delete) run in transactions on `store`, and a read must not land inside one.
-        reader = store == nil ? nil : RunStore(projectDirectory: project)
-        storeUnavailable = store == nil
-        markOrphanedRuns()
-        // Once, synchronously, so the first selection below sees the runs.
-        if let store { apply(RunSnapshot.load(from: store, selectedRunId: selectedRunId)) }
-        if selectedRunId == nil, let first = runs.first?.id { select(runId: first) }
+
+        let selected = selectedRunId
+        let activeRunId = self.activeRunId
+        let activeStorePath = activeRunStore?.path
+        // A locked journal must not delay another workspace. Keep opens for the
+        // same journal ordered if the user switches away and back during an open.
+        let queue = storeOpenQueues[project]?.queue ?? DispatchQueue(label: "ai.orchestrator.pi.store-open", qos: .userInitiated)
+        storeOpenQueues[project] = (queue, openID)
+        let opened: (RunStore, RunStore, RunSnapshot)? = await withCheckedContinuation { continuation in
+            queue.async {
+                // Use separate connections so refreshes cannot join the writer's transactions.
+                guard let store = RunStore(projectDirectory: project),
+                      let reader = RunStore(projectDirectory: project) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                Self.markOrphanedRuns(in: store, activeRunId: activeStorePath == store.path ? activeRunId : nil)
+                continuation.resume(returning: (store, reader, RunSnapshot.load(from: reader, selectedRunId: selected)))
+            }
+        }
+
+        if storeOpenQueues[project]?.lastOpenID == openID {
+            storeOpenQueues.removeValue(forKey: project)
+        }
+        // Another project can be attached while SQLite waits for a lock.
+        guard storeOpenID == openID else { return false }
+        defer {
+            storeOpenID = nil
+            isOpeningStore = false
+        }
+        guard let (store, reader, snapshot) = opened else {
+            apply(RunSnapshot(selectedRunId: selectedRunId))
+            storeUnavailable = true
+            return false
+        }
+        self.store = store
+        self.reader = reader
+        apply(snapshot)
+        if selectedRunId == nil, let first = runs.first?.id {
+            select(runId: first)
+        } else if selectedRunId != selected {
+            refresh()
+        }
         schedulePolling()
+        storeUnavailable = false
+        return true
+    }
+
+    func retryOpeningStore() async -> Bool {
+        guard storeUnavailable, !isOpeningStore, let projectDirectory else { return false }
+        return await attach(projectDirectory: projectDirectory)
     }
 
     /// Re-reads the store off the main thread and publishes it. A run streaming text
@@ -181,7 +248,7 @@ final class PiRunner: ObservableObject {
         }
         if activeRunStore?.path == store?.path, let activeRunId, let run = runs.first(where: { $0.id == activeRunId }) {
             let state = reviewState(for: run)
-            status = state.label
+            if isViewingActiveRun { status = state.label }
             // Only tear the process down once the run has actually been live under it.
             // A resume launches Pi against a run the store still has as `stopped`, and
             // `launchPi` ends by refreshing — so this used to kill the Pi process it had
@@ -200,10 +267,9 @@ final class PiRunner: ObservableObject {
     private func schedulePolling() {
         stopWatching()
         guard let store else { return }
-        for path in [store.path, store.path + "-wal"] {
+        for name in Self.watchedJournalFiles {
             // The -wal file may not exist until the first write; the fallback timer re-arms us.
-            let fd = open(path, O_EVTONLY)
-            guard fd >= 0 else { continue }
+            guard let fd = Self.openWatchedFile(inProject: store.projectDirectory, named: name) else { continue }
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename], queue: .main)
             source.setEventHandler { [weak self] in
                 guard let self else { return }
@@ -223,11 +289,43 @@ final class PiRunner: ObservableObject {
                 guard let self else { return }
                 self.refresh()
                 // Re-arm if the -wal appeared after we started (first write of a fresh store).
-                if self.storeWatchers.count < 2, let store = self.store, FileManager.default.fileExists(atPath: store.path + "-wal") {
+                // The probe is the same pinned, nonblocking open: a link at `data` or at
+                // the -wal is never followed, and a pipe there never stalls the main actor.
+                if self.storeWatchers.count < 2, let store = self.store,
+                   let probe = Self.openWatchedFile(inProject: store.projectDirectory, named: RunStore.databaseName + "-wal") {
+                    _ = close(probe)
                     self.schedulePolling()
                 }
             }
         }
+    }
+
+    nonisolated static let watchedJournalFiles = [RunStore.databaseName, RunStore.databaseName + "-wal"]
+
+    /// Opens `<project>/data/<name>` (the journal or its -wal) for change notification
+    /// only, and returns the descriptor (the caller closes it) or nil. The project folder
+    /// is opened by path, so links above it (such as /var on macOS) still work; `data`
+    /// and the file are opened inside it with `O_NOFOLLOW`, so a link at either is never
+    /// followed out of the project. Runs on the main actor: a pipe planted at any step
+    /// must not block the open waiting for a writer, so every open is nonblocking and
+    /// only a regular file is watched.
+    nonisolated static func openWatchedFile(inProject projectDirectory: URL, named name: String) -> Int32? {
+        guard DurableFile.Entry.isValidName(name) else { return nil }
+        let folderFlags = O_SEARCH | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC
+        let project = DurableFile.retryingInterrupts { open(projectDirectory.path, folderFlags) }
+        guard project >= 0 else { return nil }
+        defer { _ = close(project) }
+        let data = DurableFile.retryingInterrupts { openat(project, "data", folderFlags | O_NOFOLLOW) }
+        guard data >= 0 else { return nil }
+        defer { _ = close(data) }
+        let fd = DurableFile.retryingInterrupts { openat(data, name, O_EVTONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC) }
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard DurableFile.retryingInterrupts({ fstat(fd, &info) }) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            _ = close(fd)
+            return nil
+        }
+        return fd
     }
 
     /// Coalesce bursts of writes (a run emits many events in quick succession) into one refresh.
@@ -280,7 +378,12 @@ final class PiRunner: ObservableObject {
 
     /// One Pi RPC process per launch; `/orchestrator <command> {json}` is the only thing sent.
     private func launchPi(command: String, request: [String: Any], runId: String, model: String) {
-        guard let projectDirectory else { return }
+        guard !isOpeningStore, let projectDirectory else { return }
+        // A launched process needs its own journal for a durable native Stop.
+        guard let launchStore = store else {
+            errorMessage = "Could not open the run journal. Restore access and use Retry in the journal card before starting a workflow."
+            return
+        }
         let transport: (Process, Pipe, Pipe)
         do {
             transport = try makePiTransport(projectDirectory: projectDirectory, model: model)
@@ -288,7 +391,7 @@ final class PiRunner: ObservableObject {
             errorMessage = error.localizedDescription
             return
         }
-        stop()
+        guard stop() else { return }
         errorMessage = nil
         guard let json = try? JSONSerialization.data(withJSONObject: request),
               let jsonText = String(data: json, encoding: .utf8) else {
@@ -297,8 +400,7 @@ final class PiRunner: ObservableObject {
         }
 
         activeRunId = runId
-        activeRunStore = store
-        let launchStore = store
+        activeRunStore = launchStore
         activeRunWentLive = false
         launchReplied = false
         selectedRunId = runId
@@ -322,16 +424,16 @@ final class PiRunner: ObservableObject {
                 guard self.process === process else { return }
                 self.outputPipe?.fileHandleForReading.readabilityHandler = nil
                 self.isRunning = false
-                if process.terminationStatus == PiEnvironment.runtimePreflightExit && launchStore?.path == self.store?.path {
+                if process.terminationStatus == PiEnvironment.runtimePreflightExit && self.isViewingActiveRun {
                     self.status = "Pi runtime unavailable"
                     self.errorMessage = PiEnvironment.runtimeSetupMessage + " Run .pi/runtime/pi --check for details."
                 }
-                if let activeRunId = self.activeRunId, let run = launchStore?.run(id: activeRunId), run.isLive {
+                if let activeRunId = self.activeRunId, let run = launchStore.run(id: activeRunId), run.isLive {
                     let reason = process.terminationStatus == 0
                         ? "Pi exited before the workflow finished."
                         : "Pi stopped (exit \(process.terminationStatus)). Check that Ollama is running and the model is available."
-                    launchStore?.markOrphaned(runId: activeRunId, message: reason)
-                    if self.store?.path == launchStore?.path { self.errorMessage = reason }
+                    launchStore.markOrphaned(runId: activeRunId, message: reason)
+                    if self.isViewingActiveRun { self.errorMessage = reason }
                 }
                 self.activeRunId = nil
                 self.activeRunStore = nil
@@ -344,7 +446,7 @@ final class PiRunner: ObservableObject {
             self.process = process
             inputPipe = input
             outputPipe = output
-            send(["type": "prompt", "message": "/orchestrator \(command) \(jsonText)"])
+            send(["type": "prompt", "id": runId, "message": "/orchestrator \(command) \(jsonText)"])
             status = command == "resume" ? "Resuming workflow…" : "Launching workflow…"
             armLaunchWatchdog(command: command, runId: runId)
         } catch {
@@ -409,6 +511,7 @@ final class PiRunner: ObservableObject {
 
         let (process, input, output) = transport
         let buffer = LineBuffer()
+        let rpcID = requestID.uuidString.lowercased()
         followUpProcess = process
         followUpOutput = output
         followUpRunId = run.id
@@ -418,9 +521,14 @@ final class PiRunner: ObservableObject {
             for line in buffer.append(data) {
                 Task { @MainActor in
                     guard let self, self.followUpProcess === process, self.projectDirectory == projectDirectory,
-                          let reply = Self.orchestratorReply(line), reply["op"] as? String == "follow-up",
+                          let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+                    if let error = Self.promptRejection(event, id: rpcID) {
+                        self.finishFollowUp(runId: run.id, requestID: requestID, stage: stage, error: error)
+                        return
+                    }
+                    guard let reply = Self.orchestratorReply(event), reply["op"] as? String == "follow-up",
                           reply["runId"] as? String == run.id,
-                          reply["requestId"] as? String == requestID.uuidString.lowercased() else { return }
+                          reply["requestId"] as? String == rpcID else { return }
                     self.finishFollowUp(
                         runId: run.id, requestID: requestID, stage: stage,
                         version: reply["stage"] as? String == stage ? reply["version"] as? Int : nil,
@@ -441,17 +549,24 @@ final class PiRunner: ObservableObject {
 
         do {
             let request: [String: String] = [
-                "runId": run.id, "stage": stage, "topics": topics, "requestId": requestID.uuidString.lowercased()
+                "runId": run.id, "stage": stage, "topics": topics, "requestId": rpcID
             ]
             let json = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
-            var data = try JSONSerialization.data(withJSONObject: ["type": "prompt", "message": "/orchestrator follow-up \(json)"])
+            var data = try JSONSerialization.data(withJSONObject: ["type": "prompt", "id": rpcID, "message": "/orchestrator follow-up \(json)"])
             data.append(0x0A)
             try process.run()
+            // Record ownership before sending a request. Delegated workers may still
+            // be in the group after the launcher exits and its PID is reaped.
+            let pid = process.processIdentifier
+            if ProcessTree.ownsGroup(pid: pid) { followUpProcessGroup = pid }
             try input.fileHandleForWriting.write(contentsOf: data)
-            followUpTimeout = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(150))
+            followUpTimeout = Task { @MainActor [weak self, followUpTimeoutDuration] in
+                try? await Task.sleep(for: followUpTimeoutDuration)
                 guard !Task.isCancelled, let self, self.followUpProcess === process, self.projectDirectory == projectDirectory else { return }
-                self.finishFollowUp(runId: run.id, requestID: requestID, stage: stage, error: "Pi did not confirm the result in time. Retry this request.")
+                self.finishFollowUp(
+                    runId: run.id, requestID: requestID, stage: stage,
+                    error: "Pi did not confirm the result in time. Retry this request."
+                )
             }
         } catch {
             finishFollowUp(runId: run.id, requestID: requestID, stage: stage, error: "Could not send follow-up to Pi. \(error.localizedDescription)")
@@ -462,7 +577,13 @@ final class PiRunner: ObservableObject {
         followUpTimeout?.cancel()
         followUpTimeout = nil
         followUpOutput?.fileHandleForReading.readabilityHandler = nil
-        if let followUpProcess, followUpProcess.isRunning { followUpProcess.terminate() }
+        // Teardown ends the request even when a worker is stuck handling SIGTERM.
+        if let followUpProcessGroup {
+            killpg(followUpProcessGroup, SIGKILL)
+        } else if let followUpProcess, followUpProcess.isRunning {
+            kill(followUpProcess.processIdentifier, SIGKILL)
+        }
+        followUpProcessGroup = nil
         followUpProcess = nil
         followUpOutput = nil
         followUpRunId = nil
@@ -495,7 +616,7 @@ final class PiRunner: ObservableObject {
                 let elapsed = LaunchWatchdog.seconds(clock.now - started)
                 switch LaunchWatchdog.verdict(elapsed: elapsed, replied: self.launchReplied, runWentLive: live, command: command) {
                 case .timedOut(let message):
-                    if self.activeRunStore?.path == self.store?.path {
+                    if self.isViewingActiveRun {
                         self.errorMessage = message
                         self.status = "Could not launch"
                     }
@@ -516,10 +637,9 @@ final class PiRunner: ObservableObject {
     /// A run left "running" with no live Pi behind it (the app quit, a script ended) can only be
     /// resumed, never finished on its own. Called on attach. Runs launched by scripts are not this
     /// process's children, so this asks whether the Pi that owns the run is still alive.
-    func markOrphanedRuns() {
-        guard let store else { return }
+    private nonisolated static func markOrphanedRuns(in store: RunStore, activeRunId: String?) {
         let now = Date()
-        for run in store.runs() where run.isLive && (run.id != activeRunId || store.path != activeRunStore?.path) {
+        for run in store.runs() where run.isLive && run.id != activeRunId {
             let lastEvent = store.events(runId: run.id).last.flatMap { RunLiveness.parseISO($0.at) }
             if RunLiveness.isOrphaned(run: run, lastEventAt: lastEvent, now: now, pidAlive: RunLiveness.processAlive) {
                 store.markOrphaned(runId: run.id, message: "No live Pi process behind this run (found at launch). Resume to finish it.")
@@ -527,18 +647,21 @@ final class PiRunner: ObservableObject {
         }
     }
 
-    func stop() {
+    @discardableResult
+    func stop() -> Bool {
         if let activeRunId, process?.isRunning == true {
-            send(["type": "prompt", "message": "/orchestrator stop {\"runId\":\"\(activeRunId)\"}"])
-            // Pi is ended on the next line, before it can act on the stop command, so the
-            // app itself marks the run stopped and cancels its waiting gates. Otherwise a
-            // stopped run kept a pending gate card nobody could ever answer.
-            activeRunStore?.markStoppedByUser(runId: activeRunId)
+            // Native Stop owns both the journal transition and the process teardown.
+            // Keep Pi available for a retry if the run and its gates could not be saved.
+            guard activeRunStore?.markStoppedByUser(runId: activeRunId) == true else {
+                errorMessage = "Could not save the interruption. Retry Stop."
+                refresh()
+                return false
+            }
+            errorMessage = nil
         }
         finishActiveProcess()
-        activeRunId = nil
-        isRunning = false
         refresh()
+        return true
     }
 
     private func finishActiveProcess() {
@@ -560,10 +683,41 @@ final class PiRunner: ObservableObject {
 
     // MARK: Attorney decisions
 
-    func decide(checkpoint: CheckpointRecord, approved: Bool, comment: String) {
+    func decideGate(_ selection: JournalSelection, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
+        guard checkpoint.isGate, checkpoint.runId == selection.runId,
+              let journal = selectedJournal(for: selection) else { return false }
+        return saveDecision(in: journal, checkpoint: checkpoint, approved: approved, comment: comment)
+    }
+
+    struct JournalSelection {
+        fileprivate let runId: String
+        fileprivate let journal: RunStore
+    }
+
+    func journalSelection(for runId: String) -> JournalSelection? {
+        guard runId == selectedRunId, let store else { return nil }
+        return JournalSelection(runId: runId, journal: store)
+    }
+
+    private func selectedJournal(for selection: JournalSelection) -> RunStore? {
+        // An action belongs to the journal that rendered it, even if another
+        // project has the same run ID. Returning to a run in this journal is valid.
+        guard selection.runId == selectedRunId, store === selection.journal else { return nil }
+        return selection.journal
+    }
+
+    func decideFinalReview(_ selection: JournalSelection, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
+        guard checkpoint.kind == "final_review", checkpoint.runId == selection.runId,
+              let journal = selectedJournal(for: selection) else { return false }
+        return saveDecision(in: journal, checkpoint: checkpoint, approved: approved, comment: comment)
+    }
+
+    private func saveDecision(in journal: RunStore, checkpoint: CheckpointRecord, approved: Bool, comment: String) -> Bool {
         let decision = Self.decision(approved: approved, comment: comment)
-        store?.decide(checkpointId: checkpoint.id, status: decision.status, comment: decision.comment)
+        let saved = journal.decide(checkpointId: checkpoint.id, status: decision.status, comment: decision.comment)
+        if !saved { errorMessage = "Could not save the attorney decision. If the checkpoint is still pending, try again." }
         refresh()
+        return saved
     }
 
     /// What a decision stores. The comment is the attorney's note exactly as typed
@@ -575,9 +729,11 @@ final class PiRunner: ObservableObject {
     }
 
     /// The attorney ticked or unticked a checklist item; shown at once, saved in the store.
-    func setReviewed(runId: String, itemId: String, reviewed: Bool) {
-        if runId == selectedRunId { reviewChecks[itemId] = reviewed }
-        store?.setReviewCheck(runId: runId, itemId: itemId, checked: reviewed)
+    func setReviewed(_ selection: JournalSelection, itemId: String, reviewed: Bool) {
+        guard let journal = selectedJournal(for: selection) else { return }
+        if journal.setReviewCheck(runId: selection.runId, itemId: itemId, checked: reviewed) {
+            reviewChecks[itemId] = reviewed
+        }
         refresh()
     }
 
@@ -591,19 +747,27 @@ final class PiRunner: ObservableObject {
         refresh()
     }
 
-    func reopenReview(runId: String) {
-        store?.reopenFinalReview(runId: runId)
+    func reopenReview(_ selection: JournalSelection) {
+        guard let journal = selectedJournal(for: selection) else { return }
+        journal.reopenFinalReview(runId: selection.runId)
         refresh()
     }
 
     func deleteRun(_ run: RunRecord) {
-        if run.id == activeRunId && store?.path == activeRunStore?.path { stop() }
+        guard let store else { return }
+        if run.id == activeRunId, store.path == activeRunStore?.path, !stop() { return }
         // Collect the session files before the journal that names them is deleted.
-        let files = store?.sessionFiles(runId: run.id) ?? []
-        if store?.deleteRun(id: run.id) == true { SessionFiles.remove(files) }
+        let files = store.sessionFiles(runId: run.id)
+        defer { refresh() }
+        guard store.deleteRun(id: run.id) else {
+            failedRunDeletions.insert(run.id)
+            return
+        }
+        failedRunDeletions.remove(run.id)
+        if followUpRunId == run.id { tearDownFollowUp() }
+        SessionFiles.remove(files)
         followUpResults[run.id] = nil
         if selectedRunId == run.id { selectedRunId = nil }
-        refresh()
     }
 
     // MARK: RPC plumbing
@@ -628,9 +792,12 @@ final class PiRunner: ObservableObject {
         }
     }
 
-    private static func orchestratorReply(_ line: Data) -> [String: Any]? {
-        guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
-        return orchestratorReply(event)
+    /// Pi can reject a prompt during preflight, before the extension produces a reply.
+    /// A successful prompt response only acknowledges dispatch.
+    private static func promptRejection(_ event: [String: Any], id: String) -> String? {
+        guard event["type"] as? String == "response", event["command"] as? String == "prompt",
+              event["id"] as? String == id, event["success"] as? Bool == false else { return nil }
+        return event["error"] as? String ?? "Pi rejected the request."
     }
 
     private static func orchestratorReply(_ event: [String: Any]) -> [String: Any]? {
@@ -644,8 +811,18 @@ final class PiRunner: ObservableObject {
     private func handle(line: Data) {
         guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let type = event["type"] as? String else { return }
-        let attachedToLaunch = activeRunStore?.path == store?.path
+        // The process still owns its lifecycle when the attorney opens another matter.
+        // Only the selected run's transport may publish status and alerts into its view.
+        let showFeedback = isViewingActiveRun
         switch type {
+        case "response":
+            guard !launchReplied, let activeRunId, let error = Self.promptRejection(event, id: activeRunId) else { return }
+            if showFeedback {
+                errorMessage = error
+                status = "Could not launch"
+            }
+            finishActiveProcess()
+            refresh()
         case "message_start":
             guard let reply = Self.orchestratorReply(event) else { return }
             if ["start", "resume"].contains(reply["op"] as? String ?? "") {
@@ -654,24 +831,24 @@ final class PiRunner: ObservableObject {
                 launchWatchdog = nil
             }
             if reply["ok"] as? Bool == true {
-                if attachedToLaunch {
+                if showFeedback {
                     status = reply["op"] as? String == "resume" ? "Workflow resumed" : "Workflow running"
                     if let warnings = reply["warnings"] as? [String], !warnings.isEmpty {
                         errorMessage = "Pi warnings: " + warnings.joined(separator: " · ")
                     }
                 }
             } else {
-                if attachedToLaunch {
+                if showFeedback {
                     errorMessage = reply["error"] as? String ?? "The workflow could not be started."
                     status = "Failed"
                 }
                 finishActiveProcess()
             }
             refresh()
-        case "extension_error" where attachedToLaunch:
+        case "extension_error" where showFeedback:
             let detail = (event["error"] as? String) ?? (event["message"] as? String)
             errorMessage = detail.map { "Pi extension error: \($0)" } ?? "Pi extension error."
-        case "extension_ui_request" where attachedToLaunch:
+        case "extension_ui_request" where showFeedback:
             if event["method"] as? String == "notify",
                event["notifyType"] as? String == "error",
                let message = event["message"] as? String {

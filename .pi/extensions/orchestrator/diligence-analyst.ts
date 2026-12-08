@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { pinnedSourceRoots, readPinnedSources, type Source } from "./follow-up-sources.ts";
 import type { RunStore } from "./store.ts";
+import { CORRUPT_FINDINGS, parseStoredJson } from "./stored-json.ts";
 import {
   allowsShortQuoteIds, bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, deliveredWholeWords, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
   PIN_ERROR, projectDiligenceReferenceChoices, rememberDelivery, resolvePinnedSourcePath, resultProblem, selectExactText, shortQuoteId, validReadRange,
@@ -23,6 +24,7 @@ const STAGE_HEADER = "Diligence boundary:";
 
 type Stage = "inventory" | "inventory v2" | "analyst" | "review" | "synthesis" | "draft-report" | "report" | "invalid";
 const HEADER_ERROR = "Invalid diligence stage header. Restart with the saved workflow.";
+const CORRUPT_INVENTORY = "The saved diligence inventory is unreadable. Restart the review from the inventory step.";
 const ANALYST_KEYS = ["source", "status", "parties", "findings", "missingMaterials", "unsupported"] as const;
 
 /** Extract a complete AnalystResult JSON object printed in assistant prose (e.g., a ```json block) so native tool validation still runs. */
@@ -64,7 +66,7 @@ function runContext(ctx: ExtensionContext, db: RunStore) {
     }
   }
   function inventory() {
-    const value = JSON.parse(db.latestStepOutput(id, "inventory") ?? "null");
+    const value = parseStoredJson(db.latestStepOutput(id, "inventory") ?? "null", CORRUPT_INVENTORY);
     return bindInventory(value, ctx.cwd, db.projectDir, sources(), pinnedInventory);
   }
   return {
@@ -75,7 +77,7 @@ function runContext(ctx: ExtensionContext, db: RunStore) {
     flowJson: run.flow_json,
     sources,
     inventory,
-    handoff: () => completeHandoff(inventory(), JSON.parse(db.latestStepOutput(id, "analyse", "findings") ?? "null")),
+    handoff: () => completeHandoff(inventory(), parseStoredJson(db.latestStepOutput(id, "analyse", "findings") ?? "null", CORRUPT_FINDINGS)),
   };
 }
 
@@ -292,7 +294,7 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
         if (source.state !== "searched") throw new Error("No verified readable source is available.");
         const resolved = resolvePinnedSourcePath(event.input.path, ctx.cwd, project, [source], roots);
         if (resolved !== file) {
-          throw new Error(`Read only the requested pinned source "${source.document}" (${file}).`);
+          throw new Error(`Read only the requested pinned source ${JSON.stringify(source.document)}.`);
         }
         if (!validReadRange(event.input)) throw new Error("Use a positive integer offset and limit when paging.");
         event.input.path = file;

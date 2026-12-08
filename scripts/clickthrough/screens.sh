@@ -1,10 +1,18 @@
 #!/bin/bash
 # screens.sh — walks every screen and asserts its controls are really on screen.
+# Keep only safe PATH folders before any outside program runs (see
+# scripts/safe-path.sh; safe-path.sh here links to it, and `cp` copies it into
+# the pidrv folder with the rest). The script's folder comes from $0, not `dirname`.
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
+script_dir=${script_dir:-/}
+. "$script_dir/safe-path.sh" || exit 1
+# Owner-only harness folder (umask 077, mode 700, ours, no symlink); see pidrv-dir.sh.
+. "$script_dir/pidrv-dir.sh" || exit 1
 set -u
 # The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
-REPO="${PI_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+REPO="${PI_REPO:-$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 DB=$REPO/data/orchestrator.sqlite
-D=/tmp/pidrv/d
+D="$PIDRV_DIR/d"
 say(){ echo "[$(date +%H:%M:%S)] $*"; }
 chk(){ # chk <label> <identifier>
   local v; v=$($D exists "$2")

@@ -1,2 +1,11 @@
 #!/bin/bash
-exec /tmp/pidrv/r /tmp/pidrv/axdrv "$@"
+# Keep only safe PATH folders before any outside program runs (see
+# scripts/safe-path.sh; safe-path.sh here links to it, and `cp` copies it into
+# the pidrv folder with the rest). The script's folder comes from $0, not `dirname`.
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
+script_dir=${script_dir:-/}
+. "$script_dir/safe-path.sh" || exit 1
+# Owner-only harness folder (umask 077, mode 700, ours, no symlink); see pidrv-dir.sh.
+. "$script_dir/pidrv-dir.sh" || exit 1
+pidrv_file_ok "$PIDRV_DIR/r" || exit 1
+exec "$PIDRV_DIR/r" "$PIDRV_DIR/axdrv" "$@"

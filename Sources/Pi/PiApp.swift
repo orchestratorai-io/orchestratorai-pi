@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import SwiftUI
 import Textual
@@ -19,27 +20,472 @@ struct AttorneyReviewItem: Identifiable, Hashable {
 }
 
 /// What the launch card's source box shows for the chosen file or folder.
-enum SourcePreview: Equatable {
+enum SourcePreview: Equatable, Sendable {
     case text(String)
-    /// A folder's visible entries, sorted, subfolders ending in "/"; `more` counts those not listed.
-    case folder(entries: [String], more: Int)
+    /// The first `maxPreviewBytes` of a longer UTF-8 file, cut on a scalar boundary.
+    case truncatedText(String)
+    /// A folder's visible entries, sorted, subfolders ending in "/"; `more` counts
+    /// those read but not listed. `truncated` means the listing stopped after
+    /// `maxPreviewDirectoryEntries` visible entries, or after
+    /// `maxPreviewDirectoryRecords` records of any kind, and the folder holds more.
+    case folder(entries: [String], more: Int, truncated: Bool = false)
+    case unreadableFolder
     case unreadable
 
-    static func load(_ url: URL, maxEntries: Int = 200) -> SourcePreview {
-        var isDirectory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            let urls = (try? FileManager.default.contentsOfDirectory(
-                at: url, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
-            )) ?? []
-            let names = urls.map { entry in
-                let folder = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
-                return entry.lastPathComponent + (folder ? "/" : "")
-            }
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            return .folder(entries: Array(names.prefix(maxEntries)), more: max(0, names.count - maxEntries))
+    static func savedURL(for run: RunRecord, launch: WorkflowLaunchSpec?, project: URL) -> URL? {
+        guard launch?.inputKind != LaunchInputKind.none else { return nil }
+        if let source = run.sourceDocument, source.hasPrefix("/") {
+            return workspaceURL(for: source, project: project)
         }
-        if let text = try? String(contentsOf: url, encoding: .utf8) { return .text(text) }
-        return .unreadable
+        // The declared input parameter takes precedence over a relative journal
+        // label. Treat a relative sourceDocument as a path only for file/folder workflows.
+        guard let launch else { return nil }
+        let source = run.params[launch.fileParam].flatMap { $0.isEmpty ? nil : $0 } ?? run.sourceDocument
+        guard let source else { return nil }
+        return workspaceURL(for: source, project: project)
+    }
+
+    private static func workspaceURL(for source: String, project: URL) -> URL? {
+        guard !source.isEmpty, !source.utf8.contains(0),
+              let root = canonicalPath(project.path) else { return nil }
+        let prefix = root == "/" ? root : root + "/"
+        let path = source.hasPrefix("/") ? source : prefix + source
+        guard let resolved = canonicalPath(path),
+              resolved.utf8.elementsEqual(root.utf8) || resolved.utf8.starts(with: prefix.utf8) else { return nil }
+        return URL(fileURLWithPath: resolved, isDirectory: false)
+    }
+
+    private static func canonicalPath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(validatingCString: resolved)
+    }
+
+    /// The most bytes of a file the preview reads. Larger files show only this
+    /// prefix, so a huge workspace document cannot balloon memory or stall the card.
+    static let maxPreviewBytes = 256 * 1024
+
+    /// The most visible folder entries the preview reads. Listing stops once one
+    /// more is seen, so a huge folder cannot stall the card or balloon memory.
+    static let maxPreviewDirectoryEntries = 500
+
+    /// The most folder records, hidden or visible (never "." or ".."), the
+    /// preview scans. Listing stops once one more is seen, so a folder stuffed
+    /// with dotfiles or hidden-flagged files cannot be scanned without bound.
+    static let maxPreviewDirectoryRecords = 5_000
+
+    /// `afterContainmentCheck` runs between the workspace containment check and
+    /// the read; tests use it to swap paths underneath the preview.
+    static func load(
+        _ url: URL,
+        inWorkspace project: URL? = nil,
+        maxEntries: Int = 200,
+        maxScannedEntries: Int = maxPreviewDirectoryEntries,
+        maxScannedRecords: Int = maxPreviewDirectoryRecords,
+        maxBytes: Int = maxPreviewBytes,
+        afterContainmentCheck: (@Sendable () -> Void)? = nil
+    ) async -> SourcePreview {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let project else {
+                    continuation.resume(returning: read(
+                        url, maxEntries: maxEntries, maxScannedEntries: maxScannedEntries,
+                        maxScannedRecords: maxScannedRecords, maxBytes: maxBytes
+                    ))
+                    return
+                }
+                guard let root = canonicalPath(project.path),
+                      let contained = workspaceURL(for: url.path, project: project) else {
+                    continuation.resume(returning: .unreadable)
+                    return
+                }
+                afterContainmentCheck?()
+                continuation.resume(returning: readContained(
+                    contained.path, root: root, maxEntries: maxEntries,
+                    maxScannedEntries: maxScannedEntries, maxScannedRecords: maxScannedRecords,
+                    maxBytes: maxBytes
+                ))
+            }
+        }
+    }
+
+    /// Reads a workspace source through descriptors opened component by
+    /// component from the canonical workspace root, refusing every symlink, so a
+    /// path swapped after the containment check fails closed instead of being
+    /// followed outside the workspace.
+    private static func readContained(
+        _ path: String, root: String, maxEntries: Int, maxScannedEntries: Int,
+        maxScannedRecords: Int, maxBytes: Int
+    ) -> SourcePreview {
+        let prefix = root == "/" ? root : root + "/"
+        let relative: Substring
+        if path.utf8.elementsEqual(root.utf8) {
+            relative = ""
+        } else if path.utf8.starts(with: prefix.utf8) {
+            relative = path.dropFirst(prefix.count)
+        } else {
+            return .unreadable
+        }
+        let components = relative.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !components.contains(where: { $0 == "." || $0 == ".." }) else { return .unreadable }
+
+        let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var current = openRetrying(root, directoryFlags)
+        guard current >= 0 else { return .unreadable }
+        for name in components.dropLast() {
+            let next = openatRetrying(current, name, directoryFlags)
+            close(current)
+            guard next >= 0 else { return .unreadable }
+            current = next
+        }
+        if let last = components.last {
+            let next = openatRetrying(current, last, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard next >= 0 else {
+                // A real (non-symlink) folder that cannot be opened is a listing failure.
+                var info = stat()
+                let isFolder = fstatat(current, last, &info, AT_SYMLINK_NOFOLLOW) == 0
+                    && (info.st_mode & S_IFMT) == S_IFDIR
+                close(current)
+                return isFolder ? .unreadableFolder : .unreadable
+            }
+            close(current)
+            current = next
+        }
+
+        var info = stat()
+        guard fstat(current, &info) == 0 else {
+            close(current)
+            return .unreadable
+        }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR:
+            return listDirectory(
+                descriptor: current, maxEntries: maxEntries,
+                maxScannedEntries: maxScannedEntries, maxScannedRecords: maxScannedRecords
+            )
+        case S_IFREG:
+            defer { close(current) }
+            return textPreview(descriptor: current, maxBytes: maxBytes)
+        default:
+            close(current)
+            return .unreadable
+        }
+    }
+
+    /// Lists an already-opened folder; takes ownership of `descriptor`. Reading
+    /// stops after `maxScannedEntries + 1` visible entries or
+    /// `maxScannedRecords + 1` records of any kind ("." and ".." excluded), and
+    /// reports truncation; a read error or an undecodable entry name fails
+    /// closed rather than showing a partial listing as complete.
+    private static func listDirectory(
+        descriptor: Int32, maxEntries: Int, maxScannedEntries: Int, maxScannedRecords: Int
+    ) -> SourcePreview {
+        guard let stream = fdopendir(descriptor) else {
+            close(descriptor)
+            return .unreadableFolder
+        }
+        defer { closedir(stream) }
+        let folder = dirfd(stream)
+        let scanLimit = max(0, maxScannedEntries)
+        let recordLimit = max(0, maxScannedRecords)
+        var records = 0
+        var names: [String] = []
+        var truncated = false
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { return .unreadableFolder }
+                break
+            }
+            // Decoded within the record's own bytes; a name that is not strict
+            // UTF-8 fails the listing closed rather than being shown garbled or dropped.
+            let name: String
+            switch DirectoryEntryName(record: UnsafeRawPointer(entry)) {
+            case .name(let decoded): name = decoded
+            case .dotEntry: continue
+            case .invalidName, .malformedRecord: return .unreadableFolder
+            }
+            // Every other record counts, hidden or not, before any stat.
+            guard records < recordLimit else {
+                truncated = true
+                break
+            }
+            records += 1
+            guard !name.hasPrefix(".") else { continue }
+            var info = stat()
+            guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            guard info.st_flags & UInt32(UF_HIDDEN) == 0 else { continue }
+            guard names.count < scanLimit else {
+                truncated = true
+                break
+            }
+            names.append(name + ((info.st_mode & S_IFMT) == S_IFDIR ? "/" : ""))
+        }
+        names.sort { $0.localizedStandardCompare($1) == .orderedAscending }
+        let shown = max(0, maxEntries)
+        return .folder(
+            entries: Array(names.prefix(shown)), more: max(0, names.count - shown), truncated: truncated
+        )
+    }
+
+    /// Reads a source picked outside any workspace: a folder is listed through
+    /// the same bounded descriptor listing, a regular file through the bounded prefix.
+    private static func read(
+        _ url: URL, maxEntries: Int, maxScannedEntries: Int, maxScannedRecords: Int, maxBytes: Int
+    ) -> SourcePreview {
+        let descriptor = openRetrying(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            var info = stat()
+            let isFolder = stat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+            return isFolder ? .unreadableFolder : .unreadable
+        }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else {
+            close(descriptor)
+            return .unreadable
+        }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR:
+            return listDirectory(
+                descriptor: descriptor, maxEntries: maxEntries,
+                maxScannedEntries: maxScannedEntries, maxScannedRecords: maxScannedRecords
+            )
+        case S_IFREG:
+            defer { close(descriptor) }
+            return textPreview(descriptor: descriptor, maxBytes: maxBytes)
+        default:
+            close(descriptor)
+            return .unreadable
+        }
+    }
+
+    /// Reads at most `maxBytes` of a regular file (one more to tell whether it
+    /// was cut) and decodes it as UTF-8. Does not close `descriptor`.
+    private static func textPreview(descriptor: Int32, maxBytes: Int) -> SourcePreview {
+        guard let (data, truncated) = readPrefix(descriptor: descriptor, maxBytes: maxBytes) else {
+            return .unreadable
+        }
+        return decodePreview(data, truncated: truncated)
+    }
+
+    /// Reads up to `maxBytes + 1` bytes, retrying reads interrupted by a signal.
+    /// Returns the first `maxBytes` and whether the file had more, or nil on error.
+    static func readPrefix(descriptor: Int32, maxBytes: Int) -> (Data, truncated: Bool)? {
+        let limit = max(0, maxBytes)
+        var buffer = [UInt8](repeating: 0, count: limit + 1)
+        var count = 0
+        while count < buffer.count {
+            let got = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(descriptor, raw.baseAddress! + count, raw.count - count)
+            }
+            if got < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if got == 0 { break }
+            count += got
+        }
+        let truncated = count > limit
+        return (Data(buffer[0..<min(count, limit)]), truncated)
+    }
+
+    /// Decodes a previewed prefix. When the file was cut at the byte cap, a
+    /// multi-byte UTF-8 scalar split by the cut is dropped rather than making
+    /// valid text look unreadable. A NUL byte anywhere in the prefix marks the
+    /// file as binary (or UTF-16), so it is unreadable even if it is valid UTF-8.
+    static func decodePreview(_ data: Data, truncated: Bool) -> SourcePreview {
+        guard !data.contains(0) else { return .unreadable }
+        var bytes = data
+        if truncated {
+            bytes.removeLast(incompleteUTF8SuffixLength(bytes))
+        }
+        guard let text = String(data: bytes, encoding: .utf8) else { return .unreadable }
+        return truncated ? .truncatedText(text) : .text(text)
+    }
+
+    /// How many trailing bytes (1...3) are a strict incomplete prefix of a
+    /// well-formed RFC 3629 UTF-8 scalar whose remaining bytes were cut off,
+    /// or 0. Illegal leads (C0, C1, F5...FF), lone continuation bytes, and
+    /// illegal second or third bytes are never trimmed, so decoding fails closed.
+    private static func incompleteUTF8SuffixLength(_ data: Data) -> Int {
+        let bytes = Array(data.suffix(3))
+        for count in 1...3 where count <= bytes.count {
+            if isIncompleteUTF8Prefix(Array(bytes.suffix(count))) { return count }
+        }
+        return 0
+    }
+
+    private static func isIncompleteUTF8Prefix(_ tail: [UInt8]) -> Bool {
+        let continuation: ClosedRange<UInt8> = 0x80...0xBF
+        // The legal range for the second byte, and the scalar's total length.
+        let second: ClosedRange<UInt8>
+        let length: Int
+        switch tail[0] {
+        case 0xC2...0xDF: second = continuation; length = 2
+        case 0xE0: second = 0xA0...0xBF; length = 3
+        case 0xE1...0xEC, 0xEE...0xEF: second = continuation; length = 3
+        case 0xED: second = 0x80...0x9F; length = 3
+        case 0xF0: second = 0x90...0xBF; length = 4
+        case 0xF1...0xF3: second = continuation; length = 4
+        case 0xF4: second = 0x80...0x8F; length = 4
+        default: return false
+        }
+        guard tail.count < length else { return false }
+        if tail.count >= 2, !second.contains(tail[1]) { return false }
+        if tail.count >= 3, !continuation.contains(tail[2]) { return false }
+        return true
+    }
+
+    private static func openRetrying(_ path: String, _ flags: Int32) -> Int32 {
+        while true {
+            let descriptor = open(path, flags)
+            if descriptor >= 0 || errno != EINTR { return descriptor }
+        }
+    }
+
+    private static func openatRetrying(_ directory: Int32, _ name: String, _ flags: Int32) -> Int32 {
+        while true {
+            let descriptor = openat(directory, name, flags)
+            if descriptor >= 0 || errno != EINTR { return descriptor }
+        }
+    }
+}
+
+private struct SourceSelection: Hashable {
+    let url: URL
+    var workspace: URL? = nil
+}
+
+private struct SourcePreviewContent: View {
+    let source: SourceSelection
+    @State private var preview: SourcePreview?
+
+    var body: some View {
+        Group {
+            switch preview {
+            case .text(let source):
+                ScrollView {
+                    Text(source)
+                        .font(.system(.body, design: .serif))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+                .frame(minHeight: 120, maxHeight: 300)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            case .truncatedText(let source):
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(source)
+                            .font(.system(.body, design: .serif))
+                            .textSelection(.enabled)
+                        Text("Preview shows the first \(SourcePreview.maxPreviewBytes / 1024) KB of this file.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                }
+                .frame(minHeight: 120, maxHeight: 300)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            case .folder(let entries, let more, let truncated):
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        if entries.isEmpty {
+                            Text("This folder is empty.")
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(entries, id: \.self) { name in
+                            Label(name, systemImage: name.hasSuffix("/") ? "folder" : "doc")
+                        }
+                        if more > 0 {
+                            Text("… and \(more)\(truncated ? "+" : "") more")
+                                .foregroundStyle(.secondary)
+                        }
+                        if truncated {
+                            Text("Showing the first \(entries.count + more) items read; this folder contains more.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.callout)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                }
+                .frame(minHeight: 120, maxHeight: 300)
+                .background(Color(nsColor: .textBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            case .unreadableFolder:
+                Text("This folder could not be listed. Check that it is accessible, then reopen the preview.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case .unreadable:
+                Text("This file could not be previewed as UTF-8 text (binary/PDF previews are not shown). The workflow can still use the path if the runtime supports it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case nil:
+                ProgressView("Loading preview…")
+            }
+        }
+        .task {
+            let result = await SourcePreview.load(source.url, inWorkspace: source.workspace)
+            guard !Task.isCancelled else { return }
+            preview = result
+        }
+    }
+}
+
+private struct ReportExportControl: View {
+    struct Scope: Hashable {
+        let project: URL
+        let runID: String
+        let revision: Int?
+    }
+
+    let request: ReportExport.Request
+    @State private var session = ReportExport.Session()
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            Button {
+                Task { await session.save(request, chooseDestination: chooseDestination) }
+            } label: {
+                Label("Save Markdown", systemImage: "square.and.arrow.down")
+            }
+            .disabled(request.markdown.isEmpty)
+            .accessibilityIdentifier("report.save")
+
+            if let problem = session.problem {
+                Text(problem.rawValue)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 260, alignment: .trailing)
+                HStack {
+                    Button("Choose Destination…") {
+                        Task { await session.retry(chooseDestination: chooseDestination) }
+                    }
+                    .accessibilityIdentifier("report.retry")
+                    Button("Dismiss") { session.dismiss() }
+                }
+            }
+        }
+        .buttonStyle(.borderless)
+        .disabled(session.isBusy)
+    }
+
+    private func chooseDestination(filename: String) async -> URL? {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = filename
+        return await withCheckedContinuation { continuation in
+            panel.begin { response in
+                continuation.resume(returning: response == .OK ? panel.url : nil)
+            }
+        }
     }
 }
 
@@ -61,12 +507,13 @@ struct ContentView: View {
     nonisolated static let defaultModel = "qwen3.6:35b-mlx"
 
     @StateObject private var runner = PiRunner()
-    @State private var selectedFile: URL?
+    @State private var sourceSelection: SourceSelection?
     @State private var showingImporter = false
     @State private var paramValues: [String: String] = [:]
     @State private var model = ContentView.defaultModel
     @State private var selectedWorkflow = "contract-review"
     @State private var showingActivity = false
+    @State private var showingSourcePreview = false
     @State private var reviewDecisionComment = ""
     @State private var gateDecisionComment = ""
     @State private var followUpDrafts: [String: PartnerFollowUpDraft] = [:]
@@ -81,9 +528,18 @@ struct ContentView: View {
     @State private var projectTrusted = false
     @State private var workflows: [WorkflowDefinition] = []
     @State private var customizationDraft: WorkflowCustomization.Draft?
+    @State private var customizationRequest: CustomizationRequest?
     @State private var copyPendingRemoval: WorkflowCustomization.RemovalTicket?
 
+    private struct CustomizationRequest: Equatable {
+        let id = UUID()
+        let workflowID: String?
+        let project: URL
+    }
+
     private var customizer: WorkflowCustomization { WorkflowCustomization(projectDirectory: projectDirectory) }
+
+    private var selectedFile: URL? { sourceSelection?.url }
 
     private var activeWorkflow: WorkflowDefinition? {
         DetailSelection.activeWorkflow(selected: selectedWorkflow, openRun: runner.selectedRun, in: workflows)
@@ -126,7 +582,7 @@ struct ContentView: View {
                 }
             )
         } detail: {
-            if sidebarSelection == .inbox, runner.selectedRun == nil {
+            if sidebarSelection == .inbox, runner.selectedRun == nil, !runner.storeUnavailable, !runner.isOpeningStore {
                 inboxPlaceholder
             } else {
                 VStack(alignment: .leading, spacing: 0) {
@@ -135,7 +591,11 @@ struct ContentView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 22) {
                             if !projectTrusted { trustCard }
-                            if runner.storeUnavailable { storeCard }
+                            if runner.storeUnavailable {
+                                storeCard
+                            } else if runner.isOpeningStore {
+                                ProgressView("Opening run journal…")
+                            }
                             taskCard
                             if activeWorkflow?.isReady == true || displayedRun != nil {
                                 contextCard
@@ -159,27 +619,47 @@ struct ContentView: View {
         .sheet(item: $customizationDraft) { draft in
             WorkflowCustomizerView(customizer: customizer, onSave: openSavedWorkflow, draft: draft)
         }
+        .task(id: customizationRequest) { [request = customizationRequest] in
+            guard !Task.isCancelled, let request, request.project == projectDirectory else { return }
+            let customizer = WorkflowCustomization(projectDirectory: request.project)
+            do {
+                let draft = try await customizer.prepareDraft(editing: request.workflowID)
+                guard !Task.isCancelled, customizationRequest == request, projectDirectory == request.project else { return }
+                customizationDraft = draft
+            } catch {
+                guard !Task.isCancelled, customizationRequest == request, projectDirectory == request.project else { return }
+                runner.errorMessage = error.localizedDescription
+            }
+            customizationRequest = nil
+        }
         .onAppear {
             reloadProject()
-            runner.attach(projectDirectory: projectDirectory)
-            if let run = runner.selectedRun {
-                selectedWorkflow = run.workflow
-                // attach() opened the newest run; fill its model as openRun does, or Resume on it
-                // would quietly switch to the default model.
-                model = ResumeModel.boxValue(opening: run, current: model)
-            } else if let firstReady = workflows.first(where: \.isReady) {
+            if let firstReady = workflows.first(where: \.isReady) {
                 selectedWorkflow = firstReady.id
             }
-            // A run whose workflow has no catalog row (an `inline` TUI run) opens under Inbox.
             sidebarSelection = workflows.contains(where: { $0.id == selectedWorkflow }) ? .workflow(selectedWorkflow) : .inbox
             resetParams()
         }
         .onChange(of: displayedRun?.id) { _, _ in selectedReportVersion = nil }
         .onChange(of: displayedFollowUpStage) { _, _ in selectedReportVersion = nil }
-        .onChange(of: projectDirectory) { _, _ in
+        .onChange(of: projectDirectory, initial: true) { _, project in
+            if let request = customizationRequest, request.project != project {
+                customizationRequest = nil
+            }
             followUpDrafts = [:]
             selectedReportVersion = nil
-            runner.attach(projectDirectory: projectDirectory)
+            showingDeleteConfirmation = false
+            runPendingDeletion = nil
+            showingClearApprovedConfirmation = false
+            runsPendingClear = []
+            Task {
+                guard project == projectDirectory,
+                      await runner.attach(projectDirectory: project),
+                      project == projectDirectory, let run = runner.selectedRun else { return }
+                openRun(run)
+                // An inline TUI run has no catalog row and opens under Inbox.
+                sidebarSelection = workflows.contains(where: { $0.id == run.workflow }) ? .workflow(run.workflow) : .inbox
+            }
         }
         .onChange(of: displayedFollowUpResult?.version) { _, version in
             if version != nil { selectedReportVersion = nil }
@@ -197,7 +677,7 @@ struct ContentView: View {
             guard !DetailSelection.isOpening(runner.selectedRun, workflow: selectedWorkflow) else { return }
             reviewDecisionComment = ""
             gateDecisionComment = ""
-            selectedFile = nil
+            sourceSelection = nil
             runner.select(runId: nil)
             resetParams()
         }
@@ -207,7 +687,7 @@ struct ContentView: View {
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result {
-                selectedFile = urls.first
+                sourceSelection = urls.first.map { SourceSelection(url: $0) }
             }
         }
         .alert("OrchestratorAI - Pi", isPresented: Binding(
@@ -249,6 +729,10 @@ struct ContentView: View {
 
     private func reloadProject() {
         projectDirectory = PiEnvironment.findProjectDirectory()
+        refreshProjectContents()
+    }
+
+    private func refreshProjectContents() {
         let seenGroups = Set(workflows.map(\.groupId))
         workflows = LegalWorkflowCatalog.workflows(projectDirectory: projectDirectory)
         // A group only a user's own workflow names starts expanded, like Legal's five.
@@ -257,11 +741,7 @@ struct ContentView: View {
     }
 
     private func openCustomizer(for workflow: WorkflowDefinition? = nil) {
-        do {
-            customizationDraft = try workflow.map { try customizer.edit(id: $0.id) } ?? customizer.newDraft()
-        } catch {
-            runner.errorMessage = error.localizedDescription
-        }
+        customizationRequest = CustomizationRequest(workflowID: workflow?.id, project: projectDirectory)
     }
 
     /// Pins the file the confirmation names, so only that file can be removed.
@@ -300,7 +780,8 @@ struct ContentView: View {
     }
 
     private func openSavedWorkflow(_ version: WorkflowCustomization.Version) {
-        reloadProject()
+        // Select the saved version in the workspace where the sheet wrote it.
+        refreshProjectContents()
         expandedGroups.insert(WorkflowCustomization.group)
         sidebarSelection = .workflow(version.id)
         selectedWorkflow = version.id
@@ -336,7 +817,7 @@ struct ContentView: View {
     private func startNewRun() {
         reviewDecisionComment = ""
         gateDecisionComment = ""
-        selectedFile = nil
+        sourceSelection = nil
         runner.select(runId: nil)
         resetParams()
     }
@@ -346,11 +827,9 @@ struct ContentView: View {
         gateDecisionComment = ""
         selectedWorkflow = run.workflow
         runner.select(runId: run.id)
-        if let source = run.sourceDocument, source.hasPrefix("/") {
-            selectedFile = URL(fileURLWithPath: source)
-        } else {
-            selectedFile = nil
-        }
+        let launch = workflows.first(where: { $0.id == run.workflow })?.launch
+        sourceSelection = SourcePreview.savedURL(for: run, launch: launch, project: projectDirectory)
+            .map { SourceSelection(url: $0, workspace: projectDirectory) }
         // The run's saved params over the defaults of its own workflow (not the one shown before).
         resetParams()
         // Show the run's own model, so Resume runs on it unless the attorney types another.
@@ -418,10 +897,24 @@ struct ContentView: View {
 
     private var storeCard: some View {
         GroupBox {
-            Label("Could not open data/orchestrator.sqlite in \(projectDirectory.path)", systemImage: "externaldrive.badge.xmark")
-                .font(.callout)
-                .foregroundStyle(.red)
-                .padding(8)
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Could not open data/orchestrator.sqlite in \(projectDirectory.path)", systemImage: "externaldrive.badge.xmark")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                Button("Retry") {
+                    let project = projectDirectory
+                    Task {
+                        guard project == projectDirectory,
+                              await runner.retryOpeningStore(),
+                              project == projectDirectory, let run = runner.selectedRun else { return }
+                        openRun(run)
+                    }
+                }
+                .disabled(runner.isOpeningStore)
+                .accessibilityIdentifier("journal.retry")
+                if runner.isOpeningStore { ProgressView("Opening run journal…") }
+            }
+            .padding(8)
         }
     }
 
@@ -481,7 +974,7 @@ struct ContentView: View {
                     } else if let launch = workflow.launch {
                         launchControls(workflow: workflow, launch: launch)
                     } else {
-                        notInstalled(workflow: workflow)
+                        unavailableWorkflow(workflow: workflow)
                     }
                 } else if let run = displayedRun {
                     Label("Workflow \u{201C}\(run.workflow)\u{201D}", systemImage: "doc.text")
@@ -546,7 +1039,7 @@ struct ContentView: View {
                 Label(runner.isRunning ? "Working…" : "Start local workflow", systemImage: "play.fill")
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!workflow.isReady || !canStart(launch) || runner.isRunning || !projectTrusted)
+            .disabled(!workflow.isReady || !canStart(launch) || runner.isRunning || runner.isOpeningStore || !projectTrusted)
             .accessibilityIdentifier("launch.start")
 
             if runner.isRunning {
@@ -593,13 +1086,15 @@ struct ContentView: View {
                 // Samples come from the workflow's own launch block — not a per-workflow screen.
                 ForEach(launch.samples) { sample in
                     let url = projectDirectory.appendingPathComponent(sample.relativePath)
-                    let exists = FileManager.default.fileExists(atPath: url.path)
+                    // Pinned below the project: a link, pipe or device at the sample is not offered.
+                    let exists = LaunchSampleProbe.kind(of: sample.relativePath, in: projectDirectory) != nil
                     Button {
-                        guard exists else {
+                        // Checked again on click, since the folder may have changed since it was drawn.
+                        guard LaunchSampleProbe.kind(of: sample.relativePath, in: projectDirectory) != nil else {
                             runner.errorMessage = "Demo sample missing: \(sample.relativePath)"
                             return
                         }
-                        selectedFile = url
+                        sourceSelection = SourceSelection(url: url)
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: selectedFile?.path == url.path ? "checkmark.circle.fill" : "doc.text")
@@ -652,13 +1147,21 @@ struct ContentView: View {
         .accessibilityIdentifier("customizer.unverified")
     }
 
-    private func notInstalled(workflow: WorkflowDefinition) -> some View {
+    private func unavailableWorkflow(workflow: WorkflowDefinition) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Not installed yet", systemImage: "hourglass")
-                .font(.subheadline.weight(.semibold))
-            Text("No `.pi/workflows/\(workflow.id).yaml` in this project. Add the workflow YAML with an `orchestrator-launch` block in its `doc:` and it appears here with its own launch UI — no app change needed.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+            if workflow.status == .launchBlocked {
+                Label("Workflow could not be loaded", systemImage: "exclamationmark.circle")
+                    .font(.subheadline.weight(.semibold))
+                Text("Check `.pi/workflows/\(workflow.id).yaml` or restore a complete copy, then reopen Pi.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                Label("Not installed yet", systemImage: "hourglass")
+                    .font(.subheadline.weight(.semibold))
+                Text("No `.pi/workflows/\(workflow.id).yaml` in this project. Add the workflow YAML with an `orchestrator-launch` block in its `doc:` and it appears here with its own launch UI — no app change needed.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             Button {
                 // Intentionally disabled — do not fake a run.
             } label: {
@@ -791,7 +1294,8 @@ struct ContentView: View {
 
     private var gateCard: some View {
         Group {
-            if let run = displayedRun, case .awaitingGate(let gate) = runner.reviewState(for: run) {
+            if let run = displayedRun, case .awaitingGate(let gate) = runner.reviewState(for: run),
+               let selection = runner.journalSelection(for: run.id) {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack {
@@ -829,14 +1333,16 @@ struct ContentView: View {
 
                         HStack {
                             Button("Approve and continue") {
-                                runner.decide(checkpoint: gate, approved: true, comment: gateDecisionComment)
-                                gateDecisionComment = ""
+                                if runner.decideGate(selection, checkpoint: gate, approved: true, comment: gateDecisionComment) {
+                                    gateDecisionComment = ""
+                                }
                             }
                             .buttonStyle(.borderedProminent)
                             .accessibilityIdentifier("gate.approve")
                             Button("Request changes and continue") {
-                                runner.decide(checkpoint: gate, approved: false, comment: gateDecisionComment)
-                                gateDecisionComment = ""
+                                if runner.decideGate(selection, checkpoint: gate, approved: false, comment: gateDecisionComment) {
+                                    gateDecisionComment = ""
+                                }
                             }
                             .buttonStyle(.bordered)
                             .accessibilityIdentifier("gate.request_changes")
@@ -909,7 +1415,7 @@ struct ContentView: View {
     private var resultCard: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 12) {
-                HStack {
+                HStack(alignment: .top) {
                     Text(displayedReportRevision?.title ?? "Final report")
                         .font(.headline)
                     Spacer()
@@ -923,14 +1429,17 @@ struct ContentView: View {
                         .fixedSize()
                         .accessibilityIdentifier("report.revision")
                     }
-                    Button {
-                        saveReport()
-                    } label: {
-                        Label("Save Markdown", systemImage: "square.and.arrow.down")
+                    if let run = displayedRun {
+                        let revision = displayedReportRevision?.version
+                        let suffix = revision.map { "-v\($0)" } ?? ""
+                        let title = run.title.replacingOccurrences(of: " — ", with: "-").replacingOccurrences(of: " ", with: "-")
+                        ReportExportControl(request: .init(
+                            markdown: reportMarkdown,
+                            filename: "\(title)-Report\(suffix).md",
+                            protectedFiles: ReportExport.protectedFiles(for: run, launch: activeWorkflow?.launch, project: projectDirectory)
+                        ))
+                        .id(ReportExportControl.Scope(project: projectDirectory, runID: run.id, revision: revision))
                     }
-                    .buttonStyle(.borderless)
-                    .disabled(reportMarkdown.isEmpty)
-                    .accessibilityIdentifier("report.save")
                 }
 
                 if let run = displayedRun, let state = displayedState {
@@ -1015,6 +1524,7 @@ struct ContentView: View {
 
     private var attorneyReviewCard: some View {
         let items = attorneyReviewItems
+        let reviewSelection = displayedRun.flatMap { runner.journalSelection(for: $0.id) }
         // Ticks are saved in the store per run, so they survive opening another run or quitting.
         let reviewedIssueIDs = AttorneyReviewItem.reviewedIDs(items, saved: runner.reviewChecks)
         let reviewedCount = reviewedIssueIDs.count
@@ -1063,8 +1573,8 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(items) { item in
                             Button {
-                                if let run = displayedRun {
-                                    runner.setReviewed(runId: run.id, itemId: item.id, reviewed: !reviewedIssueIDs.contains(item.id))
+                                if let reviewSelection {
+                                    runner.setReviewed(reviewSelection, itemId: item.id, reviewed: !reviewedIssueIDs.contains(item.id))
                                 }
                             } label: {
                                 HStack(alignment: .top, spacing: 8) {
@@ -1113,7 +1623,8 @@ struct ContentView: View {
         let copy = activeWorkflow?.launch?.review ?? LaunchReviewCopy()
 
         return Group {
-            if let run = displayedRun, let state = displayedState {
+            if let run = displayedRun, let state = displayedState,
+               let reviewSelection = runner.journalSelection(for: run.id) {
                 let pendingFinal = runner.checkpoints(for: run.id).last(where: { $0.kind == "final_review" && $0.isPending })
                 if let pendingFinal {
                     GroupBox {
@@ -1162,15 +1673,17 @@ struct ContentView: View {
 
                             HStack {
                                 Button("Approve review") {
-                                    runner.decide(checkpoint: pendingFinal, approved: true, comment: reviewDecisionComment)
-                                    reviewDecisionComment = ""
+                                    if runner.decideFinalReview(reviewSelection, checkpoint: pendingFinal, approved: true, comment: reviewDecisionComment) {
+                                        reviewDecisionComment = ""
+                                    }
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .accessibilityIdentifier("review.approve")
 
                                 Button("Request changes") {
-                                    runner.decide(checkpoint: pendingFinal, approved: false, comment: reviewDecisionComment)
-                                    reviewDecisionComment = ""
+                                    if runner.decideFinalReview(reviewSelection, checkpoint: pendingFinal, approved: false, comment: reviewDecisionComment) {
+                                        reviewDecisionComment = ""
+                                    }
                                 }
                                 .buttonStyle(.bordered)
                                 .accessibilityIdentifier("review.request_changes")
@@ -1196,7 +1709,7 @@ struct ContentView: View {
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                             Button("Start final review") {
-                                runner.reopenReview(runId: run.id)
+                                runner.reopenReview(reviewSelection)
                             }
                             .buttonStyle(.borderedProminent)
                             .accessibilityIdentifier("review.start")
@@ -1228,7 +1741,7 @@ struct ContentView: View {
                                 }
                             }
                             Button("Reopen for review") {
-                                runner.reopenReview(runId: run.id)
+                                runner.reopenReview(reviewSelection)
                             }
                             .buttonStyle(.bordered)
                             .accessibilityIdentifier("review.reopen")
@@ -1251,48 +1764,19 @@ struct ContentView: View {
 
     private var sourceDocumentBox: some View {
         GroupBox {
-            DisclosureGroup {
-                switch selectedFile.map({ SourcePreview.load($0) }) {
-                case .text(let source):
-                    ScrollView {
-                        Text(source)
-                            .font(.system(.body, design: .serif))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
+            DisclosureGroup(isExpanded: $showingSourcePreview) {
+                if showingSourcePreview {
+                    if let sourceSelection {
+                        SourcePreviewContent(source: sourceSelection)
+                            .id(sourceSelection)
+                            .id(displayedRun?.id)
+                    } else {
+                        Text(displayedRun == nil
+                             ? "Choose a readable text or Markdown \(activeWorkflow?.fileLabel ?? "document") to preview it here."
+                             : "No saved source is available to preview inside this workspace.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .frame(minHeight: 120, maxHeight: 300)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                case .folder(let entries, let more):
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 3) {
-                            if entries.isEmpty {
-                                Text("This folder is empty.")
-                                    .foregroundStyle(.secondary)
-                            }
-                            ForEach(entries, id: \.self) { name in
-                                Label(name, systemImage: name.hasSuffix("/") ? "folder" : "doc")
-                            }
-                            if more > 0 {
-                                Text("… and \(more) more")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .font(.callout)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
-                    }
-                    .frame(minHeight: 120, maxHeight: 300)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                case .unreadable, nil:
-                    Text(selectedFile == nil
-                         ? "Choose a readable text or Markdown \(activeWorkflow?.fileLabel ?? "document") to preview it here."
-                         : "This file could not be previewed as UTF-8 text (binary/PDF previews are not shown). The workflow can still use the path if the runtime supports it.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             } label: {
                 let isFolder = activeWorkflow?.launch?.inputKind == .folder
@@ -1304,23 +1788,6 @@ struct ContentView: View {
                 .font(.headline)
             }
             .padding(8)
-        }
-    }
-
-    private func saveReport() {
-        guard !reportMarkdown.isEmpty, let run = displayedRun else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.plainText]
-        let suffix = displayedReportRevision.map { "-v\($0.version)" } ?? ""
-        panel.nameFieldStringValue = "\(run.title.replacingOccurrences(of: " — ", with: "-").replacingOccurrences(of: " ", with: "-"))-Report\(suffix).md"
-        let markdown = reportMarkdown
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            do {
-                try markdown.write(to: url, atomically: true, encoding: .utf8)
-            } catch {
-                runner.errorMessage = "Could not save the report: \(error.localizedDescription)"
-            }
         }
     }
 

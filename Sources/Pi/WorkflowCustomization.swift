@@ -5,7 +5,7 @@ import Yams
 
 /// The editor accepts launch metadata and literal defaults. Executable YAML is
 /// reconstructed from a reviewed recipe, including when checking a saved version.
-struct WorkflowCustomization {
+struct WorkflowCustomization: Sendable {
     static let prefix = "pi-custom-"
     static let group = "custom-workflows"
 
@@ -126,6 +126,8 @@ struct WorkflowCustomization {
 
     struct Problem: LocalizedError {
         let message: String
+        /// The errno behind a failed file operation, or 0.
+        var code: Int32 = 0
         var errorDescription: String? { message }
     }
 
@@ -213,6 +215,19 @@ struct WorkflowCustomization {
     let projectDirectory: URL
 
     static func owns(_ id: String) -> Bool { id.lowercased().hasPrefix(prefix) }
+
+    func prepareDraft(editing id: String?) async throws -> sending Draft {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let draft = try id.map { try edit(id: $0) } ?? newDraft()
+                    continuation.resume(returning: draft)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
 
     func newDraft() throws -> Draft {
         try makeDraft(recipe: loadRecipe(Self.templateID), titleSuffix: "", slug: "document-intake")
@@ -515,7 +530,8 @@ struct WorkflowCustomization {
     }
 
     private func reviewedYAML(id: String, hash: String) throws -> String {
-        let data = try withWorkflowDirectory { fd in try Self.read("\(id).yaml", from: fd) }
+        // The pinned hash admits only the reviewed bytes, which are UTF-8 text.
+        let data = try withWorkflowDirectory { fd in try Self.readFile("\(id).yaml", from: fd)?.data }
         guard let data, SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == hash,
               let yaml = String(data: data, encoding: .utf8) else {
             throw Problem(message: "The installed \(id) YAML does not match its reviewed recipe.")
@@ -702,15 +718,22 @@ struct WorkflowCustomization {
     }
 
     /// Whether `validateSpec` in guards.ts accepts the parsed fence: a mapping
-    /// whose `checks` is a non-empty list of known guards, and whose
+    /// whose `checks` is a non-empty list of known guards with valid `record_steps`, and whose
     /// `checklist_version`, when present at all, is the number 1.
     /// Returns the step the runtime reads, or nil when it rejects the fence.
     private static func runtimeStep(_ raw: Any?) -> String? {
         guard let root = raw as? [AnyHashable: Any],
               let checks = root["checks"] as? [Any], !checks.isEmpty else { return nil }
-        for check in checks {
-            guard let name = (check as? [AnyHashable: Any])?["guard"] as? String,
+        for rawCheck in checks {
+            guard let check = rawCheck as? [AnyHashable: Any],
+                  let name = check["guard"] as? String,
                   runtimeGuards.contains(name) else { return nil }
+            if let recordSteps = check["record_steps"] {
+                guard let labels = recordSteps as? [String],
+                      labels.allSatisfy({ label in
+                          label.unicodeScalars.contains { !$0.properties.isWhitespace }
+                      }) else { return nil }
+            }
         }
         if let version = root["checklist_version"] {
             // A YAML boolean can bridge to a number, so rule it out first.
@@ -841,7 +864,7 @@ struct WorkflowCustomization {
     /// trusted only after `verified` re-renders the file byte for byte.
     private func savedHeader(id: String) -> (Version, Data)? {
         guard Self.validSavedID(id),
-              let data = try? withWorkflowDirectory({ try Self.read("\(id).yaml", from: $0) }),
+              let data = try? withWorkflowDirectory({ try Self.readText("\(id).yaml", from: $0)?.data }),
               let firstLine = data.split(separator: UInt8(ascii: "\n"), maxSplits: 1).first,
               let line = String(data: Data(firstLine), encoding: .utf8), line.hasPrefix(Self.header),
               let metadata = Data(base64Encoded: String(line.dropFirst(Self.header.count))),
@@ -863,14 +886,111 @@ struct WorkflowCustomization {
 
     private var directory: URL { projectDirectory.appendingPathComponent(".pi/workflows", isDirectory: true) }
 
+    /// The workflow files in `.pi/workflows`, listed through the same pinned
+    /// descriptors as every read, so a symlinked `.pi` or `.pi/workflows` is
+    /// refused rather than listing a folder outside the project.
     func workflowFiles() throws -> [URL] {
-        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { ["yaml", "yml", "json"].contains($0.pathExtension) }
+        let names = try withWorkflowDirectory { try Self.workflowFileNames(in: $0) }
+        return names.map { directory.appendingPathComponent($0, isDirectory: false) }
+    }
+
+    /// The most entries `.pi/workflows` may hold before listing it fails
+    /// closed. A real project has a few dozen; the cap bounds the scan.
+    static let maxWorkflowDirectoryEntries = 500
+
+    /// The name of a `readdir` entry: nil for `.` and `..`, and a thrown
+    /// problem when the bytes are not valid UTF-8, so a name Pi cannot read
+    /// is never silently left out of the collision index.
+    static func workflowEntryName<Bytes: Collection>(_ bytes: Bytes) throws -> String? where Bytes.Element == UInt8 {
+        try workflowEntryName(DirectoryEntryName(bytes: bytes))
+    }
+
+    /// The name of the packed `readdir` record at `record`, decoded within its
+    /// own `d_reclen` bytes; a length that does not fit fails closed.
+    static func workflowEntryName(_ record: UnsafeRawPointer) throws -> String? {
+        try workflowEntryName(DirectoryEntryName(record: record))
+    }
+
+    private static func workflowEntryName(_ decoded: DirectoryEntryName) throws -> String? {
+        switch decoded {
+        case .name(let name): return name
+        case .dotEntry: return nil
+        case .invalidName:
+            throw Problem(message: "Could not access .pi/workflows safely. A file name is not valid UTF-8.")
+        case .malformedRecord:
+            throw Problem(message: "Could not access .pi/workflows safely. A folder entry could not be read.")
+        }
+    }
+
+    /// Lists the pinned directory without following any name in it. A read
+    /// error, an undecodable name or more than `maxEntries` entries fails
+    /// closed rather than returning a partial listing.
+    static func workflowFileNames(in directory: Int32, maxEntries: Int = maxWorkflowDirectoryEntries) throws -> [String] {
+        let listing = openatRetrying(directory, ".", O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC)
+        guard listing >= 0 else { throw ioProblem() }
+        guard let stream = fdopendir(listing) else {
+            let problem = ioProblem()
+            close(listing)
+            throw problem
+        }
+        defer { closedir(stream) }
+        var names: [String] = []
+        var entries = 0
+        while true {
+            errno = 0
+            guard let entry = readdir(stream) else {
+                guard errno == 0 else { throw ioProblem() }
+                break
+            }
+            guard let name = try workflowEntryName(UnsafeRawPointer(entry)) else { continue }
+            entries += 1
+            guard entries <= maxEntries else {
+                throw Problem(message: "Could not access .pi/workflows safely. It holds more than \(maxEntries) entries.")
+            }
+            if ["yaml", "yml", "json"].contains((name as NSString).pathExtension) { names.append(name) }
+        }
+        return names
+    }
+
+    /// A catalog workflow file read through the pinned folder: whether any
+    /// entry (even a link) sits at the name, and its launch metadata when it is
+    /// a small regular UTF-8 file, not a link, that parses as a workflow.
+    struct LaunchFile {
+        let exists: Bool
+        let spec: WorkflowLaunchSpec?
+    }
+
+    /// Reads each named file through the same pinned `.pi` -> `workflows`
+    /// descriptors as every other read. An empty map when the folder is
+    /// missing, and nil when it cannot be pinned (a symlinked `.pi` or
+    /// `.pi/workflows`), so a file outside the project is never loaded.
+    func launchFiles(named names: [String]) -> [String: LaunchFile]? {
+        do {
+            return try withWorkflowDirectory { fd in
+                var files: [String: LaunchFile] = [:]
+                for name in names {
+                    var info = stat()
+                    guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        files[name] = LaunchFile(exists: errno != ENOENT, spec: nil)
+                        continue
+                    }
+                    let text = (try? Self.readText(name, from: fd))??.text
+                    files[name] = LaunchFile(exists: true, spec: text.flatMap(WorkflowLaunchSpec.parse(yaml:)))
+                }
+                return files
+            }
+        } catch let problem as Problem where problem.code == ENOENT {
+            return [:]
+        } catch {
+            return nil
+        }
     }
 
     func workflowNameIndex(files: [URL]? = nil) -> WorkflowNameIndex? {
         try? withWorkflowDirectory { fd in
-            let files = try files ?? workflowFiles()
+            let files = try files ?? Self.workflowFileNames(in: fd).map {
+                directory.appendingPathComponent($0, isDirectory: false)
+            }
             var index = WorkflowNameIndex()
             for file in files {
                 do {
@@ -886,14 +1006,18 @@ struct WorkflowCustomization {
     }
 
     private func workflowNames(in fd: Int32) throws -> [String] {
-        try workflowFiles().flatMap { try Self.workflowNames(for: $0, in: fd) }
+        try Self.workflowFileNames(in: fd).flatMap {
+            try Self.workflowNames(for: directory.appendingPathComponent($0, isDirectory: false), in: fd)
+        }
     }
 
     private static func workflowNames(for file: URL, in fd: Int32) throws -> [String] {
         let stem = file.deletingPathExtension().lastPathComponent.lowercased()
-        // Pi accepts symlinked workflow files, so include their declared names in collision checks.
-        guard let data = try read(file.lastPathComponent, from: fd, allowSymlink: true),
-              let yaml = String(data: data, encoding: .utf8),
+        // Pi accepts symlinked workflow files, so include their declared names in
+        // collision checks. Only a link to a regular file is read; a link to a
+        // FIFO, device or folder is never read and counts by its file name alone.
+        // A file that is not UTF-8 text throws, so the index fails closed on it.
+        guard let yaml = try readText(file.lastPathComponent, from: fd, allowSymlink: true)?.text,
               let name = (try? Yams.compose(yaml: yaml))?["name"]?.string else { return [stem] }
         return [stem, name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
     }
@@ -901,43 +1025,64 @@ struct WorkflowCustomization {
     /// Pin each directory by descriptor, rejecting symlinks for both workspace
     /// components. Publishing uses an exclusive rename in that same directory.
     private func withWorkflowDirectory<T>(createIfMissing: Bool = false, _ work: (Int32) throws -> T) throws -> T {
-        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        let workspace = open(projectDirectory.standardizedFileURL.resolvingSymlinksInPath().path, flags)
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let path = projectDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        var workspace: Int32
+        repeat { workspace = open(path, flags) } while workspace < 0 && errno == EINTR
         guard workspace >= 0 else { throw Self.ioProblem() }
         defer { close(workspace) }
-        let project = openat(workspace, ".pi", flags)
+        let project = Self.openatRetrying(workspace, ".pi", flags)
         guard project >= 0 else { throw Self.ioProblem() }
         defer { close(project) }
         if createIfMissing, mkdirat(project, "workflows", 0o755) != 0, errno != EEXIST {
             throw Self.ioProblem()
         }
-        let workflows = openat(project, "workflows", flags)
+        let workflows = Self.openatRetrying(project, "workflows", flags)
         guard workflows >= 0 else { throw Self.ioProblem() }
         defer { close(workflows) }
         return try work(workflows)
     }
 
-    private static func read(_ name: String, from directory: Int32, allowSymlink: Bool = false) throws -> Data? {
-        try readFile(name, from: directory, allowSymlink: allowSymlink)?.data
+    /// Reads a workflow file as text: nil when it is missing or not a regular
+    /// file, and a thrown problem when it has a NUL byte or is not strict UTF-8,
+    /// so a binary or mis-encoded file is never parsed as YAML.
+    private static func readText(_ name: String, from directory: Int32, allowSymlink: Bool = false) throws -> (data: Data, text: String)? {
+        guard let (_, data) = try readFile(name, from: directory, allowSymlink: allowSymlink) else { return nil }
+        guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
+            throw Problem(message: "Workflow YAML must be UTF-8 text without NUL bytes.")
+        }
+        return (data, text)
     }
 
     /// Reads a regular file and the identity of the inode it read; nil when
-    /// the name is missing or is not a regular file.
+    /// the name is missing or is not a regular file. The type is checked on the
+    /// opened descriptor, so even a followed symlink to a FIFO, device or
+    /// folder is never read, and O_NONBLOCK keeps opening a FIFO from blocking.
+    /// The bytes are returned as-is so a removal can pin a damaged copy.
     private static func readFile(_ name: String, from directory: Int32, allowSymlink: Bool = false) throws -> (info: stat, data: Data)? {
         let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (allowSymlink ? 0 : O_NOFOLLOW)
-        let file = openat(directory, name, flags)
+        let file = openatRetrying(directory, name, flags)
         if file < 0, errno == ENOENT { return nil }
         guard file >= 0 else { throw ioProblem() }
-        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        defer { close(file) }
         var info = stat()
         guard fstat(file, &info) == 0 else { throw ioProblem() }
         guard info.st_mode & S_IFMT == S_IFREG else { return nil }
         guard info.st_size <= maximumBytes else {
             throw Problem(message: "Expected a regular workflow YAML file under 256 KB.")
         }
-        let data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
-        guard data.count <= maximumBytes else { throw Problem(message: "Workflow YAML is too large.") }
+        guard let (data, truncated) = SourcePreview.readPrefix(descriptor: file, maxBytes: maximumBytes) else {
+            throw ioProblem()
+        }
+        guard !truncated else { throw Problem(message: "Workflow YAML is too large.") }
         return (info, data)
+    }
+
+    private static func openatRetrying(_ directory: Int32, _ name: String, _ flags: Int32) -> Int32 {
+        while true {
+            let descriptor = openat(directory, name, flags)
+            if descriptor >= 0 || errno != EINTR { return descriptor }
+        }
     }
 
     private static func publish(_ data: Data, named name: String, in directory: Int32) throws {
@@ -957,7 +1102,8 @@ struct WorkflowCustomization {
     }
 
     private static func ioProblem() -> Problem {
-        let reason = String(cString: strerror(errno))
-        return Problem(message: "Could not access .pi/workflows safely. \(reason).")
+        let code = errno
+        let reason = String(cString: strerror(code))
+        return Problem(message: "Could not access .pi/workflows safely. \(reason).", code: code)
     }
 }

@@ -110,6 +110,58 @@ test("a resume after a step with no `as:` files only the new step, and leaves th
   }
 });
 
+test("resume uses the latest completion without rewriting a damaged historical value or a pending gate", async () => {
+  const dir = tempDir("resume-history");
+  const db = new RunStore(dir);
+  const runId = "interrupted-review";
+  const review = { kind: "agent", profile: "reviewer", label: "review", task: "Request attorney review of {notes}" };
+  const started: unknown[] = [];
+  const journal = new Journal(() => db, {
+    async start(params) {
+      started.push(params.flow);
+      return { runId: "pi-recovered" };
+    },
+  }, { pid: SELF_PID, pidAlive: () => false, ownerExitWaitMs: 0 });
+  try {
+    db.createRun({ id: runId, workflow: "review", title: "Document review", params: {} });
+    db.setFlow(runId, { kind: "sequence", steps: [
+      { kind: "value", as: "notes", value: "Source notes" },
+      review,
+    ] }, undefined);
+    db.markFinished(runId, { status: "stopped" });
+    const gate = db.createCheckpoint({ id: "pending-review", runId, kind: "gate", title: "Review notes" });
+    db.appendEvent({ runId, type: "node_completed", summary: "Initial notes", stepIndex: 0, value: "Initial notes" });
+    const damaged = '{"notes":';
+    const raw = new DatabaseSync(db.path);
+    try {
+      raw.prepare("UPDATE run_events SET value_json = ? WHERE run_id = ? AND step_index = 0").run(damaged, runId);
+    } finally {
+      raw.close();
+    }
+    const history = stepEvents(db, runId);
+    assert.equal(history[0].value_json, damaged);
+
+    await assert.rejects(journal.resume(db, { runId }), SyntaxError);
+    assert.deepEqual(started, []);
+    assert.equal(db.getRun(runId)?.resume_claim_token, null);
+    assert.equal(db.getRun(runId)?.status, "stopped");
+    assert.deepEqual(db.getCheckpoint(gate.id), gate);
+
+    db.appendEvent({ runId, type: "node_completed", summary: "Recovered notes", stepIndex: 0, value: "Recovered notes" });
+    const reply = await journal.resume(db, { runId });
+    assert.equal(reply.resumeAt, 1);
+    assert.deepEqual(started, [{ kind: "sequence", steps: [
+      { kind: "value", as: "notes", label: "resume:notes", value: "Recovered notes" },
+      review,
+    ] }]);
+    assert.deepEqual(stepEvents(db, runId).slice(0, 1), history);
+    assert.deepEqual(db.getCheckpoint(gate.id), gate);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---- 10. Transactions
 
 test("transaction() rolls back everything when its body throws, and nests by joining", () => {
@@ -271,6 +323,36 @@ test("the journal's run_completed goes through finishRun", () => {
     assert.equal(row.flow_json, null);
     assert.deepEqual(checkpoints(db, row.id), [{ kind: "final_review", status: "pending", summary_markdown: "# Done" }]);
   } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failed checkpoint cancellation rolls back the stopped run's journal event", () => {
+  const dir = tempDir("journal-stop");
+  const db = new RunStore(dir);
+  const reader = new DatabaseSync(db.path);
+  const journal = new Journal(() => db, { async start() { return { runId: "x" }; } }, { pid: SELF_PID });
+  try {
+    db.createRun({ id: "run", workflow: "w", title: "t", params: {} });
+    db.markStarted("run", "pi-run");
+    db.createCheckpoint({ id: "g", runId: "run", kind: "gate", title: "Review this step" });
+    reader.exec(`CREATE TRIGGER reject_cancellation BEFORE UPDATE ON checkpoints
+      WHEN NEW.status = 'cancelled' BEGIN SELECT RAISE(ABORT, 'cancellation failed'); END;`);
+    const stop = { type: "run_completed", runId: "pi-run", status: "stopped" };
+    assert.throws(() => journal.onRunEvent(stop), /cancellation failed/);
+    assert.equal(db.getRun("run")?.status, "running");
+    assert.equal(db.getCheckpoint("g")?.status, "pending");
+    assert.deepEqual(reader.prepare("SELECT type FROM run_events WHERE run_id = ?").all("run"), []);
+
+    reader.exec("DROP TRIGGER reject_cancellation");
+    journal.onRunEvent(stop);
+    assert.equal(db.getRun("run")?.status, "stopped");
+    assert.equal(db.getCheckpoint("g")?.status, "cancelled");
+    assert.deepEqual(reader.prepare("SELECT type FROM run_events WHERE run_id = ?").all("run")
+      .map(event => event.type), ["run_completed"]);
+  } finally {
+    reader.close();
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }

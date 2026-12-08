@@ -1,7 +1,13 @@
 #!/bin/bash
 # mkrows.sh — one markdown row per workflow, built from the store, not from memory.
 # The app's store. Set PI_REPO to drive a checkout other than the one holding this script.
-REPO="${PI_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+# Keep only safe PATH folders before any outside program runs (see
+# scripts/safe-path.sh; safe-path.sh here links to it, and `cp` copies it into
+# the pidrv folder with the rest). The script's folder comes from $0, not `dirname`.
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
+script_dir=${script_dir:-/}
+. "$script_dir/safe-path.sh" || exit 1
+REPO="${PI_REPO:-$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 DB=$REPO/data/orchestrator.sqlite
 SINCE="${1:-2026-09-28T21:25}"
 q(){ sqlite3 "$DB" "$1" 2>/dev/null; }

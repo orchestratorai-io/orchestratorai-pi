@@ -1,8 +1,8 @@
 // Tests for the attorney_review gate. Run: npm test (from .pi/extensions/orchestrator).
 //
 // Each case uses a throwaway store in a temp folder and plays the app's part by
-// writing the attorney's decision straight into the checkpoints table, the way
-// Sources/Pi/RunStore.swift decide() does.
+// writing the attorney's decision into the checkpoints table. This also covers
+// decision delivery for older app versions that only wrote the checkpoint.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -134,6 +134,10 @@ test("after a resume, a gate still pending for the same question is waited on, n
     assert.equal(await settle(first), "still waiting");
     abort.abort(); // Pi went away while the attorney was still deciding
     await assert.rejects(first, /interrupted/);
+    const pending = app.prepare("SELECT id, status FROM checkpoints WHERE run_id = ?").get(run.id);
+    assert.equal(pending?.status, "pending");
+    const event = app.prepare("SELECT payload_json FROM run_events WHERE run_id = ? AND type = 'gate_interrupted'").get(run.id);
+    assert.deepEqual(JSON.parse(event?.payload_json as string), { checkpointId: pending?.id });
     db.appendEvent({ runId: run.id, type: "resume", summary: "Resuming from step 2" });
     const resumed = attorneyGate(db, run, params, undefined, OPTS);
     assert.equal(await settle(resumed), "still waiting");
@@ -168,6 +172,30 @@ test("after a resume, a gate left pending for a different question is cancelled,
   }
 });
 
+test("a failed gate request event leaves no checkpoint and a retry records both", async () => {
+  const { db, run, app, cleanup } = setup();
+  try {
+    app.exec(`CREATE TRIGGER reject_gate_request BEFORE INSERT ON run_events
+      WHEN NEW.type = 'gate_requested' BEGIN
+        SELECT RAISE(ABORT, 'gate request event could not be written');
+      END;`);
+    const params = { title: TITLE, summary: "Which document did you review?" };
+    await assert.rejects(attorneyGate(db, run, params, undefined, OPTS), /gate request event could not be written/);
+    assert.deepEqual(app.prepare("SELECT id FROM checkpoints WHERE run_id = ?").all(run.id), []);
+
+    app.exec("DROP TRIGGER reject_gate_request");
+    const retry = attorneyGate(db, run, params, undefined, OPTS);
+    const checkpointId = decidePending(app, run.id, "approved", "The signed copy.");
+    assert.equal((await retry).details.checkpointId, checkpointId);
+    const requests = app.prepare(
+      "SELECT payload_json FROM run_events WHERE run_id = ? AND type = 'gate_requested'",
+    ).all(run.id) as Array<{ payload_json: string }>;
+    assert.deepEqual(requests.map(row => JSON.parse(row.payload_json)), [{ checkpointId }]);
+  } finally {
+    cleanup();
+  }
+});
+
 test("after a resume, a decision made while Pi was down is used, not asked again", async () => {
   const { db, run, app, cleanup } = setup();
   try {
@@ -177,10 +205,19 @@ test("after a resume, a decision made while Pi was down is used, not asked again
     assert.equal(await settle(first), "still waiting");
     abort.abort();
     await assert.rejects(first, /interrupted/);
-    decidePending(app, run.id, "approved", "decided while down"); // no step has received it yet
+    const checkpointId = decidePending(app, run.id, "approved", "decided while down");
+    db.appendEvent({ runId: run.id, type: "checkpoint_decided", summary: "Attorney approved", payload: { checkpointId, status: "approved" } });
     db.appendEvent({ runId: run.id, type: "resume", summary: "Resuming from step 2" });
     const resumed = await settle(attorneyGate(db, run, params, undefined, OPTS));
     assert.match(text(resumed), /DECISION: approved\nCOMMENT: decided while down$/);
+    assert.match(text(await attorneyGate(db, run, params, undefined, OPTS)), /COMMENT: decided while down$/);
+    const delivered = app.prepare("SELECT payload_json FROM run_events WHERE run_id = ? AND type = 'gate_decided'").all(run.id);
+    assert.deepEqual(delivered.map(event => JSON.parse(event.payload_json as string)), [{ checkpointId }]);
+
+    db.appendEvent({ runId: run.id, type: "node_completed", summary: "Step completed" });
+    const next = attorneyGate(db, run, params, undefined, OPTS);
+    decidePending(app, run.id, "approved", "new step");
+    assert.match(text(await next), /COMMENT: new step$/);
   } finally {
     cleanup();
   }
@@ -209,6 +246,53 @@ test("a gate timeout times out only its own checkpoint; another pending approval
     // And the attorney can still decide it.
     decidePending(app, run.id, "approved", "looks right");
     assert.equal(text(await patient), "DECISION: approved\nCOMMENT: looks right");
+  } finally {
+    cleanup();
+  }
+});
+
+test("a failed timeout journal write leaves the gate pending and a retry records one timeout", async () => {
+  const { db, run, app, cleanup } = setup();
+  try {
+    app.exec(`CREATE TRIGGER reject_timeout BEFORE INSERT ON run_events
+      WHEN NEW.type = 'gate_timed_out' BEGIN
+        SELECT RAISE(ABORT, 'timeout journal failed');
+      END;`);
+    const params = { title: TITLE, summary: "Is this ready for review?" };
+    const opts = { ...OPTS, maxWaitMs: -1 };
+    await assert.rejects(attorneyGate(db, run, params, undefined, opts), /timeout journal failed/);
+
+    const pending = app.prepare("SELECT id, status, decision_comment, decided_at FROM checkpoints WHERE run_id = ?").all(run.id);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].status, "pending");
+    assert.equal(pending[0].decision_comment, null);
+    assert.equal(pending[0].decided_at, null);
+    assert.equal(app.prepare("SELECT type FROM run_events WHERE run_id = ?").all(run.id).length, 1);
+
+    app.exec("DROP TRIGGER reject_timeout");
+    const result = await attorneyGate(db, run, params, undefined, opts);
+    assert.equal(result.details.checkpointId, pending[0].id);
+    assert.equal(result.details.status, "timed_out");
+    const events = app.prepare("SELECT type, payload_json FROM run_events WHERE run_id = ? ORDER BY seq").all(run.id);
+    assert.deepEqual(events.map(event => event.type), ["gate_requested", "gate_timed_out"]);
+    assert.deepEqual(JSON.parse(events[1].payload_json as string), { checkpointId: pending[0].id });
+  } finally {
+    cleanup();
+  }
+});
+
+test("an abort after a decision does not journal that the gate is still pending", async () => {
+  const { db, run, app, cleanup } = setup();
+  try {
+    const controller = new AbortController();
+    const params = { title: TITLE, summary: "Is this ready for review?" };
+    const first = attorneyGate(db, run, params, controller.signal, OPTS);
+    const checkpointId = decidePending(app, run.id, "approved", "Ready.");
+    controller.abort();
+    await assert.rejects(first, /interrupted/);
+    assert.equal(db.getCheckpoint(checkpointId)?.status, "approved");
+    assert.deepEqual(app.prepare("SELECT type FROM run_events WHERE run_id = ? ORDER BY seq").all(run.id)
+      .map(event => event.type), ["gate_requested"]);
   } finally {
     cleanup();
   }

@@ -12,6 +12,10 @@ struct RunRecord: Identifiable, Hashable {
     let sourceDocument: String?
     var hasSourceManifest = false
     let params: [String: String]
+    /// True when the stored `params_json` is not a JSON object of strings. The
+    /// run still lists with empty `params`, but anything that relies on them
+    /// for a safety check (such as report export) must refuse to proceed.
+    var paramsUnreadable = false
     let model: String?
     let piRunId: String?
     let status: String          // queued | running | completed | failed | stopped
@@ -244,12 +248,31 @@ struct RunSnapshot: Sendable {
 final class RunStore: @unchecked Sendable {
     private var db: OpaquePointer?
     let path: String
+    /// The project folder whose `data` folder holds this journal. The store watcher
+    /// reopens the journal through it, never through `path`, which follows links.
+    let projectDirectory: URL
+    static let databaseName = "orchestrator.sqlite"
 
     init?(projectDirectory: URL, busyTimeoutMilliseconds: Int32 = 5_000) {
-        let url = projectDirectory.appendingPathComponent("data/orchestrator.sqlite")
+        let url = projectDirectory.appendingPathComponent("data").appendingPathComponent(Self.databaseName)
         path = url.path
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        self.projectDirectory = projectDirectory
+        // The journal lives in the project's own `data` folder: a link there could put
+        // it, and every later write, anywhere on the disk. SQLite would also open a pipe
+        // at the database or a sidecar and then wait on it for a writer, holding the
+        // store-open queue for good. Both are checked through the one `data` folder
+        // descriptor, with fstatat, which never blocks.
+        guard let dataFolder = Self.openDataDirectory(in: projectDirectory) else { return nil }
+        let journalSafe = Self.journalFilesAreRegular(in: dataFolder, named: url.lastPathComponent)
+        _ = close(dataFolder)
+        guard journalSafe else { return nil }
+        // The checks above can be raced: SQLite opens by path afterwards. Its own opens
+        // refuse a pipe or device that appeared in between, without waiting on it.
+        guard Self.installOpenGuard() else { return nil }
         guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+            // SQLite can return a connection even when the open fails.
+            if let db { sqlite3_close(db) }
+            db = nil
             return nil
         }
         // Install the busy handler before WAL negotiation: journal_mode itself
@@ -261,6 +284,132 @@ final class RunStore: @unchecked Sendable {
             sqlite3_close(db)
             db = nil
             return nil
+        }
+    }
+
+    /// Makes `<project>/data` if it is missing and accepts it only as a real folder:
+    /// a link (even to a folder), a file, a pipe or a dangling link fails closed.
+    static func makeDataDirectory(in projectDirectory: URL) -> Bool {
+        guard let folder = openDataDirectory(in: projectDirectory) else { return false }
+        _ = close(folder)
+        return true
+    }
+
+    /// Opens `<project>/data`, making it if it is missing, and returns its descriptor
+    /// (the caller closes it), or nil unless it is a real folder. The project folder is
+    /// opened by path, so links above it (such as /var on macOS) still work; `data` is
+    /// opened with `O_NOFOLLOW` inside that descriptor, and made with `mkdirat` only
+    /// when it is missing, so a
+    /// link, file or pipe put there, even at the same moment, fails closed instead of
+    /// moving the store elsewhere.
+    static func openDataDirectory(in projectDirectory: URL) -> Int32? {
+        let folderFlags = O_SEARCH | O_DIRECTORY | O_CLOEXEC
+        var project = DurableFile.retryingInterrupts { open(projectDirectory.path, folderFlags) }
+        if project < 0 {
+            // The project folder itself is the one the user picked; only `data` is ours.
+            guard errno == ENOENT,
+                  (try? FileManager.default.createDirectory(at: projectDirectory, withIntermediateDirectories: true)) != nil
+            else { return nil }
+            project = DurableFile.retryingInterrupts { open(projectDirectory.path, folderFlags) }
+            guard project >= 0 else { return nil }
+        }
+        defer { _ = close(project) }
+        // Open an existing `data` first: a project folder the user can read but not
+        // write still opens its journal. Only a missing `data` is made; another
+        // process making it at the same moment is fine, and it is opened again.
+        var data = DurableFile.retryingInterrupts { openat(project, "data", folderFlags | O_NOFOLLOW) }
+        if data < 0 {
+            guard errno == ENOENT,
+                  DurableFile.retryingInterrupts({ mkdirat(project, "data", 0o755) }) == 0 || errno == EEXIST
+            else { return nil }
+            data = DurableFile.retryingInterrupts { openat(project, "data", folderFlags | O_NOFOLLOW) }
+            guard data >= 0 else { return nil }
+        }
+        var info = stat()
+        guard DurableFile.retryingInterrupts({ fstat(data, &info) }) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+            _ = close(data)
+            return nil
+        }
+        return data
+    }
+
+    private typealias OpenCall = @convention(c) (UnsafePointer<CChar>?, Int32, Int32) -> Int32
+    private typealias CloseCall = @convention(c) (Int32) -> Int32
+
+    /// SQLite's own `open` and `close` from the `unix` VFS's system-call table, read
+    /// before the guard replaces `open`. macOS's SQLite opens guarded descriptors and
+    /// closes them through its own `close`, so a plain `open(2)` in their place breaks
+    /// every later write: the guard wraps SQLite's calls rather than the system's.
+    private static let sqliteCalls: (open: OpenCall, close: CloseCall)? = {
+        // The system-call table is part of the VFS from version 3: an older struct ends
+        // before these fields, so they are read only once the version says they exist.
+        guard let unix = sqlite3_vfs_find("unix"), unix.pointee.iVersion >= 3,
+              let get = unix.pointee.xGetSystemCall,
+              let open = get(unix, "open"), let close = get(unix, "close") else { return nil }
+        return (unsafeBitCast(open, to: OpenCall.self), unsafeBitCast(close, to: CloseCall.self))
+    }()
+
+    /// Routes the `unix` VFS's file opens through `guardedOpen`, once per process.
+    /// SQLite looks the call up in its system-call table on every open, so this
+    /// covers the database, its sidecars, and a pipe swapped in after the checks.
+    private static let openGuardInstalled: Bool = {
+        guard sqliteCalls != nil, let unix = sqlite3_vfs_find("unix"), unix.pointee.iVersion >= 3,
+              let setSystemCall = unix.pointee.xSetSystemCall else { return false }
+        let guarded: OpenCall = { path, flags, mode in RunStore.guardedOpen(path, flags: flags, mode: mode) }
+        return setSystemCall(unix, "open", unsafeBitCast(guarded, to: sqlite3_syscall_ptr.self)) == SQLITE_OK
+    }()
+
+    static func installOpenGuard() -> Bool { openGuardInstalled }
+
+    /// SQLite's `open`, except that it never waits on a pipe or device: it opens
+    /// without blocking, keeps only a regular file or folder (plus, by exact path, the
+    /// random-number device SQLite seeds from and the /dev/null its `robust_open` uses
+    /// to fill descriptors 0-2 when an app starts with them closed), and fails anything
+    /// else, other devices and every pipe, with EFTYPE. The hook is
+    /// process-wide, but the regular files and folders SQLite normally opens see no change.
+    static func guardedOpen(_ path: UnsafePointer<CChar>?, flags: Int32, mode: Int32) -> Int32 {
+        guard let path, let calls = sqliteCalls else {
+            errno = EFAULT
+            return -1
+        }
+        let fd = calls.open(path, flags | O_NONBLOCK | O_CLOEXEC, mode)
+        guard fd >= 0 else { return fd }
+        var info = stat()
+        let kind = fstat(fd, &info) == 0 ? info.st_mode & S_IFMT : 0
+        let allowed = kind == S_IFREG || kind == S_IFDIR
+            || (kind == S_IFCHR && (strcmp(path, "/dev/urandom") == 0 || strcmp(path, "/dev/null") == 0))
+        if allowed, flags & O_NONBLOCK == 0 {
+            let status = fcntl(fd, F_GETFL)
+            if status >= 0, fcntl(fd, F_SETFL, status & ~O_NONBLOCK) == 0 { return fd }
+        } else if allowed {
+            return fd
+        }
+        let failure = allowed ? errno : EFTYPE
+        _ = calls.close(fd)
+        errno = failure
+        return -1
+    }
+
+    /// Closes a descriptor from `guardedOpen` the way SQLite does: a plain `close(2)`
+    /// on one of macOS SQLite's guarded descriptors ends the process.
+    static func closeGuarded(_ fd: Int32) {
+        _ = sqliteCalls?.close(fd)
+    }
+
+    /// The database and the sidecars SQLite may open beside it.
+    static let journalSuffixes = ["", "-wal", "-shm", "-journal"]
+
+    /// True when the database and each sidecar in the open `data` folder is absent
+    /// (SQLite creates it) or a regular file itself. A link (even to a regular file:
+    /// SQLite would follow it and put the WAL beside its target), pipe, device, socket
+    /// or folder fails closed.
+    static func journalFilesAreRegular(in dataFolder: Int32, named database: String) -> Bool {
+        journalSuffixes.allSatisfy { suffix in
+            var info = stat()
+            guard DurableFile.retryingInterrupts({ fstatat(dataFolder, database + suffix, &info, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+                return errno == ENOENT
+            }
+            return info.st_mode & S_IFMT == S_IFREG
         }
     }
 
@@ -504,15 +653,28 @@ final class RunStore: @unchecked Sendable {
         }
     }
 
-    // MARK: Writes (attorney decisions only — the engine journal belongs to Pi)
+    // MARK: Checkpoint and run writes
 
     @discardableResult
     func decide(checkpointId: String, status: String, comment: String) -> Bool {
         let now = Self.timestamp()
-        return execute(
-            "UPDATE checkpoints SET status = ?, decision_comment = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
-            bind: [status, comment, now, checkpointId]
-        )
+        return writeTransaction {
+            guard execute(
+                "UPDATE checkpoints SET status = ?, decision_comment = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+                bind: [status, comment, now, checkpointId]
+            ), changes() > 0 else { return false }
+            // Pi records delivery separately, so a decision made while it is down
+            // is still available to the resumed step.
+            return execute(
+                """
+                INSERT INTO run_events (run_id, at, type, summary, detail, payload_json)
+                SELECT run_id, ?, 'checkpoint_decided', 'Attorney ' || replace(status, '_', ' ') || ' — ' || title,
+                       decision_comment, json_object('checkpointId', id, 'status', status)
+                FROM checkpoints WHERE id = ?
+                """,
+                bind: [now, checkpointId]
+            ) && changes() == 1
+        }
     }
 
     /// Opens a fresh final review of a completed run: "Reopen for review" after a
@@ -570,34 +732,38 @@ final class RunStore: @unchecked Sendable {
     /// the idempotent attorney_review tool picks the existing checkpoint back up.
     @discardableResult
     func markOrphaned(runId: String, message: String) -> Bool {
-        let now = Self.timestamp()
-        return execute(
-            "UPDATE runs SET status = 'stopped', error = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued','running')",
-            bind: [message, now, now, runId]
-        )
+        markInterrupted(runId: runId, message: message, cancelCheckpoints: false)
     }
 
     /// The attorney pressed Stop: the run is stopped and its waiting gates are
-    /// cancelled, in one transaction. Done here rather than left to the extension's
-    /// `/orchestrator stop`, because the app ends the Pi process right after asking
-    /// and that reply may never come. (`markOrphaned`, for a Pi that died, keeps
-    /// gates pending on purpose so a resume picks them back up.)
-    @discardableResult
+    /// cancelled, in one transaction before the app ends the Pi process.
+    /// `markOrphaned` keeps gates pending so a resume picks them back up.
     func markStoppedByUser(runId: String, message: String = "Stopped by the user.") -> Bool {
-        exec("BEGIN IMMEDIATE;")
-        let ok = markOrphaned(runId: runId, message: message)
-            && cancelPendingCheckpoints(runId: runId, reason: message)
-        exec(ok ? "COMMIT;" : "ROLLBACK;")
-        return ok
+        markInterrupted(runId: runId, message: message, cancelCheckpoints: true)
     }
 
-    @discardableResult
-    func cancelPendingCheckpoints(runId: String, reason: String) -> Bool {
+    private func markInterrupted(runId: String, message: String, cancelCheckpoints: Bool) -> Bool {
         let now = Self.timestamp()
-        return execute(
-            "UPDATE checkpoints SET status = 'cancelled', decision_comment = ?, decided_at = ? WHERE run_id = ? AND status = 'pending'",
-            bind: [reason, now, runId]
-        )
+        return writeTransaction {
+            guard execute(
+                "UPDATE runs SET status = 'stopped', error = ?, completed_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued','running')",
+                bind: [message, now, now, runId]
+            ) else { return false }
+            let runChanged = changes() > 0
+            var checkpointsChanged = false
+            if cancelCheckpoints {
+                guard execute(
+                    "UPDATE checkpoints SET status = 'cancelled', decision_comment = ?, decided_at = ? WHERE run_id = ? AND status = 'pending'",
+                    bind: [message, now, runId]
+                ) else { return false }
+                checkpointsChanged = changes() > 0
+            }
+            guard runChanged || checkpointsChanged else { return true }
+            return execute(
+                "INSERT INTO run_events (run_id, at, type, summary, detail) VALUES (?, ?, 'run_interrupted', ?, ?)",
+                bind: [runId, now, cancelCheckpoints ? "Run stopped by the user" : "Run interrupted", message]
+            ) && changes() == 1
+        }
     }
 
     // MARK: Attorney checklist
@@ -672,21 +838,27 @@ final class RunStore: @unchecked Sendable {
         }
         for (index, json) in saved { overrides[index] = json }
         return query(
-            "SELECT step_index, label, value_json FROM run_events WHERE run_id = ? AND type = 'node_completed' AND step_index IS NOT NULL ORDER BY seq",
+            """
+            SELECT step_index, label, value_json FROM run_events WHERE seq IN (
+                SELECT MAX(seq) FROM run_events
+                WHERE run_id = ? AND type = 'node_completed' AND step_index IS NOT NULL
+                GROUP BY step_index
+            ) ORDER BY step_index
+            """,
             bind: [runId]
         ) { stmt in
             let index = Int(sqlite3_column_int64(stmt, 0))
             let raw = overrides[index] ?? Self.text(stmt, 2) ?? ""
             return StepOutput(stepIndex: index, label: Self.text(stmt, 1) ?? "step \(index + 1)", valueText: Self.displayText(json: raw), isOverridden: overrides[index] != nil)
         }
-        .reduce(into: [Int: StepOutput]()) { $0[$1.stepIndex] = $1 }   // latest completion per step wins
-        .values.sorted { $0.stepIndex < $1.stepIndex }
     }
 
-    /// A stored JSON value as the step card shows it: strings as themselves, anything else as pretty JSON.
+    /// Decode strings and format containers, keeping scalar or malformed values as stored.
     static func displayText(json raw: String) -> String {
         guard let obj = try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: [.fragmentsAllowed]) else { return raw }
         if let str = obj as? String { return str }
+        // Foundation's JSON writer requires an object or array without fragment writing enabled.
+        guard obj is [String: Any] || obj is [Any] else { return raw }
         guard let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else { return raw }
         return String(data: pretty, encoding: .utf8) ?? raw
     }
@@ -729,6 +901,13 @@ final class RunStore: @unchecked Sendable {
     @discardableResult
     private func exec(_ sql: String) -> Bool {
         sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
+    }
+
+    private func writeTransaction(_ writes: () -> Bool) -> Bool {
+        guard exec("BEGIN IMMEDIATE;") else { return false }
+        if writes(), exec("COMMIT;") { return true }
+        exec("ROLLBACK;")
+        return false
     }
 
     /// Rows changed by the last statement on this connection.
@@ -792,16 +971,15 @@ final class RunStore: @unchecked Sendable {
 
     private static func run(from stmt: OpaquePointer) -> RunRecord? {
         guard let id = text(stmt, named: "id") else { return nil }
-        let paramsJSON = text(stmt, named: "params_json") ?? "{}"
-        let params = (try? JSONSerialization.jsonObject(with: Data(paramsJSON.utf8)) as? [String: Any])?
-            .compactMapValues { $0 as? String } ?? [:]
+        let params = text(stmt, named: "params_json").map(Self.params(fromJSON:)) ?? [:]
         return RunRecord(
             id: id,
             workflow: text(stmt, named: "workflow") ?? "",
             title: text(stmt, named: "title") ?? id,
             sourceDocument: text(stmt, named: "source_document"),
             hasSourceManifest: text(stmt, named: "source_manifest_json") != nil,
-            params: params,
+            params: params ?? [:],
+            paramsUnreadable: params == nil,
             model: text(stmt, named: "model"),
             piRunId: text(stmt, named: "pi_run_id"),
             status: text(stmt, named: "status") ?? "queued",
@@ -816,6 +994,19 @@ final class RunStore: @unchecked Sendable {
             completedAt: text(stmt, named: "completed_at"),
             updatedAt: text(stmt, named: "updated_at") ?? ""
         )
+    }
+
+    /// The extension writes `params_json` as a `Record<string, string>`. Anything
+    /// else (truncated JSON, a non-object, or a non-string value) is unreadable:
+    /// returns nil rather than silently dropping entries.
+    static func params(fromJSON json: String) -> [String: String]? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
+        var params: [String: String] = [:]
+        for (key, value) in object {
+            guard let string = value as? String else { return nil }
+            params[key] = string
+        }
+        return params
     }
 
     private static func checkpoint(from stmt: OpaquePointer) -> CheckpointRecord? {
@@ -877,38 +1068,135 @@ final class RunStore: @unchecked Sendable {
 }
 
 /// Removes the on-disk Pi session files of a run the user deleted in the app. Only
-/// `.jsonl` files inside Pi's sessions folder are touched, so a stray path in the
-/// journal can never delete anything else; a session folder left empty goes too.
+/// `.jsonl` regular files inside Pi's sessions folder are touched, so a stray path in
+/// the journal can never delete anything else; a session folder left empty goes too.
+///
+/// The base folder (the home folder for Pi's own sessions) is opened as given, so a
+/// link above it such as `/var -> /private/var` still works. Every folder below it
+/// (`.pi`, `agent`, `sessions` and the session's own subfolders) is opened inside the
+/// folder already held without following a link, and the session file is opened the
+/// same way and must be a regular file. It is then unlinked from the folder already
+/// held, never by path, so a link swapped in at any level can neither redirect the
+/// delete outside the sessions folder nor make it delete a link's target.
 enum SessionFiles {
-    static var defaultRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pi/agent/sessions", isDirectory: true)
+    /// Pi's sessions folder, relative to the home folder.
+    static let defaultSessionsFolder = [".pi", "agent", "sessions"]
+
+    static var defaultBase: URL {
+        FileManager.default.homeDirectoryForCurrentUser
     }
 
-    /// The paths that are safe to delete: real `.jsonl` files under `root`.
-    static func deletable(_ paths: [String], under root: URL) -> [URL] {
-        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path + "/"
-        return paths.compactMap { path in
-            let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
-            guard url.pathExtension == "jsonl", url.path.hasPrefix(rootPath) else { return nil }
-            var isDir: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
-            return url
+    /// Where one journaled session file sits relative to the sessions folder: the
+    /// subfolders leading to it, then its file name. Nil for a path outside the
+    /// sessions folder, one that names `.` or `..`, or one that is not a `.jsonl` file.
+    static func relativeComponents(of path: String, sessionsPrefixes: [[String]]) -> [String]? {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        for prefix in sessionsPrefixes where components.count > prefix.count && Array(components.prefix(prefix.count)) == prefix {
+            let relative = Array(components.dropFirst(prefix.count))
+            guard relative.allSatisfy(isPlainName),
+                  let name = relative.last, name.hasSuffix(".jsonl"), name.count > ".jsonl".count else { return nil }
+            return relative
         }
+        return nil
+    }
+
+    /// A single folder entry name: not empty, not `.` or `..`, and free of `/` and NUL.
+    static func isPlainName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.utf8.contains(0)
     }
 
     @discardableResult
-    static func remove(_ paths: [String], under root: URL = defaultRoot) -> Int {
-        let fm = FileManager.default
-        let rootPath = root.standardizedFileURL.resolvingSymlinksInPath().path
+    static func remove(_ paths: [String]) -> Int {
+        remove(paths, base: defaultBase, sessionsFolder: defaultSessionsFolder)
+    }
+
+    /// Removes each journaled session file found under `base/sessionsFolder` and
+    /// returns how many were removed.
+    @discardableResult
+    static func remove(_ paths: [String], base: URL, sessionsFolder: [String]) -> Int {
+        guard sessionsFolder.allSatisfy(isPlainName) else { return 0 }
+        let baseFolder = DurableFile.retryingInterrupts {
+            open(base.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+        }
+        guard baseFolder >= 0 else { return 0 }
+        defer { _ = close(baseFolder) }
+
+        // A journaled path may spell the base as given or as the system resolves it
+        // (`/private/var/...` for `/var/...`); both name the same pinned folder.
+        var basePaths = [base.standardizedFileURL.path]
+        var resolved = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+        if fcntl(baseFolder, F_GETPATH, &resolved) == 0 {
+            basePaths.append(String(decoding: resolved.prefix { $0 != 0 }, as: UTF8.self))
+        }
+        let prefixes = basePaths.map { basePath in
+            basePath.split(separator: "/", omittingEmptySubsequences: true).map(String.init) + sessionsFolder
+        }
+
+        let sessions = openFolders(sessionsFolder, from: baseFolder)
+        guard sessions >= 0 else { return 0 }
+        defer { _ = close(sessions) }
+
         var removed = 0
-        for url in deletable(paths, under: root) {
-            guard (try? fm.removeItem(at: url)) != nil else { continue }
+        for path in paths {
+            guard let relative = relativeComponents(of: path, sessionsPrefixes: prefixes),
+                  removeFile(relative, in: sessions) else { continue }
             removed += 1
-            let folder = url.deletingLastPathComponent()
-            if folder.path != rootPath, (try? fm.contentsOfDirectory(atPath: folder.path))?.isEmpty == true {
-                try? fm.removeItem(at: folder)
-            }
         }
         return removed
+    }
+
+    /// Opens `names` one below the other starting at `start`, never following a
+    /// link. Returns a descriptor the caller closes, or -1.
+    private static func openFolders(_ names: [String], from start: Int32) -> Int32 {
+        var current = DurableFile.retryingInterrupts { fcntl(start, F_DUPFD_CLOEXEC, 0) }
+        guard current >= 0 else { return -1 }
+        for name in names {
+            let next = DurableFile.retryingInterrupts {
+                openat(current, name, O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            _ = close(current)
+            guard next >= 0 else { return -1 }
+            current = next
+        }
+        return current
+    }
+
+    /// Unlinks `relative` (subfolders, then a `.jsonl` file name) inside the held
+    /// sessions folder when it is a regular file reached without a link, then drops
+    /// its folder if that left it empty. The sessions folder itself always stays.
+    private static func removeFile(_ relative: [String], in sessions: Int32) -> Bool {
+        guard let name = relative.last else { return false }
+        let subfolders = Array(relative.dropLast())
+        let parentOfFolder = subfolders.isEmpty ? -1 : openFolders(Array(subfolders.dropLast()), from: sessions)
+        defer { if parentOfFolder >= 0 { _ = close(parentOfFolder) } }
+        guard subfolders.isEmpty || parentOfFolder >= 0 else { return false }
+        let folder = subfolders.isEmpty
+            ? openFolders([], from: sessions)
+            : openFolders([subfolders[subfolders.count - 1]], from: parentOfFolder)
+        guard folder >= 0 else { return false }
+        defer { _ = close(folder) }
+
+        let file = DurableFile.retryingInterrupts {
+            openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard file >= 0 else { return false }
+        defer { _ = close(file) }
+        var opened = stat()
+        guard DurableFile.retryingInterrupts({ fstat(file, &opened) }) == 0,
+              opened.st_mode & S_IFMT == S_IFREG else { return false }
+        // Unlink only the entry still naming the regular file just checked.
+        var entry = stat()
+        guard DurableFile.retryingInterrupts({ fstatat(folder, name, &entry, AT_SYMLINK_NOFOLLOW) }) == 0,
+              entry.st_dev == opened.st_dev, entry.st_ino == opened.st_ino,
+              unlinkat(folder, name, 0) == 0 else { return false }
+
+        // `AT_REMOVEDIR` removes only an empty folder, and never through a link.
+        // Like `renameat`, `unlinkat` is not retried: an interrupted attempt may
+        // already have removed the entry.
+        if let folderName = subfolders.last {
+            _ = unlinkat(parentOfFolder, folderName, AT_REMOVEDIR)
+        }
+        return true
     }
 }

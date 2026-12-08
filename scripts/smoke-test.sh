@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Smoke test: does Pi build, bundle, launch and come up on this Mac?
 #
 # Checks, in order:
@@ -16,7 +16,13 @@
 # Usage: ./scripts/smoke-test.sh [--skip-build] [--keep-running]
 set -euo pipefail
 
-project_dir="$(cd "$(dirname "$0")/.." && pwd)"
+# Keep only safe PATH folders before any outside program runs (see
+# scripts/safe-path.sh). The script's folder comes from $0 without `dirname`.
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
+script_dir=${script_dir:-/}
+. "$script_dir/safe-path.sh" || exit 1
+
+project_dir="$(CDPATH= cd -- "$script_dir/.." && pwd)"
 cd "$project_dir"
 
 app_dir="$project_dir/dist/Pi.app"
@@ -35,6 +41,38 @@ for arg in "$@"; do
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
+
+# Build output and the window probe go in a fresh owner-only (0700) folder from
+# mktemp -d, never at a fixed /tmp path another account could have planted as a
+# symlink. It is removed when the run passes and kept, with its path printed,
+# when it fails.
+tmp_root=${TMPDIR-}
+case "$tmp_root" in /*) ;; *) tmp_root=/tmp ;; esac
+log_dir="$(umask 077 && mktemp -d "${tmp_root%/}/pi-smoke.XXXXXX")" || {
+  echo "FAIL: could not create a private log folder under $tmp_root" >&2; exit 1; }
+# Mode with the setuid, setgid and sticky bits, as scripts/clickthrough/pidrv-dir.sh
+# reads it: BSD `%Mp%Lp` prints 0700 or 1700, GNU `%a` 700 or 1700; a leading 0
+# is dropped. `%Lp` alone would let 1700 pass as 700.
+log_mode=$(stat -f '%Mp%Lp' "$log_dir" 2>/dev/null) || log_mode=$(stat -c '%a' "$log_dir" 2>/dev/null) || log_mode=
+log_mode=${log_mode#0}
+[ -d "$log_dir" ] && [ ! -L "$log_dir" ] && [ -O "$log_dir" ] && [ "$log_mode" = 700 ] || {
+  echo "FAIL: $log_dir is not an owner-only folder (mode ${log_mode:-unknown})" >&2; exit 1; }
+
+quit_on_exit=0
+on_exit() {
+  local rc=$?
+  if [ "$quit_on_exit" = 1 ] && [ "$keep_running" = 0 ]; then
+    osascript -e 'tell application "Pi" to quit' > /dev/null 2>&1 || true
+    for _ in $(seq 1 10); do pgrep -x Pi > /dev/null || break; sleep 1; done
+    pgrep -x Pi > /dev/null && kill "$pid" 2>/dev/null || true
+  fi
+  if [ "$rc" = 0 ]; then
+    rm -rf "$log_dir"
+  else
+    rmdir "$log_dir" 2>/dev/null || echo "logs kept in $log_dir" >&2
+  fi
+}
+trap on_exit EXIT
 
 checks=0
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -87,9 +125,10 @@ if [ "$skip_build" = 1 ]; then
   echo "  --skip-build: using the existing $app_dir"
   [ -d "$app_dir" ] || fail "no $app_dir to reuse; drop --skip-build"
 else
-  ./scripts/build-app.sh > /tmp/pi-smoke-build.log 2>&1 || {
-    tail -30 /tmp/pi-smoke-build.log >&2
-    fail "./scripts/build-app.sh failed (full log: /tmp/pi-smoke-build.log)"
+  build_log="$log_dir/build.log"
+  ./scripts/build-app.sh > "$build_log" 2>&1 || {
+    tail -30 "$build_log" >&2
+    fail "./scripts/build-app.sh failed (full log: $build_log)"
   }
   pass "./scripts/build-app.sh succeeded"
 fi
@@ -141,13 +180,8 @@ done
 [ -n "$pid" ] || fail "no Pi process appeared within ${launch_timeout}s"
 pass "running as pid $pid"
 
-cleanup() {
-  [ "$keep_running" = 1 ] && return 0
-  osascript -e 'tell application "Pi" to quit' > /dev/null 2>&1 || true
-  for _ in $(seq 1 10); do pgrep -x Pi > /dev/null || return 0; sleep 1; done
-  kill "$pid" 2>/dev/null || true
-}
-trap cleanup EXIT
+# From here a failure quits the Pi it launched (see on_exit).
+quit_on_exit=1
 
 # LaunchServices check-in is the app answering the window server, not just a
 # process existing — a binary that dies in dyld never gets here.
@@ -163,9 +197,10 @@ pass "checked in with LaunchServices as a foreground app"
 
 # ----------------------------------------------------- 5. it is really up
 step "Window"
-window_check="$(mktemp -d)/pi-window-check"
-swiftc -O "$project_dir/scripts/pi-window-check.swift" -o "$window_check" 2>/tmp/pi-smoke-windowcheck.log || {
-  cat /tmp/pi-smoke-windowcheck.log >&2
+window_check="$log_dir/pi-window-check"
+window_check_log="$log_dir/windowcheck.log"
+swiftc -O "$project_dir/scripts/pi-window-check.swift" -o "$window_check" 2>"$window_check_log" || {
+  cat "$window_check_log" >&2
   fail "could not build scripts/pi-window-check.swift"
 }
 window=""
@@ -196,7 +231,7 @@ step "Quit"
 if [ "$keep_running" = 1 ]; then
   echo "  --keep-running: leaving pid $pid up"
 else
-  trap - EXIT
+  quit_on_exit=0
   osascript -e 'tell application "Pi" to quit' > /dev/null 2>&1 || fail "the quit AppleScript failed"
   gone=0
   for _ in $(seq 1 15); do

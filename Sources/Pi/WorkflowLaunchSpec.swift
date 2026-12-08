@@ -51,15 +51,113 @@ struct WorkflowLaunchSpec: Hashable {
 
     static let fenceName = "orchestrator-launch"
 
+    /// The same cap `WorkflowCustomization` puts on a workflow YAML it reads.
+    static let maximumYAMLBytes = 256 * 1024
+
+    /// Reads launch metadata only from a regular file of at most
+    /// `maximumYAMLBytes` that is not a link, holds no NUL byte and is valid
+    /// UTF-8. A pipe, device, folder or oversized file is refused without
+    /// waiting or reading it whole, so the catalog can never stall on one.
+    /// A file at `<project>/.pi/workflows/<name>` is read through the same
+    /// pinned walk as `load(named:projectDirectory:)`, so a link at `.pi` or
+    /// `.pi/workflows` is refused rather than followed out of the project.
     static func load(from yamlURL: URL) -> WorkflowLaunchSpec? {
-        guard let text = try? String(contentsOf: yamlURL, encoding: .utf8) else { return nil }
+        let folder = yamlURL.deletingLastPathComponent()
+        let pi = folder.deletingLastPathComponent()
+        if folder.lastPathComponent == "workflows", pi.lastPathComponent == ".pi" {
+            return load(named: yamlURL.lastPathComponent, projectDirectory: pi.deletingLastPathComponent())
+        }
+        guard let entry = try? DurableFile.Entry(yamlURL) else { return nil }
+        return load(entry)
+    }
+
+    /// Reads `.pi/workflows/<name>` of `projectDirectory`. The project folder is
+    /// opened as the user set it up (so a system link such as `/var ->
+    /// /private/var` above it still works), then `.pi` and `workflows` are each
+    /// opened inside the folder already held with `O_NOFOLLOW`, and the file
+    /// itself is opened inside `workflows` with `O_NOFOLLOW`. A link at any of
+    /// the three, a name that is not one entry, or a missing file gives nil.
+    static func load(named name: String, projectDirectory: URL) -> WorkflowLaunchSpec? {
+        guard DurableFile.Entry.isValidName(name) else { return nil }
+        let flags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let project = DurableFile.retryingInterrupts { open(projectDirectory.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC) }
+        guard project >= 0 else { return nil }
+        defer { _ = close(project) }
+        let pi = DurableFile.retryingInterrupts { openat(project, ".pi", flags) }
+        guard pi >= 0 else { return nil }
+        defer { _ = close(pi) }
+        let workflows = DurableFile.retryingInterrupts { openat(pi, "workflows", flags) }
+        guard workflows >= 0 else { return nil }
+        // The entry owns `workflows` from here and closes it when released.
+        guard let entry = try? DurableFile.Entry(directory: workflows, name: name) else { return nil }
+        return load(entry)
+    }
+
+    private static func load(_ entry: DurableFile.Entry) -> WorkflowLaunchSpec? {
+        guard case .contents(let bytes) = PiEnvironment.readSettingsFile(entry, maxBytes: maximumYAMLBytes),
+              !bytes.contains(0),
+              let text = String(data: bytes, encoding: .utf8) else { return nil }
         return parse(yaml: text)
     }
 
     static func parse(yaml: String) -> WorkflowLaunchSpec? {
         guard let root = try? Yams.load(yaml: yaml) as? [String: Any],
-              let name = root["name"] as? String else { return nil }
+              let name = root["name"] as? String,
+              hasWorkflowBody(root) else { return nil }
+        return parseLaunchMetadata(root, name: name)
+    }
 
+    private static func hasWorkflowBody(_ root: [String: Any]) -> Bool {
+        if let flow = root["flow"] {
+            return root["task"] == nil && root["profile"] == nil && hasFlowBody(flow)
+        }
+        return hasText(root["task"]) && (root["profile"] == nil || hasText(root["profile"]))
+    }
+
+    /// Check for truncation using the required body fields of the pinned pi-agents
+    /// flow nodes. The runtime validates options, expressions, and workflow references.
+    private static func hasFlowBody(_ raw: Any?) -> Bool {
+        guard let node = raw as? [String: Any], let kind = node["kind"] as? String else { return false }
+        switch kind {
+        case "agent":
+            return hasText(node["task"])
+        case "sequence":
+            guard let steps = node["steps"] as? [Any], !steps.isEmpty else { return false }
+            return steps.allSatisfy { hasFlowBody($0) }
+        case "parallel":
+            guard let branches = node["branches"] as? [String: Any], !branches.isEmpty else { return false }
+            return branches.values.allSatisfy { hasFlowBody($0) }
+        case "map":
+            return hasText(node["over"]) && hasFlowBody(node["body"])
+        case "loop":
+            return (node["max"] as? Int ?? 0) > 0 && hasFlowBody(node["body"])
+        case "while":
+            return hasText(node["on"]) && hasPredicate(node["condition"])
+                && (node["max"] as? Int ?? 0) > 0 && hasFlowBody(node["body"])
+        case "switch":
+            guard hasText(node["on"]), let cases = node["cases"] as? [[String: Any]], !cases.isEmpty else { return false }
+            return cases.allSatisfy { hasPredicate($0["when"]) && hasFlowBody($0["then"]) }
+                && hasFlowBody(node["else"])
+        case "value":
+            return node["value"] != nil
+        case "workflow":
+            return hasText(node["name"])
+        default:
+            return false
+        }
+    }
+
+    private static func hasText(_ raw: Any?) -> Bool {
+        guard let text = raw as? String else { return false }
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static func hasPredicate(_ raw: Any?) -> Bool {
+        guard let predicate = raw as? [String: Any] else { return false }
+        return predicate.count == 1
+    }
+
+    private static func parseLaunchMetadata(_ root: [String: Any], name: String) -> WorkflowLaunchSpec? {
         var defaults: [String: String] = [:]
         var required: Set<String> = []
         var order: [String] = []
@@ -108,7 +206,10 @@ struct WorkflowLaunchSpec: Hashable {
         if let icon = launch["icon"] as? String { spec.icon = icon }
         if let group = launch["group"] as? String { spec.groupId = group }
         if let file = launch["file"] as? [String: Any] {
-            if let kind = (file["kind"] as? String).flatMap(LaunchInputKind.init(rawValue:)) { spec.inputKind = kind }
+            if let rawKind = file["kind"] {
+                guard let name = rawKind as? String, let kind = LaunchInputKind(rawValue: name) else { return nil }
+                spec.inputKind = kind
+            }
             if let label = file["label"] as? String { spec.fileLabel = label }
             if let param = file["param"] as? String { spec.fileParam = param }
         } else if let none = launch["file"] as? String, none == "none" {
@@ -126,7 +227,8 @@ struct WorkflowLaunchSpec: Hashable {
             )
         }
         spec.samples = (launch["samples"] as? [Any] ?? []).enumerated().compactMap { index, raw in
-            guard let dict = raw as? [String: Any], let path = dict["path"] as? String else { return nil }
+            guard let dict = raw as? [String: Any], let path = dict["path"] as? String,
+                  isValidSamplePath(path) else { return nil }
             return LaunchSample(id: "\(name)-sample-\(index)", title: dict["title"] as? String ?? path, relativePath: path)
         }
         if let review = launch["review"] as? [String: Any] {
@@ -135,6 +237,17 @@ struct WorkflowLaunchSpec: Hashable {
             if let value = review["blurb"] as? String { spec.review.blurb = value }
         }
         return spec
+    }
+
+    /// A sample path names something inside the project: one or more entries
+    /// joined by single `/`, each not empty, not `.` or `..` and free of NUL.
+    /// An absolute path, a leading, trailing or doubled `/`, or a `..` that
+    /// could climb out of the project is refused, so the sample is dropped
+    /// from the launch card rather than offered.
+    static func isValidSamplePath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.utf8.contains(0) else { return false }
+        return path.split(separator: "/", omittingEmptySubsequences: false)
+            .allSatisfy { DurableFile.Entry.isValidName(String($0)) }
     }
 
     /// Fields that must be non-empty before Start (required workflow params bound to fields).

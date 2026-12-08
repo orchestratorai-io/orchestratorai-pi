@@ -3,15 +3,16 @@ description: Grow a living matter record from a batch of documents. A facts team
 trigger: when the user asks to add documents to a matter or update a matter record
 params:
   - { name: target, required: true, description: "Folder holding the new document batch" }
-  - { name: matter_record, default: "matters/matter-record.md", description: "Path of the living matter record to read and rewrite" }
+  - { name: matter_record, default: "matters/matter-record.md", description: "Path of the living matter record, outside the incoming batch folder" }
   - { name: matter_name, default: "Untitled matter", description: "Matter name" }
   - { name: run_id, default: "", description: "OrchestratorAI run id (set by the app; leave empty from the TUI)" }
 doc: |-
   Composition: inventory -> separate entity, timeline, and document-index extracts, one at a time ->
   record writer -> source validator -> attorney summary of what changed.
   Adapted from orchestratorai-local `legal/workflows/persistent-case-team`. On Pi the durable state is
-  the matter-record Markdown file, so running another batch updates the same record. The writer and
-  validator may modify only the matter-record path.
+  the matter-record Markdown file, so running another batch updates the same record. Choose a record
+  path outside the read-only incoming batch folder. The writer and validator can save only to that
+  run's record destination.
 
   ```orchestrator-launch
   title: Matters
@@ -138,8 +139,8 @@ flow:
       label: record-writer
       task: |-
         Write the updated matter record for "{params.matter_name}".
-        Write the complete merged record to exactly this path and no other file: {params.matter_record}
-        (create the directory path implicitly by writing the file; do not write anywhere else).
+        Save the complete merged record with matter_record_write. The tool uses {params.matter_record}
+        from the launch and creates the record folder if needed.
 
         MERGED ENTITIES:
         {extracted.entities}

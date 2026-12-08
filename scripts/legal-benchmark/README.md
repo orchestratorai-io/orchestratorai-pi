@@ -25,7 +25,7 @@ node scripts/legal-benchmark/run.mjs prepare \
   --evidence="$evidence" --run="$run" --case="$case_id"
 ```
 
-Use a clean Pi checkout and a fresh run ID for each attempt. The runner archives the tracked Pi project, isolates the agent configuration, sessions and SQLite journal, and takes the cooperative Ollama lock at `/tmp/orchestratorai-legal-ollama.lock` before workflow generation. Other runners using the same Ollama instance must honor the lock. The driver approves recognized synthetic workflow checkpoints. A final review checkpoint can remain pending.
+Use a clean Pi checkout and a fresh run ID for each attempt. The runner archives the tracked Pi project, isolates the agent configuration, sessions and SQLite journal, and takes the cooperative Ollama lock before workflow generation. The lock is `ollama.lock` in a per-user owner-only folder, `$ORCHESTRATORAI_LEGAL_LOCK_DIR` or `/tmp/orchestratorai-legal-<uid>` (created `0700` when missing). The runner refuses a folder that is a symlink, not yours, not mode `0700` exactly, or named with a `.` or `..` component, and refuses a lock file that is a symlink, not a `0600` regular file of yours, or not a plain PID. A live holder fails the new run at once; a lock left by a process that no longer exists is removed. Other runners using the same Ollama instance must honor the lock; from the shell, wrap them in `./scripts/ollama-lock.sh [--wait <seconds>] <command>`, which takes the same lock with the same checks and releases it on exit. The driver approves recognized synthetic workflow checkpoints. A final review checkpoint can remain pending.
 
 | Workflow | Input adapter |
 | --- | --- |
@@ -103,6 +103,41 @@ To add the retained OAI-06 P&L rejection and exact-selection controls, pass a fo
 argument containing a private JSON file with the original `source` and rejected
 `result` object. Pass `-` in the prose replay position to run only the P&L controls
 and the built-in scenarios.
+
+## Installed Deal Memo regression
+
+Run the saved Deal Memo workflow and Partner Targeted Follow-Up through the pinned Pi
+RPC launcher on macOS. The harness seeds one completed synthetic diligence parent with
+the normal journal API, then executes the full memo workflow. It checks a native section
+retry, a compound sentence with supported and unsupported market assertions, original
+source delivery to the independent auditor, and the audit-to-verifier handoff. A second
+run changes the selected input during the audit turn and must fail there. Follow-Up
+must reject a quote clipped from a compound and retain the full quote from an overlapping
+passage. It also checks that an interrupted follow-up reservation blocks another request
+at the same gate and allows a new pass after the workflow completes. The earlier saved
+pass remains available as a historical revision. Both the chat and decision services
+are scripted on the same loopback port.
+
+```sh
+scratch=$(mktemp -d)
+scratch=$(cd "$scratch" && pwd -P)
+chmod 700 "$scratch"
+mkdir -m 700 "$scratch/evidence"
+cat > "$scratch/mock.sb" <<'EOF'
+(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:61294"))
+(allow network-inbound (local ip "localhost:61294"))
+(allow network-outbound (remote ip "localhost:61294"))
+EOF
+npm_config_cache="$(npm config get cache)" \
+  sandbox-exec -f "$scratch/mock.sb" node scripts/legal-benchmark/deal-memo-rpc.mjs \
+  "$(git rev-parse HEAD)" "$scratch/evidence"
+```
+
+The harness installs only the committed locks from the npm cache. Keep its JSON receipt,
+sessions, report revisions, and journal in the private evidence directory.
 
 ## Replay
 

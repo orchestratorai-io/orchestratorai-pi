@@ -21,6 +21,34 @@ final class WorkflowCustomizationTests: XCTestCase {
         project.appendingPathComponent(".pi/workflows/\(id).yaml")
     }
 
+    @MainActor
+    func testPrepareDraftReflectsSavedWorkflowsAndRecoversAfterMissingRecipe() async throws {
+        let project = try workspace(copyRecipes: true)
+        let customizer = WorkflowCustomization(projectDirectory: project)
+        let draft = try await customizer.prepareDraft(editing: nil)
+        let saved = try customizer.save(draft)
+
+        let next = try await customizer.prepareDraft(editing: nil)
+        XCTAssertEqual(next.values.slug, "\(draft.values.slug)-2")
+        let revision = try await customizer.prepareDraft(editing: saved.id)
+        XCTAssertEqual(revision.previous, saved)
+
+        let recipeID = "contract-review"
+        let recipeURL = yaml(recipeID, in: project)
+        let recipe = try Data(contentsOf: recipeURL)
+        try FileManager.default.removeItem(at: recipeURL)
+        do {
+            _ = try await customizer.prepareDraft(editing: recipeID)
+            XCTFail("Preparing a copy requires the reviewed recipe")
+        } catch {
+            XCTAssertTrue(error is WorkflowCustomization.Problem)
+        }
+        try recipe.write(to: recipeURL)
+        let copy = try await customizer.prepareDraft(editing: recipeID)
+        XCTAssertEqual(copy.recipe.id, recipeID)
+        XCTAssertEqual(copy.values.slug, "contract-review-copy")
+    }
+
     func testOnlyReviewedTargetScopedWorkflowsCanBeDuplicated() throws {
         let eligible: Set<String> = [
             "adversarial-brief", "compliance-audit", "contract-review", "discovery-review",
@@ -260,7 +288,7 @@ final class WorkflowCustomizationTests: XCTestCase {
                 - { param: matter, label: Matter, kind: line }
               ```
             \(fence.split(separator: "\n", omittingEmptySubsequences: false).map { "  " + $0 }.joined(separator: "\n"))
-            flow: { kind: agent, profile: p }
+            flow: { kind: agent, profile: p, task: Review the document. }
             """
             let doc = try XCTUnwrap(try Yams.compose(yaml: yaml)?["doc"]?.string)
             let spec = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: yaml))
@@ -314,7 +342,7 @@ final class WorkflowCustomizationTests: XCTestCase {
         for fence in rejected {
             XCTAssertEqual(try checks(fence), [], fence)
         }
-        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: x\ndoc: |-\n  ```orchestrator-launch\n  title: X\n  file: none\n  ```\nflow: { kind: agent, profile: p }"))
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: x\ndoc: |-\n  ```orchestrator-launch\n  title: X\n  file: none\n  ```\nflow: { kind: agent, profile: p, task: Review the document. }"))
         // The runtime's block pattern finds no block in a fence with no body line, so it has no checks to read.
         let noBlock = ["no fence", "```orchestrator-guards\n```"]
         for fence in rejected {
@@ -334,6 +362,48 @@ final class WorkflowCustomizationTests: XCTestCase {
         let typed = try checks("```orchestrator-guards\nchecks:\n  - { guard: citations, record: [\"{params.target}\"] }\n```",
                                launch: "file: none")
         XCTAssertEqual(typed.first?.detail, "Dates, numbers, and quotations in the report are checked against the target input.")
+    }
+
+    func testReportChecksRejectMalformedRecordStepLists() throws {
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample\ntask: Review the document."))
+        for value in ["notes", "null", "{ label: notes }", "[notes, 3]", "[notes, null]", "[\"\"]"] {
+            let doc = """
+            ```orchestrator-guards
+            checks:
+              - { guard: severity }
+              - { guard: citations, record_steps: \(value) }
+            ```
+            """
+            XCTAssertTrue(WorkflowCustomization.hasUnreadableGuards(doc: doc, launch: launch), value)
+            XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch), [], value)
+        }
+    }
+
+    func testReportChecksPreviewOptionalAndExplicitRecordStepLists() throws {
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample\ntask: Review the document."))
+        for config in ["", ", record_steps: []"] {
+            let doc = "```orchestrator-guards\nchecks: [{ guard: citations\(config) }]\n```"
+            XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch).first?.detail,
+                           "Dates, numbers, and quotations in the report are checked against the record.")
+        }
+        let doc = "```orchestrator-guards\nchecks: [{ guard: citations, record_steps: [notes, ' review notes '] }]\n```"
+        XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch).first?.detail,
+                       "Dates, numbers, and quotations in the report are checked against the notes step's output and the  review notes  step's output.")
+    }
+
+    func testReportChecksRejectWhitespaceOnlyRecordStepLabels() throws {
+        let launch = try XCTUnwrap(WorkflowLaunchSpec.parse(yaml: "name: sample\ntask: Review the document."))
+        for label in [" ", #"\t\n"#, #"\u00a0\u0085"#] {
+            let doc = """
+            ```orchestrator-guards
+            checks:
+              - { guard: severity }
+              - { guard: citations, record_steps: [notes, "\(label)"] }
+            ```
+            """
+            XCTAssertTrue(WorkflowCustomization.hasUnreadableGuards(doc: doc, launch: launch), label)
+            XCTAssertEqual(WorkflowCustomization.reportChecks(doc: doc, launch: launch), [], label)
+        }
     }
 
     func testBlankValuesReadAsEmptyInChangeSummary() {

@@ -1,10 +1,18 @@
 #!/bin/bash
 # r <command...> — run a command inside the Terminal-hosted worker (inherits Accessibility).
-d=/tmp/pidrv
-rm -f "$d/done" "$d/out.txt" "$d/rc.txt"
+# Keep only safe PATH folders before any outside program runs (see
+# scripts/safe-path.sh; safe-path.sh here links to it, and `cp` copies it into
+# the pidrv folder with the rest). The script's folder comes from $0, not `dirname`.
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
+script_dir=${script_dir:-/}
+. "$script_dir/safe-path.sh" || exit 1
+# Owner-only harness folder (umask 077, mode 700, ours, no symlink); see pidrv-dir.sh.
+. "$script_dir/pidrv-dir.sh" || exit 1
+d=$PIDRV_DIR
+rm -f "$d/done" "$d/out.txt" "$d/rc.txt" "$d/in.sh.tmp"
 printf '%q ' "$@" > "$d/in.sh.tmp"
 printf '\n' >> "$d/in.sh.tmp"
-mv "$d/in.sh.tmp" "$d/in.sh"
+mv -f "$d/in.sh.tmp" "$d/in.sh"
 for i in $(seq 1 ${R_TIMEOUT:-900}); do [ -f "$d/done" ] && break; sleep 1; done
 if [ ! -f "$d/done" ]; then echo "R_TIMEOUT"; exit 99; fi
 cat "$d/out.txt"

@@ -1,5 +1,5 @@
 /**
- * The run journal and the start/resume commands, kept apart from index.ts so
+ * The run journal and the start/resume/stop commands, kept apart from index.ts so
  * they can be tested without Pi (see test/journal.test.ts). index.ts wires
  * them to Pi's event bus and the `/orchestrator` command.
  *
@@ -11,9 +11,10 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { RunRow, RunStore } from "./store.ts";
+import type { EventInsert, RunRow, RunStore } from "./store.ts";
 import { bindInventory, completeHandoff, hasPinnedInventory } from "./diligence-boundary.ts";
 import { readPinnedSources } from "./follow-up-sources.ts";
+import { CORRUPT_FLOW, CORRUPT_PARAMS, CorruptRecordError, isRecord, parseStoredObject } from "./stored-json.ts";
 
 /** How often the owning Pi refreshes `heartbeat_at` for the runs it drives. */
 export const HEARTBEAT_MS = 30_000;
@@ -194,7 +195,8 @@ function escapeBraces(value: unknown): unknown {
 function substituteParams(node: unknown, params: Record<string, string>, switchParams: { binding: string; used: boolean }): unknown {
   if (typeof node === "string") {
     return node.replace(/\{params\.([A-Za-z0-9_-]+)\}/g, (whole, name: string) =>
-      name in params ? (escapeBraces(params[name]) as string) : whole,
+      // Only a saved or default parameter: `{params.constructor}` is not `Object.prototype.constructor`.
+      Object.hasOwn(params, name) ? (escapeBraces(params[name]) as string) : whole,
     );
   }
   if (Array.isArray(node)) return node.map((n) => substituteParams(n, params, switchParams));
@@ -229,18 +231,24 @@ function substituteParams(node: unknown, params: Record<string, string>, switchP
  */
 export function buildResumeFlow(run: RunRow, completed: Map<number, unknown>, overrides: Map<number, unknown>, projectDir?: string) {
   if (!run.flow_json) throw new Error("run has no stored flow (started before resume support)");
-  const flow = JSON.parse(run.flow_json) as {
+  const flow = parseStoredObject(run.flow_json, CORRUPT_FLOW) as {
     kind: string;
     body?: { kind: string; steps?: unknown[] };
     steps?: unknown[];
     paramDefs?: { name: string; default?: string }[];
   };
+  const paramDefs = flow.paramDefs ?? [];
+  if (!Array.isArray(paramDefs) || !paramDefs.every(param => isRecord(param) && typeof param.name === "string")) {
+    throw new CorruptRecordError(CORRUPT_FLOW);
+  }
   const root = flow.kind === "workflow" ? flow.body : flow;
   if (!root || typeof root.kind !== "string") throw new Error("run has no resumable flow");
   // A single-node root (kb-query is one agent, not a sequence) is a one-step sequence:
   // nothing before it can have completed, so resume simply runs that node again.
   const steps = (root.kind === "sequence" ? root.steps : [root]) as Array<{ as?: string; body?: { task?: string } }>;
   if (!Array.isArray(steps)) throw new Error("run has no resumable flow");
+  if (!steps.every(isRecord)) throw new CorruptRecordError(CORRUPT_FLOW);
+  const savedParams = parseStoredObject(run.params_json, CORRUPT_PARAMS);
   let resumeAt = 0;
   while (resumeAt < steps.length && (overrides.has(resumeAt) || completed.has(resumeAt))) resumeAt++;
   if (resumeAt >= steps.length) throw new Error("nothing to resume: every step already completed");
@@ -257,8 +265,8 @@ export function buildResumeFlow(run: RunRow, completed: Map<number, unknown>, ov
     const inventory = bindInventory(valueAt(inventoryIndex), projectDir, projectDir, pins, pinnedInventory);
     if (findingsIndex >= 0 && findingsIndex < resumeAt) completeHandoff(inventory, valueAt(findingsIndex));
   }
-  const defaults = (flow.paramDefs ?? []).map(param => [param.name, param.default ?? ""]);
-  const params = { ...Object.fromEntries(defaults), ...JSON.parse(run.params_json) } as Record<string, string>;
+  const defaults = paramDefs.map(param => [param.name, param.default ?? ""]);
+  const params = { ...Object.fromEntries(defaults), ...savedParams } as Record<string, string>;
   const rebinds = [];
   for (let i = 0; i < resumeAt; i++) {
     const as = steps[i].as;
@@ -393,6 +401,14 @@ export class Journal {
     this.store()?.releaseOwnedRuns(this.pid);
   }
 
+  private retirePiRun(piRunId: string): void {
+    this.headers.delete(piRunId);
+    forgetNodeNames(piRunId);
+    this.piToLocal.delete(piRunId);
+    this.finishedPi.add(piRunId);
+    if (this.finishedPi.size > 1000) this.finishedPi.delete(this.finishedPi.values().next().value!);
+  }
+
   // Resolve (or lazily create) the local run row for a pi-agents run id.
   private localRunFor(event: TraceEvent, db: RunStore): RunRow | undefined {
     const piRunId = event.type === "run_created" ? event.run?.id : event.runId;
@@ -438,6 +454,8 @@ export class Journal {
     const db = this.store();
     if (!db || typeof event?.type !== "string") return;
 
+    const piRunId = event.type === "run_created" ? event.run?.id : event.runId;
+    if (piRunId && this.finishedPi.has(piRunId)) return;
     if (event.type === "run_created" && event.run) this.headers.set(event.run.id, event.run);
     const run = this.localRunFor(event, db);
     if (!run) return;
@@ -468,7 +486,7 @@ export class Journal {
     // completions again would file them under a wrong step number whenever an
     // earlier step has no `as`, and would turn an override into the stored value.
     const rebind = typeof label === "string" && label.startsWith("resume:");
-    db.appendEvent({
+    const entry: EventInsert = {
       runId: run.id,
       type: event.type,
       at: event.at,
@@ -481,27 +499,83 @@ export class Journal {
       detail: detail ?? (event.type === "node_session" ? event.sessionFile : undefined),
       value: event.type === "node_completed" ? event.value : undefined,
       stepIndex: event.type === "node_completed" && !rebind ? topLevelStepIndex(event.path, run.resume_offset, run.resume_rebinds ?? 0) : undefined,
-    });
+    };
 
     if (event.type === "run_completed") {
       const header = this.headers.get(event.runId ?? "");
       const status = (event.status ?? "failed") as "completed" | "failed" | "stopped";
       // The header is gone if this Pi never saw run_created; the row kept the run's `display`.
       const markdown = presentResult(event.value, header?.display ?? run.display ?? undefined);
-      // The finished mark and the final review (or the cancelled gates) land together.
-      db.finishRun(
-        run.id,
-        { status, error: event.error, resultMarkdown: markdown, resultJson: jsonText(event.value), agents: event.agents, at: event.at },
-        { checkpointId: randomUUID() },
-      );
-      this.headers.delete(event.runId ?? "");
-      forgetNodeNames(event.runId);
-      if (event.runId) {
-        this.piToLocal.delete(event.runId);
-        this.finishedPi.add(event.runId);
-        if (this.finishedPi.size > 1000) this.finishedPi.delete(this.finishedPi.values().next().value!);
-      }
+      db.transaction(() => {
+        db.appendEvent(entry);
+        db.finishRun(
+          run.id,
+          { status, error: event.error, resultMarkdown: markdown, resultJson: jsonText(event.value), agents: event.agents, at: event.at },
+          { checkpointId: randomUUID() },
+        );
+      });
+      if (event.runId) this.retirePiRun(event.runId);
+    } else {
+      db.appendEvent(entry);
     }
+  }
+
+  async stop(db: RunStore, input: Record<string, unknown>, stopEngine: (piRunId: string) => Promise<void | "not_live">): Promise<Reply> {
+    const runId = typeof input.runId === "string" ? input.runId : "";
+    const reason = "Stopped by the user.";
+    const piRunId = db.transaction(() => {
+      const row = db.getRun(runId);
+      // The app can mark a row stopped while this Pi still drives the engine run.
+      if (!row?.pi_run_id || row.status === "completed" || row.status === "failed"
+        || this.piToLocal.get(row.pi_run_id) !== runId) {
+        throw new Error(`no live run '${runId}'`);
+      }
+      if (db.cancelPendingCheckpoints(runId, reason) > 0) {
+        db.appendEvent({ runId, type: "run_interrupted", summary: "Pending checkpoints cancelled", detail: reason });
+      }
+      return row.pi_run_id;
+    });
+    // The abort can immediately produce a terminal event. Commit the user interruption first.
+    let notLive = false;
+    let detail: string;
+    try {
+      notLive = await stopEngine(piRunId) === "not_live";
+      if (!notLive) return { ok: true, op: "stop", runId };
+      detail = "Pi reports that the engine run is no longer live.";
+    } catch (error) {
+      detail = error instanceof Error ? error.message : String(error);
+    }
+
+    const failure = { ok: false, op: "stop", runId };
+    const row = db.getRun(runId);
+    if (this.piToLocal.get(piRunId) !== runId || row?.pi_run_id !== piRunId) {
+      const message = this.finishedPi.has(piRunId) ? "The run already finished." : "This Pi no longer drives that run.";
+      return { ...failure, error: `Pi did not confirm Stop. ${message} ${detail}` };
+    }
+    if (row.status === "completed" || row.status === "failed") {
+      this.retirePiRun(piRunId);
+      return { ...failure, error: `Pi did not confirm Stop. The run already finished. ${detail}` };
+    }
+
+    try {
+      db.transaction(() => {
+        db.appendEvent({ runId, type: "run_stop_failed", summary: "Pi did not confirm Stop", detail });
+        // An explicit "not live" response lets us release ownership even if a
+        // terminal event is missing. The journal has no result to recover.
+        if (notLive) {
+          db.cancelPendingCheckpoints(runId, reason);
+          db.markFinished(runId, { status: "stopped", error: detail });
+        }
+      });
+    } catch (error) {
+      const journalError = error instanceof Error ? error.message : String(error);
+      return { ...failure, error: `Pi did not confirm Stop. Retry Stop. ${detail} Could not record the Stop outcome. ${journalError}` };
+    }
+    if (notLive) {
+      this.retirePiRun(piRunId);
+      return { ...failure, error: `${detail} You can resume the run.` };
+    }
+    return { ...failure, error: `Pi did not confirm Stop. If the run is still active, retry Stop. ${detail}` };
   }
 
   async start(db: RunStore, input: Record<string, unknown>, fallbackModel: string | undefined): Promise<Reply> {

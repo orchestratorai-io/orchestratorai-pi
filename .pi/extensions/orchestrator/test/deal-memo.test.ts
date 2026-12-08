@@ -9,7 +9,7 @@ import { parse } from "yaml";
 import { registerDealMemoHandoff } from "../deal-memo-handoff.ts";
 import { registerReportGrounding } from "../report-grounding.ts";
 import { Journal } from "../journal.ts";
-import { sectionResult } from "../deal-memo-result.ts";
+import { registerDealMemoResult, sectionResult } from "../deal-memo-result.ts";
 import { attachPassages, quotedLines, sourcePassages, registerSourcePassages } from "../source-passages.ts";
 
 import { RunStore } from "../store.ts";
@@ -63,6 +63,70 @@ test("Deal Memo reviews the synthesis before finalization and guards the origina
   assert.equal(exportStep.as, "report");
 });
 
+test("Deal Memo audits recommendations, not only facts, and the verifier applies those corrections", () => {
+  // The audit ends with its own RECOMMENDATIONS section after the factual review.
+  const recommendations = audit.task.indexOf("`RECOMMENDATIONS` heading");
+  assert.ok(recommendations > audit.task.indexOf("Track the same claim wherever it recurs."), "recommendation audit follows the factual audit");
+  assert.ok(recommendations < audit.task.indexOf("{pre_draft}"));
+  const checks = audit.task.slice(recommendations);
+  // Each recommendation is checked against the documented term it would change, the rest of
+  // the memo, express source instructions, and its own factual premise.
+  assert.match(checks, /Recommendation:`, `Proposed fallback\s+language:`, must-have, fallback, tradeable concession, and executive-summary action/);
+  assert.match(checks, /1\. Direction:[\s\S]+better or worse off than that term[\s\S]+gives up\s+a protection the documented term already provides/);
+  assert.match(checks, /2\. Consistency:[\s\S]+another recommendation, the\s+executive summary, or the negotiation strategy/);
+  assert.match(checks, /3\. Source instructions:[\s\S]+how, where, or when a term is to be settled/);
+  assert.match(checks, /4\. Premise:[\s\S]+which cap,\s+basket, carve-out, escrow, or condition applies and what triggers it/);
+  assert.match(checks, /corrected client-protective recommendation or recommend removal/);
+  assert.match(checks, /No recommendation corrections/);
+  // Room for the extra section without a forced retry; the audit stays an internal aid.
+  assert.equal(audit.json.maxLength, 12000);
+  assert.deepEqual(audit.tools, []);
+
+  // The verifier applies the flags and does not invent mechanics while correcting.
+  const apply = verifier.task.indexOf("Resolve each RECOMMENDATIONS flag");
+  assert.ok(apply > verifier.task.indexOf("{claim_audit}") && apply < verifier.task.indexOf("{pre_draft}"));
+  const applied = verifier.task.slice(apply);
+  assert.match(applied, /worse for\s+the represented party than the documented term it would replace/);
+  assert.match(applied, /reconcile a flagged\s+contradiction to the one source-supported position in every section/);
+  assert.match(applied, /never add a trigger, condition, sequence, or cap interaction the source does not state/);
+
+  // Workflow-local: the shared auditor used by Due Diligence and summaries is unchanged in scope.
+  const auditor = readFileSync(new URL("../../../agents/legal-claim-auditor.md", import.meta.url), "utf8");
+  assert.doesNotMatch(auditor, /RECOMMENDATIONS/);
+});
+
+test("Deal Memo synthesis checks every market assertion in a sentence", t => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-memo-market-"));
+  const db = new RunStore(cwd);
+  t.after(() => { db.close(); rmSync(cwd, { recursive: true, force: true }); });
+  const source = "The warranty terms follow industry practice and the insurance terms follow market practice.";
+  const unsupported = "the liability cap reflects market expectations";
+  const original = "agreement.md";
+  const exported = "export.md";
+  const parentExport = "# Due diligence - Synthetic transaction\n\nThe warranty and insurance terms were reviewed.";
+  writeFileSync(path.join(cwd, original), source);
+  writeFileSync(path.join(cwd, exported), parentExport);
+  db.createRun({ id: "parent", workflow: "due-diligence", title: "Diligence", params: { target: original } });
+  db.finishRun("parent", { status: "completed", resultMarkdown: parentExport }, { checkpointId: "parent-final" });
+  db.createRun({ id: "memo", workflow: "deal-memo", title: "Memo", params: { target: exported, parent_run_id: "parent" } });
+
+  const handlers = new Map<string, Function>();
+  registerReportGrounding({ on: (name: string, hook: Function) => handlers.set(name, hook) } as any, () => db);
+  const ctx = { cwd, sessionManager: { getSessionFile: () => undefined, getSessionDir: () => cwd } };
+  handlers.get("before_agent_start")!({ prompt: synthesis.task.replace("{params.run_id}", "memo") }, ctx);
+  const submit = (body: string) => handlers.get("tool_call")!({
+    toolName: "pi_agents_submit_result", input: { result: "## Executive summary\n\n" + body },
+  }, ctx);
+
+  assert.equal(submit(source), undefined);
+  const mixed = submit(`${source.slice(0, -1)}, but ${unsupported}.`);
+  assert.equal(mixed?.block, true);
+  assert.match(mixed.reason, /semantic abstention attempt 1\/2/);
+  assert.match(mixed.reason, /"market expectations"/);
+  assert.doesNotMatch(mixed.reason, /"industry practice"|"market practice"/);
+  assert.equal(submit(source), undefined);
+});
+
 test("Conditions Precedent prose uses the native submission tool only after structural checks", () => {
   const heading = "Conditions Precedent";
   const complete = "## Conditions Precedent\n\n**Material findings:**\n- Consent is outstanding. [R-1]";
@@ -73,6 +137,45 @@ test("Conditions Precedent prose uses the native submission tool only after stru
     complete + "\n## Covenants\nExtra section.",
     complete + "x".repeat(7500),
   ]) assert.equal(sectionResult(invalid, heading), undefined);
+});
+
+test("Deal Memo section submissions enforce the same structure on both result paths", () => {
+  const handlers = new Map<string, Function>();
+  registerDealMemoResult({
+    on: (name: string, hook: Function) => handlers.set(name, hook),
+    getActiveTools: () => ["pi_agents_submit_result"],
+  } as any, () => {});
+  const start = (prompt: string) => handlers.get("before_agent_start")!({ prompt });
+  const submit = (input: unknown, toolName = "pi_agents_submit_result") =>
+    handlers.get("tool_call")?.({ toolName, input });
+  const prose = (text: string) => handlers.get("message_end")!({
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] },
+  });
+  const valid = "## Conditions Precedent\r\n\r\nConsent remains outstanding.\r\n### Action\r\nRequest written consent.";
+  const extraSection = valid + "\r\n## Covenants\r\nRequest the covenant schedule.";
+  assert.match(extraSection, new RegExp(sections.branches.conditions.json.pattern));
+
+  start("Section result: Conditions Precedent\nDeal Memo handoff: section memo\n");
+  assert.equal(prose(extraSection), undefined);
+  assert.equal(submit({ result: extraSection })?.block, true);
+  assert.equal(submit({ result: valid }), undefined);
+  const withCode = valid + "\r\n```text\r\n## Label in a source excerpt\r\n```";
+  assert.equal(submit({ result: withCode }), undefined);
+  const adapted = prose(valid).message.content[0];
+  assert.equal(adapted.arguments.result, valid);
+  assert.equal(submit(adapted.arguments), undefined);
+
+  start(RESULT_RECOVERY_PROMPT);
+  assert.equal(submit({ result: extraSection })?.block, true);
+  assert.equal(submit({ result: valid }), undefined);
+  assert.equal(submit({ error: { reason: "Pinned input changed." } }), undefined);
+  assert.equal(submit({ result: extraSection }, "another_tool"), undefined);
+
+  start("Deal Memo handoff: synthesis memo\n");
+  assert.equal(submit({ result: extraSection }), undefined);
+  start("Section result: Conditions Precedent\nDeal Memo handoff: section memo\n");
+  handlers.get("session_shutdown")!();
+  assert.equal(submit({ result: extraSection }), undefined);
 });
 
 test("source passages preserve verbatim wording, replace model copies, and surface gaps", () => {
@@ -89,11 +192,46 @@ test("source passages preserve verbatim wording, replace model copies, and surfa
   assert.ok(parent.endsWith(evidence));
 });
 
+test("pinned source excerpts distinguish undecodable documents from scan limits", t => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-excerpt-encoding-"));
+  const db = new RunStore(cwd);
+  t.after(() => { db.close(); rmSync(cwd, { recursive: true, force: true }); });
+  mkdirSync(path.join(cwd, "room"));
+  const file = path.join(cwd, "room", "notes.txt");
+  const excerpt = "> Résumé of the closing meeting.\n";
+  const passages = (id: string, target: string) => {
+    db.createRun({ id, workflow: "due-diligence", title: id, params: { target } });
+    return sourcePassages(db.diligenceSourceContext(db.getRun(id)!));
+  };
+  writeFileSync(file, excerpt, "latin1");
+  const unreadable = passages("unreadable", "room");
+  assert.match(unreadable, /No verbatim excerpts could be established/);
+  assert.match(unreadable, /could not be read as UTF-8/);
+  assert.doesNotMatch(unreadable, /source scan limits|closing meeting/);
+
+  writeFileSync(path.join(cwd, "room", "agreement.md"), "> The signed agreement requires written consent.\n");
+  const mixed = passages("mixed", "room");
+  assert.match(mixed, /> The signed agreement requires written consent\./);
+  assert.match(mixed, /could not be read as UTF-8/);
+  assert.doesNotMatch(mixed, /No verbatim excerpts|source scan limits|closing meeting/);
+
+  writeFileSync(file, excerpt, "utf8");
+  const readable = passages("readable", "room");
+  assert.match(readable, /> Résumé of the closing meeting\./);
+  assert.doesNotMatch(readable, /Source gap/);
+
+  writeFileSync(path.join(cwd, "room", "long.md"), "> " + "a".repeat(301) + "\n");
+  const limited = passages("limited", "room");
+  assert.match(limited, /omitted by the source scan limits/);
+  assert.doesNotMatch(limited, /could not be read as UTF-8/);
+});
+
 test("both diligence report headers replace excerpts using the journaled session's pin", t => {
   const cwd = mkdtempSync(path.join(tmpdir(), "pi-diligence-excerpts-"));
   const db = new RunStore(cwd);
   t.after(() => { db.close(); rmSync(cwd, { recursive: true, force: true }); });
-  const source = "> Pinned synthetic excerpt.\n";
+  const source = "The parties retained the signed correspondence.\n".repeat(1200) + "> Pinned synthetic excerpt.\n";
+  assert.ok(Buffer.byteLength(source) > 50 * 1024);
   writeFileSync(path.join(cwd, "pinned.md"), source);
   writeFileSync(path.join(cwd, "other.md"), "> Unrelated synthetic excerpt.\n");
   db.createRun({ id: "diligence", workflow: "due-diligence", title: "Diligence", params: { target: "pinned.md" } });
@@ -115,7 +253,7 @@ test("both diligence report headers replace excerpts using the journaled session
     const { result } = submit("report-session");
     assert.ok(result.endsWith(
       `Source: pinned.md (SHA-256 ${createHash("sha256").update(source).digest("hex")})\n\n> Pinned synthetic excerpt.`));
-    assert.doesNotMatch(result, /Draft placeholder|Unrelated synthetic excerpt/);
+    assert.doesNotMatch(result, /Draft placeholder|Unrelated synthetic excerpt|Source gap/);
     assert.match(submit("unassociated-session").result, /Source gap/);
     assert.doesNotMatch(submit("unassociated-session").result, /excerpt\.\s*$/);
     assert.equal(submit("report-session", "x".repeat(25950)).outcome.block, true);
@@ -186,6 +324,7 @@ test("Deal Memo binds the selected input to one completed export, including acro
   assert.doesNotMatch(audited, /First excerpt/);
   assert.match(start("Deal Memo handoff: synthesis memo-b").message.content, /Pinned original from independent\.md/);
   assert.equal(start("Deal Memo handoff: report memo-b"), undefined);
+  assert.equal(start(audit.task.replace("{params.run_id}", "memo-b")), undefined);
   const groundingHandlers = new Map<string, Function>();
   registerReportGrounding({ on: (name: string, hook: Function) => groundingHandlers.set(name, hook) } as any, () => db);
   const startGrounding = groundingHandlers.get("before_agent_start")!;
@@ -218,10 +357,12 @@ test("Deal Memo binds the selected input to one completed export, including acro
   // A different valid export reaches neither synthesis nor finalization, even if
   // substituted only after the tool submission turn has started.
   const otherInput = db.getRun("parent-b")!.result_markdown!;
-  for (const stage of ["intake", "synthesis", "review", "report", "guards"]) {
+  for (const stage of ["intake", "synthesis", "review", "audit", "report", "guards"]) {
     const id = `swap-${stage}`;
+    const prompt = stage === "audit" ? audit.task.replace("{params.run_id}", id) : `Deal Memo handoff: ${stage} ${id}`;
     memo(id, "parent-a");
-    start(`Deal Memo handoff: ${stage} ${id}`);
+    start(prompt);
+    if (stage === "audit") start(RESULT_RECOVERY_PROMPT);
     writeFileSync(path.join(cwd, `${id}.md`), otherInput);
     const refused = submit("# Memo");
     assert.equal(refused.result, undefined);
@@ -229,7 +370,7 @@ test("Deal Memo binds the selected input to one completed export, including acro
     const assistant = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Draft" }] };
     const message = handlers.get("message_end")!({ message: assistant }, ctx);
     assert.match(message.message.content[0].arguments.error.reason, /pinned identity and digest/);
-    assert.throws(() => start(`Deal Memo handoff: ${stage} ${id}`), /pinned identity and digest/);
+    assert.throws(() => start(prompt), /pinned identity and digest/);
   }
 
   const wrong = memo("wrong", "parent-a", otherInput);

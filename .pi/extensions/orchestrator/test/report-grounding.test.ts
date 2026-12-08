@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -783,4 +784,68 @@ test("claim audits receive pinned originals and block if the pin changes", t => 
   assert.equal(submit(input, ctx), undefined);
   writeFileSync(packet, "A changed original.");
   assert.match(submit(input, ctx)?.reason ?? "", /fail-closed/);
+});
+
+for (const [label, separator] of [["CR-only", "\r"], ["unbroken OCR", " "]]) {
+  test(`claim audits preserve bounded evidence from ${label} records with the original digest`, t => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "pi-claim-audit-long-"));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const name = "lease.txt";
+    const early = "The lessor received the dépôt.";
+    const middle = "The original ledger remains in storage.";
+    const late = "The parties signed the résumé of amendments.";
+    const page = ("Scanned lease annex for the café. 📄" + separator).repeat(1024);
+    const original = "\uFEFF" + [early, page + middle + separator + page, late].join(separator) + separator;
+    const digest = createHash("sha256").update(original).digest("hex");
+    writeFileSync(path.join(cwd, name), original);
+    const manifest = createSourceManifest(cwd, { workflow: "contract-review", params: { target: name } });
+    const run = { workflow: "contract-review", source_manifest_json: manifest };
+    const handlers = new Map<string, Function>();
+    registerReportGrounding({ on: (event: string, fn: Function) => handlers.set(event, fn) } as any,
+      () => ({ projectDir: cwd, runForSession: () => run }) as any);
+    const ctx = { cwd, sessionManager: { getSessionFile: () => "audit-session", getSessionDir: () => cwd } };
+    const { message } = handlers.get("before_agent_start")!({ prompt: `Claim audit: contract-review ${name}\nReview the draft.` }, ctx);
+    const brief: string = message.content;
+    assert.equal(message.customType, "orchestrator:claim-audit-sources");
+    assert.ok(Buffer.byteLength(original) > 48 * 1024);
+    assert.ok(Buffer.byteLength(brief) <= 48 * 1024);
+    const start = `--- SOURCE: ${name} ---\nOriginal SHA-256: ${digest}\n`;
+    const end = `\n--- END SOURCE: ${name} ---`;
+    assert.ok(brief.includes(early) && brief.includes(late), "the excerpt must include evidence from both ends");
+    assert.ok(brief.includes(start), "the excerpt must identify its original bytes");
+    const excerpt = brief.split(start)[1].split(end)[0];
+    const [head, tail] = excerpt.split("\n[Source text omitted by byte budget.]\n");
+    assert.ok(head.startsWith(early));
+    assert.ok(tail.endsWith(late));
+    assert.ok(original.trim().startsWith(head));
+    assert.ok(original.trim().endsWith(tail));
+    assert.ok(!excerpt.includes(middle));
+    if (separator === "\r") {
+      assert.ok(head.endsWith(page.split(separator)[0]));
+      assert.ok(tail.startsWith(page.split(separator)[0]));
+    }
+    assert.match(brief, /1 source\(s\) excerpted, 0 omitted/);
+  });
+}
+
+test("validateReportGrounding never reads a date across two separate sources", () => {
+  const notice = { name: "room/01-notice.md", text: "# Notice\nRenewal fees were last reset in March" };
+  const schedule = { name: "room/02-schedule.md", text: "2026 fees are listed in the attached schedule." };
+  const draft = "# Review\n## Analysis\nRenewal fees were last reset in March 2026.";
+  const dates = (docs: { name: string; text: string }[]) =>
+    validateReportGrounding(draft, docs, { checkChecklist: false }).filter((issue) => issue.kind === "date");
+  assert.equal(dates([notice, schedule]).length, 1, "\"in March\" + \"2026 fees\" is not March 2026");
+  // One source that states the month and year, even at its very end or start, still grounds it.
+  assert.equal(dates([{ ...notice, text: notice.text + " 2026" }, schedule]).length, 0);
+  assert.equal(dates([notice, { ...schedule, text: "March 2026 fees are listed in the attached schedule." }]).length, 0);
+});
+
+test("validateReportGrounding never reads an attachment reference across two separate sources", () => {
+  const terms = { name: "room/01-terms.md", text: "# Terms\nPricing is set out in Exhibit" };
+  const annex = { name: "room/02-annex.md", text: "B volumes are reviewed quarterly." };
+  const draft = "# Review\n## Analysis\nPricing is set out in Exhibit B.";
+  const missing = (docs: { name: string; text: string }[]) =>
+    validateReportGrounding(draft, docs, { checkChecklist: false }).filter((issue) => /Exhibit B/.test(issue.message));
+  assert.equal(missing([terms, annex]).length, 1);
+  assert.equal(missing([{ ...terms, text: terms.text + " B." }, annex]).length, 0);
 });

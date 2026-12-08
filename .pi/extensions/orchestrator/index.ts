@@ -42,6 +42,7 @@ import { Journal } from "./journal.ts";
 import { ExtensionRuntime } from "./runtime.ts";
 import { DecisionClient, runRubric, type Rubric } from "./decisions/index.ts";
 import { guardBlock, validateSpec, runGuards, type GuardContext, type GuardSpec } from "./guards.ts";
+import { readWorkflowFile } from "./bounded-file.ts";
 import { attorneyGate, consoleAttached, gateRun, sleep, SKIPPED } from "./gate.ts";
 import { ollamaThinkingPayload } from "./ollama-thinking.ts";
 import { registerSourcePassages } from "./source-passages.ts";
@@ -52,6 +53,8 @@ import { runFollowUp } from "./follow-up.ts";
 import { registerDiligenceEvidence } from "./diligence-evidence.ts";
 import { diligenceEvidenceRecord, registerDiligenceAnalyst } from "./diligence-analyst.ts";
 import { registerReportGrounding } from "./report-grounding.ts";
+import { MATTER_RECORD_TOOL, matterRecordLaunch, writeMatterRecord } from "./matter-record-write.ts";
+import { CORRUPT_PARAMS, parseStoredObject } from "./stored-json.ts";
 
 const CALLER = "orchestratorai";
 const REPLY_TYPE = "orchestrator:reply";
@@ -109,7 +112,15 @@ function piAgentsBus(pi: any) {
   return {
     start: (params: { workflow?: string; flow?: unknown; params?: Record<string, string>; label?: string; display?: string }) =>
       request<{ runId: string; warnings?: string[] }>("start", params),
-    stop: (runId: string) => request("stop", { runId }),
+    async stop(runId: string): Promise<void | "not_live"> {
+      try {
+        await request("stop", { runId });
+      } catch (error) {
+        // pi-agents 0.21 reports a missing live controller through this RPC error.
+        if (error instanceof Error && error.message === `run '${runId}' is not live`) return "not_live";
+        throw error;
+      }
+    },
     onRunEvent: (handler: (event: unknown) => void) =>
       pi.events.on(RUN_EVENT_CHANNEL, (envelope: any) => {
         if (envelope?.event) handler(envelope.event);
@@ -146,6 +157,24 @@ export default function orchestrator(pi: any) {
   pi.on("before_provider_request", ({ payload }: { payload: unknown }, ctx: any) =>
     ollamaThinkingPayload(payload, ctx.model, pi.getThinkingLevel()));
   if (process.env.PI_AGENTS_DEPTH) {
+    // Only the matter writer and validator opt into this tool. Its input is
+    // the complete record text. The destination comes from the run journal.
+    pi.registerTool({
+      name: MATTER_RECORD_TOOL,
+      label: "Write matter record",
+      description: "Save the complete living matter record to the destination selected when this intake was launched.",
+      defaultActive: false,
+      parameters: Type.Object({ content: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+      async execute(_id, { content }, signal, _onUpdate, ctx) {
+        signal?.throwIfAborted();
+        const dir = ctx.sessionManager.getSessionDir();
+        const db = openStore(ctx.cwd);
+        const piRunId = path.basename(dir);
+        const run = path.basename(path.dirname(dir)) === "pi-agents" ? db.findRunByPiId(piRunId) : undefined;
+        writeMatterRecord(matterRecordLaunch(db.projectDir, piRunId, run), content);
+        return { content: [{ type: "text", text: "Saved the living matter record." }], details: {} };
+      },
+    });
     registerRequiredSource(pi);
     const selectExact = registerDiligenceAnalyst(pi, openStore);
     pi.registerTool({
@@ -277,12 +306,8 @@ export default function orchestrator(pi: any) {
           }
           case "stop": {
             const input = parseJsonArg(rawJson);
-            const runId = typeof input.runId === "string" ? input.runId : "";
-            const row = db.getRun(runId);
-            if (!row?.pi_run_id) throw new Error(`no live run '${runId}'`);
-            await agents.stop(row.pi_run_id);
-            db.cancelPendingCheckpoints(row.id, "Stopped by the user.");
-            reply({ ok: true, op: "stop", runId });
+            correlation = { runId: input.runId };
+            reply(await journal.stop(db, input, agents.stop));
             return;
           }
           default:
@@ -413,8 +438,7 @@ export default function orchestrator(pi: any) {
       if (!run) return fallback("No OrchestratorAI run was found, so the guards could not read the report.");
 
       try {
-        const file = path.join(projectDir, ".pi", "workflows", `${run.workflow}.yaml`);
-        const block = guardBlock(fs.readFileSync(file, "utf8"));
+        const block = guardBlock(readWorkflowFile(projectDir, run.workflow));
         if (!block) return fallback(`Workflow '${run.workflow}' declares no guards.`);
         const YAML = (await import("yaml")).default;
         spec = validateSpec(YAML.parse(block));
@@ -447,8 +471,13 @@ export default function orchestrator(pi: any) {
         if (!spec.checklist_version) return fallback(`The decision model is not available (${message}).`);
         guardCtx = { decisionUnavailable: message };
       }
-      let runParams: Record<string, unknown> = {};
-      try { runParams = JSON.parse(run.params_json) as Record<string, unknown>; } catch { /* none */ }
+      let runParams: Record<string, unknown>;
+      try {
+        runParams = parseStoredObject(run.params_json, CORRUPT_PARAMS);
+      } catch {
+        // Guards that read the record from a parameter would otherwise run without it.
+        return fallback("The run's saved parameters are unreadable.");
+      }
       let memo;
       try {
         if (run.workflow === "deal-memo") memo = db.verifyDealMemoHandoff(run);
