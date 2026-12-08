@@ -44,7 +44,7 @@ import { DecisionClient, runRubric, type Rubric } from "./decisions/index.ts";
 import { guardBlock, validateSpec, runGuards, type GuardContext, type GuardSpec } from "./guards.ts";
 import { readWorkflowFile } from "./bounded-file.ts";
 import { attorneyGate, consoleAttached, gateRun, sleep, SKIPPED } from "./gate.ts";
-import { ollamaThinkingPayload } from "./ollama-thinking.ts";
+import { ollamaRequestPayload } from "./ollama-thinking.ts";
 import { registerSourcePassages } from "./source-passages.ts";
 import { registerDealMemoHandoff } from "./deal-memo-handoff.ts";
 import { registerDealMemoResult } from "./deal-memo-result.ts";
@@ -53,6 +53,7 @@ import { runFollowUp } from "./follow-up.ts";
 import { registerDiligenceEvidence } from "./diligence-evidence.ts";
 import { diligenceEvidenceRecord, registerDiligenceAnalyst } from "./diligence-analyst.ts";
 import { registerReportGrounding } from "./report-grounding.ts";
+import { registerSubmissionShape } from "./submission-shape.ts";
 import { MATTER_RECORD_TOOL, matterRecordLaunch, writeMatterRecord } from "./matter-record-write.ts";
 import { CORRUPT_PARAMS, parseStoredObject } from "./stored-json.ts";
 
@@ -155,7 +156,7 @@ export default function orchestrator(pi: any) {
   const rt = runtime;
 
   pi.on("before_provider_request", ({ payload }: { payload: unknown }, ctx: any) =>
-    ollamaThinkingPayload(payload, ctx.model, pi.getThinkingLevel()));
+    ollamaRequestPayload(payload, ctx.model, pi.getThinkingLevel()));
   if (process.env.PI_AGENTS_DEPTH) {
     // Only the matter writer and validator opt into this tool. Its input is
     // the complete record text. The destination comes from the run journal.
@@ -175,6 +176,8 @@ export default function orchestrator(pi: any) {
         return { content: [{ type: "text", text: "Saved the living matter record." }], details: {} };
       },
     });
+    // First result-tool hook: a malformed envelope is answered before any content check.
+    registerSubmissionShape(pi);
     registerRequiredSource(pi);
     const selectExact = registerDiligenceAnalyst(pi, openStore);
     pi.registerTool({

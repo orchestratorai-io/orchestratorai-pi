@@ -11,6 +11,7 @@ import { drive, model, modelInfo, setup, verifyJournalFiles } from './runtime.mj
 import { evidenceChild, openEvidence } from './evidence.mjs';
 import { withSafePath } from './safe-path.mjs';
 import { acquireLaneLock } from './lane-lock.mjs';
+import { anchorVerdictExcerpts, excerptAnchoringRevision } from './judge-excerpts.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const abort = new AbortController();
@@ -308,6 +309,8 @@ async function evaluate() {
       !judge.envelope.structured_output) {
     throw new Error('Saved verdict has a different judge model, prompt, or envelope');
   }
+  // Judge excerpts that only drop Markdown emphasis are re-anchored to the report's exact span.
+  const anchoring = anchorVerdictExcerpts(report, judge.envelope.structured_output);
   const modeled = record.runs.flatMap(({ metrics }) => metrics.requests.map(({ model }) => model));
   const peak = Math.max(0, ...record.runs.map(({ metrics }) => metrics.peak_input_tokens ?? 0));
   const first = record.runs[0];
@@ -326,6 +329,7 @@ async function evaluate() {
       scoring_code_sha256: shared.scoringSha,
       judge_cli_version: judge.version, judge_model_usage: judge.envelope.modelUsage,
       judge_response_sha256: shared.sha256(judgeBytes), ...proof,
+      judge_excerpt_anchoring: { revision: excerptAnchoringRevision, reanchored: anchoring.anchored },
       adapter: record.input,
       ...(record.reused_parent && { reused_parent: record.reused_parent, wall_time_basis: 'sum_of_stage_wall_times' }),
       stages: record.runs.map(({ workflow, id, status, started_at, completed_at, wall_time_sec, checkpoints, guards, metrics }) => ({
@@ -336,7 +340,7 @@ async function evaluate() {
         journaled_sessions: metrics.journaledSessions, peak_input_tokens: metrics.peak_input_tokens,
       })),
     },
-    ...shared.grade({ report, issues: fixture.issues, sources }, judge.envelope.structured_output),
+    ...shared.grade({ report, issues: fixture.issues, sources }, anchoring.verdict),
   };
   await writeJson(scoreFile, scorecard);
   console.log(scoreFile);

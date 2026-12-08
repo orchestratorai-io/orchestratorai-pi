@@ -251,7 +251,10 @@ copies of that step.
 `pi_agents_submit_result`; local models drop that when the prompt gets very large. Keep each node's
 context bounded (no accumulating records across loop iterations — unroll instead), put the delivery
 instruction as the *last* line of every task, and use `onError: collect` on parallel teams so one lapse
-does not sink a run.
+does not sink a run. The orchestrator extension bounds the failure loops around that tool: a call that sends
+both `result` and `error` gets two corrections and then stops the agent, a grounded stage stops after two
+further fail-closed blocks, and every Ollama turn carries a `max_tokens` ceiling (Ollama ignores the
+`max_completion_tokens` field Pi sends) so one turn cannot deliberate until the workflow deadline.
 
 ### Fixtures
 

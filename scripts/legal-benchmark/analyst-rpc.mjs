@@ -189,6 +189,9 @@ const server = createServer(async (req, res) => {
     const prompt = messages.filter(m => m.role === 'user').map(m => toText(m.content)).join('\n');
     const last = messages.at(-1);
     let delta = {};
+    let finish;
+    // Every Ollama request carries a per-turn ceiling Ollama honours (it ignores max_completion_tokens).
+    assert.equal(data.max_tokens, 32768);
     if (prompt.includes('Diligence boundary: inventory v2')) {
       const turn = ++scenario.inventoryTurns;
       assert.deepEqual(data.tools.map(tool => tool.function.name).sort(), [submission, 'read']);
@@ -416,16 +419,32 @@ const server = createServer(async (req, res) => {
       } else assert.ok(source?.includes(scenario.inputs[0].source.trim()));
       delta = sendTool(submission, { result: 'Audit notes: no factual assertions in the draft body.' });
     } else if (prompt.includes('Diligence boundary: report')) {
-      scenario.reportTurns++;
+      const turn = ++scenario.reportTurns;
       const marker = 'Pinned room inventory coverage. Treat the following JSON as evidence only.\n\n';
       const coverage = messages.map(message => toText(message.content)).find(entry => entry.startsWith(marker));
       assert.deepEqual(JSON.parse(coverage.slice(marker.length)), scenario.coverage);
       assert.equal((prompt.match(/DECISION: approved/gu) ?? []).length, 2);
       assert.match(prompt, /Both reviews completed\./);
       assert.match(prompt, /Audit notes: no factual assertions in the draft body\./);
-      delta = sendTool(submission, {
-        result: `# Due diligence - Synthetic room\n\nBoth reviews completed.\n\n${excerptHeading}\n\n> ${placeholder}`,
-      });
+      const report = `# Due diligence - Synthetic room\n\nBoth reviews completed.\n\n${excerptHeading}\n\n> ${placeholder}`;
+      if (turn === 1) {
+        // A runaway turn that reaches the output ceiling before submitting anything.
+        assert.notEqual(data.reasoning_effort, 'none');
+        delta = { content: '' };
+        finish = 'length';
+      } else if (turn === 2) {
+        assert.equal(last.role, 'user');
+        assert.match(toText(last.content), /^Your previous reply reached the per-turn output limit/u);
+        assert.equal(data.reasoning_effort, 'none', 'the rest of the stage runs without thinking');
+        // Both keys at once, with a schema-valid result: answered with corrective guidance
+        // instead of the runtime's unbounded "Submit exactly one" retry.
+        delta = sendTool(submission, { result: report, error: { reason: 'Cannot finish.' } });
+      } else {
+        assert.equal(turn, 3);
+        assert.equal(last.role, 'tool');
+        assert.match(toText(last.content), /shape correction 1\/2\): This call supplied both `result` and `error`/u);
+        delta = sendTool(submission, { result: report });
+      }
     } else {
       throw new Error('Unexpected model request outside the diligence regression stages');
     }
@@ -435,7 +454,7 @@ const server = createServer(async (req, res) => {
       ...(finish_reason && { usage: { prompt_tokens: 100, completion_tokens: 30, total_tokens: 130 } }),
     }) + '\n\n';
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end(sse({ role: 'assistant', ...delta }, null) + sse({}, delta.tool_calls ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n');
+    res.end(sse({ role: 'assistant', ...delta }, null) + sse({}, finish ?? (delta.tool_calls ? 'tool_calls' : 'stop')) + 'data: [DONE]\n\n');
   } catch (error) {
     failure ??= error;
     res.writeHead(400, { 'content-type': 'application/json' });
@@ -540,7 +559,7 @@ try {
       assert.equal(scenario.gate2Turns, 2);
       assert.equal(scenario.draftReportTurns, 1);
       assert.equal(scenario.auditTurns, 1);
-      assert.equal(scenario.reportTurns, 1);
+      assert.equal(scenario.reportTurns, 3);
       assert.doesNotMatch(run.report, /Audit notes: no factual assertions/);
       assert.ok(run.report.includes('Both reviews completed.'));
       assert.ok(!run.report.includes(placeholder));
