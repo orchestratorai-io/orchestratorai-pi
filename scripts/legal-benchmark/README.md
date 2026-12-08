@@ -79,7 +79,10 @@ an omitted readable file from a folder README exclusion and an unsupported file 
 unassociated inventory entry or undelivered quotation stops the run, and that resume reuses the
 verified inventory. It also checks that inventory rejects ambiguous filenames before native read
 and that verified excerpts replace the draft appendix. The synthesis turn first ends with an
-empty reply; the run must drop it, ask once more for the result, and continue. Structured results, coverage, rejection
+empty reply; the run must drop it, ask once more for the result, and continue. Every request must carry
+`max_tokens` (the per-turn ceiling Ollama honours). The report turn first stops at that ceiling; the run must
+drop it and ask again with thinking off. The next call sends both `result` and `error`; it must be answered with
+corrective guidance, and the following valid submission completes the run. Structured results, coverage, rejection
 reasons, and checkpoint states stay in a private output directory.
 
 ```sh

@@ -5,6 +5,7 @@ import { attorneyChecklist, markdownLines } from "./attorney-checklist.ts";
 import { formatClaimVerificationBrief, parseRecordDocuments, verifyDraftClaims } from "./claim-verifier.ts";
 import { readPinnedSources, type Source } from "./follow-up-sources.ts";
 import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, RECORD_BREAK, splitSentences, type Doc } from "./guards.ts";
+import { ollamaThinkingPayload } from "./ollama-thinking.ts";
 import { termMismatch } from "./quantities.ts";
 import type { RunStore } from "./store.ts";
 import { CORRUPT_FINDINGS, parseStoredJson } from "./stored-json.ts";
@@ -12,6 +13,16 @@ import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
 const RESULT_TOOL = "pi_agents_submit_result";
 const MAX_CORRECTION_ATTEMPTS = 2;
+// Failing submissions answered with a fail-closed block before the agent is stopped.
+// Each one is a full regeneration of the deliverable; past this the model is looping,
+// so the block also ends the agent instead of letting it run to the workflow deadline.
+export const MAX_FAIL_CLOSED_RESUBMISSIONS = 2;
+// A turn that hits the per-turn output ceiling (stopReason "length") produced no usable
+// submission. It is dropped and the model is asked once more with thinking turned off for
+// the rest of the stage; a stage that keeps hitting the ceiling is stopped.
+const MAX_LENGTH_STOPS = 2;
+export const LENGTH_STOP_PROMPT =
+  "Your previous reply reached the per-turn output limit before it submitted anything, so it was discarded. Do not re-plan or re-draft the whole deliverable in reasoning. Apply only the corrections already listed and call pi_agents_submit_result now with your complete deliverable as `result`.";
 // Prose turns routed into the result tool per stage. A model that keeps answering in
 // prose after rejections stops being adapted, so the runtime ends the node instead of
 // looping until the run times out.
@@ -1002,10 +1013,12 @@ export function registerReportGrounding(
   let abstentionRejections = 0;
   let adaptedSubmissions = 0;
   let emptyTurnReprompts = 0;
+  let lengthStops = 0;
 
   const resetCounters = () => {
     adaptedSubmissions = 0;
     emptyTurnReprompts = 0;
+    lengthStops = 0;
     rejections = 0;
     groundingRejections = 0;
     abstentionRejections = 0;
@@ -1076,9 +1089,33 @@ export function registerReportGrounding(
     };
   });
 
-  pi.on("turn_end", (event) => {
-    if (!stage || stage.step === "audit" || event.outcome !== "completed" || event.toolResults.length) return;
+  // After a length stop, the stage's remaining turns run without thinking (local Qwen).
+  pi.on("before_provider_request", ({ payload }, ctx) => {
+    if (!stage || !lengthStops) return;
+    return ollamaThinkingPayload(payload, ctx?.model, "off");
+  });
+
+  pi.on("turn_end", (event, ctx) => {
+    if (!stage || event.outcome !== "completed") return;
     const message = event.message as { role?: string; stopReason?: string; content?: unknown };
+    if (message.role === "assistant" && message.stopReason === "length" && resultToolOnly()) {
+      if (++lengthStops > MAX_LENGTH_STOPS) {
+        // Truncated tool calls are failed by Pi and the loop would continue; end it.
+        ctx?.abort?.();
+        return;
+      }
+      // Pi already answered truncated tool calls with an error and continues by itself.
+      if (event.toolResults.length) return;
+      return {
+        entries: [
+          ...event.entries,
+          { type: "context_edit", targetId: event.messageEntryId, replacement: null },
+          { type: "custom_message", customType: "orchestrator:length-stop", content: LENGTH_STOP_PROMPT, display: false },
+        ],
+        continue: true,
+      };
+    }
+    if (stage.step === "audit" || event.toolResults.length) return;
     if (message.role !== "assistant" || message.stopReason !== "stop" || !resultToolOnly()) return;
     const parts = Array.isArray(message.content) ? message.content as { type: string; text?: string }[] : [];
     if (parts.some((part) => part.type !== "thinking" && (part.type !== "text" || (part.text ?? "").trim()))) return;
@@ -1091,6 +1128,12 @@ export function registerReportGrounding(
       ],
       continue: true,
     };
+  });
+
+  const stopAfterFailClosed = (summary: string) => ({
+    block: true,
+    terminate: true,
+    reason: `Report grounding check refused this submission and is stopping the agent (fail-closed after ${MAX_CORRECTION_ATTEMPTS} retries and ${MAX_FAIL_CLOSED_RESUBMISSIONS} further blocked submissions). Unresolved issue(s):\n${summary}`,
   });
 
   pi.on("tool_call", (event, ctx) => {
@@ -1133,6 +1176,7 @@ export function registerReportGrounding(
       const activeBucket = groundingIssues.length ? "grounding" : "abstention";
       const attempts = activeBucket === "grounding" ? ++groundingRejections : ++abstentionRejections;
       const bucketLabel = activeBucket === "grounding" ? "grounding" : "semantic abstention";
+      if (attempts > MAX_CORRECTION_ATTEMPTS + MAX_FAIL_CLOSED_RESUBMISSIONS) return stopAfterFailClosed(summary);
       if (attempts > MAX_CORRECTION_ATTEMPTS) {
         return {
           block: true,
@@ -1147,6 +1191,7 @@ export function registerReportGrounding(
 
     rejections++;
     const summary = issues.slice(0, 6).map((issue, i) => `${i + 1}. ${issue.message}`).join("\n");
+    if (rejections > MAX_CORRECTION_ATTEMPTS + MAX_FAIL_CLOSED_RESUBMISSIONS) return stopAfterFailClosed(summary);
     if (rejections > MAX_CORRECTION_ATTEMPTS) {
       return {
         block: true,

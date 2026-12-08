@@ -315,7 +315,8 @@ test("registerReportGrounding asks again, a bounded number of times, after an em
   assert.equal(turnEnd({ ...empty, stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "pi_agents_submit_result", arguments: {} }] }), undefined);
   assert.equal(turnEnd(empty, { toolResults: [{ role: "toolResult" }] }), undefined);
   assert.equal(turnEnd({ ...empty, stopReason: "error" }, { outcome: "error" }), undefined);
-  assert.equal(turnEnd({ ...empty, stopReason: "length" }), undefined);
+  // A length stop is not an empty turn (see runaway-bounds.test.ts).
+  assert.notEqual(turnEnd({ ...empty, stopReason: "length" })?.entries?.at(-1)?.customType, "orchestrator:empty-turn");
   activeTools = ["read", "pi_agents_submit_result"];
   assert.equal(turnEnd(empty), undefined);
 
