@@ -410,6 +410,75 @@ test('ollama-lock.sh --wait takes the lane once the holder releases it', async (
   assert.deepEqual(await readdir(dir), []);
 });
 
+/**
+ * A folder with one shim for `tool` that, the first time it is run on the lock
+ * file, runs `action` (shell code, with $lock set) before the real tool: a
+ * deterministic stand-in for another run racing between two steps of a check.
+ */
+async function raceShim(root, tool, action) {
+  const bin = path.join(root, 'shim-bin');
+  await mkdir(bin, { mode: 0o700 });
+  const marker = path.join(root, `${tool}-raced`);
+  await writeFile(path.join(bin, tool), [
+    '#!/bin/sh',
+    `for lock in "$@"; do :; done`,
+    `case "$lock" in */ollama.lock) if [ ! -e ${JSON.stringify(marker)} ]; then : > ${JSON.stringify(marker)}; ${action}; fi ;; esac`,
+    `exec /usr/bin/${tool} "$@"`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  return { PATH: `${bin}:${SYSTEM}`, marker };
+}
+
+test('ollama-lock.sh takes the lane when the held lock is released between its existence check and its stat', async () => {
+  const root = await tempRoot();
+  const dir = await lockDir(root);
+  const file = path.join(dir, 'ollama.lock');
+  await writeFile(file, `${process.pid}\n`, { mode: 0o600 });
+  const { PATH, marker } = await raceShim(root, 'stat', 'rm -f -- "$lock"');
+  const r = lockSh(dir, ['--wait', '5', '/bin/cat', file], { PATH });
+  assert.ok(existsSync(marker), 'the race was not exercised');
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /cannot be read/);
+  assert.equal(r.stdout, `${r.pid}\n`);
+  assert.deepEqual(await readdir(dir), []);
+});
+
+test('ollama-lock.sh takes the lane when the held lock is released while its PID is read', async () => {
+  const root = await tempRoot();
+  const dir = await lockDir(root);
+  const file = path.join(dir, 'ollama.lock');
+  await writeFile(file, `${process.pid}\n`, { mode: 0o600 });
+  const { PATH, marker } = await raceShim(root, 'head', 'rm -f -- "$lock"');
+  const r = lockSh(dir, ['--wait', '5', '/bin/cat', file], { PATH });
+  assert.ok(existsSync(marker), 'the race was not exercised');
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stderr, /valid PID|cannot be read/);
+  assert.equal(r.stdout, `${r.pid}\n`);
+  assert.deepEqual(await readdir(dir), []);
+});
+
+test('ollama-lock.sh still fails closed on a lock that stays in place but cannot be read', async () => {
+  const root = await tempRoot();
+  const dir = await lockDir(root);
+  const file = path.join(dir, 'ollama.lock');
+  const ranMarker = path.join(root, 'ran');
+  await writeFile(file, `${process.pid}\n`, { mode: 0o600 });
+  const bin = path.join(root, 'fail-bin');
+  await mkdir(bin, { mode: 0o700 });
+  await writeFile(path.join(bin, 'stat'), [
+    '#!/bin/sh',
+    'for last in "$@"; do :; done',
+    'case "$last" in */ollama.lock) echo "stat: Permission denied" >&2; exit 1 ;; esac',
+    'exec /usr/bin/stat "$@"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const r = lockSh(dir, ['--wait', '2', '/usr/bin/touch', ranMarker], { PATH: `${bin}:${SYSTEM}` });
+  assert.equal(r.status, 78, r.stderr);
+  assert.match(r.stderr, /lock .* cannot be read/);
+  assert.equal(existsSync(ranMarker), false, 'the command ran without the lane');
+  assert.equal(await readFile(file, 'utf8'), `${process.pid}\n`, 'the unreadable lock was touched');
+});
+
 test('ollama-lock.sh releases the lane when it is stopped with TERM', async () => {
   const dir = await lockDir(await tempRoot());
   const holder = lockShAsync(dir, ['/bin/sleep', '1']);

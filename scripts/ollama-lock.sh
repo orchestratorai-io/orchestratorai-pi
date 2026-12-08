@@ -78,14 +78,20 @@ else
 fi
 me=$(id -u)
 
-# check_owned <path> <mode> <what>: ours, with exactly that mode; sets ino.
+# check_stat <stat> <mode> <what>: ours, with exactly that mode; sets ino.
+check_stat() {
+  local uid mode
+  set -- "$2" "$3" $1
+  uid=$3 mode=${4#0} ino=$5
+  [ "$uid" = "$me" ] || unsafe "$2 is not owned by you"
+  [ "$mode" = "$1" ] || unsafe "$2 has mode $(printf '%04d' "$mode"), need $(printf '%04d' "$1")"
+}
+
+# check_owned <path> <mode> <what>: check_stat on the path, which must be readable.
 check_owned() {
-  local st uid mode
+  local st
   st=$(stat_of "$1") || unsafe "$3 cannot be read"
-  set -- "$1" "$2" "$3" $st
-  uid=$4 mode=${5#0} ino=$6
-  [ "$uid" = "$me" ] || unsafe "$3 is not owned by you"
-  [ "$mode" = "$2" ] || unsafe "$3 has mode $(printf '%04d' "$mode"), need $(printf '%04d' "$2")"
+  check_stat "$st" "$2" "$3"
 }
 
 if [ "$create" = 1 ] && [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
@@ -156,16 +162,38 @@ try_create() {
   return 1
 }
 
+# lock_gone: the lock name holds nothing now (a racing run released it).
+lock_gone() { [ ! -e "$lock" ] && [ ! -L "$lock" ]; }
+
 # read_lock: sets held_pid and held_ino, 1 when the lock is gone, exits on an unsafe one.
+# A lock removed or replaced by a racing run while it is being read is gone
+# (the caller tries again), never an unreadable or invalid lock; only a lock
+# still in place that cannot be read or is unsafe stops the run.
 read_lock() {
   if [ -L "$lock" ]; then unsafe "lock $lock is a symlink; remove it by hand"; fi
   [ -e "$lock" ] || return 1
-  [ -f "$lock" ] || unsafe "lock $lock is not a regular file; remove it by hand"
-  check_owned "$lock" 600 "lock $lock"
+  if [ ! -f "$lock" ]; then
+    lock_gone && return 1
+    unsafe "lock $lock is not a regular file; remove it by hand"
+  fi
+  local st
+  if ! st=$(stat_of "$lock" 2>/dev/null); then
+    lock_gone && return 1
+    unsafe "lock $lock cannot be read"
+  fi
+  check_stat "$st" 600 "lock $lock"
   held_ino=$ino
   local content
-  content=$(head -c 64 -- "$lock" 2>/dev/null; printf x) || return 1
+  if ! content=$(head -c 64 -- "$lock" 2>/dev/null && printf x); then
+    lock_gone && return 1
+    unsafe "lock $lock cannot be read"
+  fi
   content=${content%x}
+  # The content is the lock's only when the name still holds the inode that
+  # was checked; otherwise it was released or replaced mid-read.
+  st=$(stat_of "$lock" 2>/dev/null) || return 1
+  set -- $st
+  [ "$3" = "$held_ino" ] || return 1
   case "$content" in
     [1-9]*) ;;
     *) unsafe "lock $lock does not hold a valid PID; remove it by hand once no run uses the lane" ;;
