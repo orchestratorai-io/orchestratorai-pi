@@ -325,11 +325,26 @@ flow:
         correction by the draft's wording, and provide the exact source location or say what
         evidence is missing. Track the same claim wherever it recurs.
 
+        End the audit with a separate `RECOMMENDATIONS` heading. A recommendation can be wrong even
+        when every fact it mentions is supported. Review each `Recommendation:`, `Proposed fallback
+        language:`, must-have, fallback, tradeable concession, and executive-summary action:
+        1. Direction: name the documented term it would change and state whether the proposal leaves
+           the represented party better or worse off than that term. Flag any proposal that gives up
+           a protection the documented term already provides.
+        2. Consistency: flag any recommendation that conflicts with another recommendation, the
+           executive summary, or the negotiation strategy, quoting a short fragment of each side.
+        3. Source instructions: flag any recommendation that conflicts with an express source
+           statement about how, where, or when a term is to be settled, citing that statement.
+        4. Premise: check the factual premise the recommendation states, including which cap,
+           basket, carve-out, escrow, or condition applies and what triggers it.
+        For each flag give the corrected client-protective recommendation or recommend removal. Write
+        "No recommendation corrections" when nothing needs changing.
+
         DRAFT REPORT:
         {pre_draft}
 
         Call pi_agents_submit_result with the complete internal audit under result.
-      json: { type: string, minLength: 1, maxLength: 9000, pattern: '\S' }
+      json: { type: string, minLength: 1, maxLength: 12000, pattern: '\S' }
       as: claim_audit
 
     - kind: agent
@@ -356,6 +371,12 @@ flow:
 
         For every flagged claim, independently check the cited passage and apply the correction
         wherever it recurs. Keep the audit out of the deliverable.
+        Resolve each RECOMMENDATIONS flag the same way: remove or correct a proposal that is worse for
+        the represented party than the documented term it would replace, reconcile a flagged
+        contradiction to the one source-supported position in every section where it appears, and
+        align a recommendation with any express source statement about how, where, or when a term
+        is settled. When you correct any claim, use only the narrower wording the cited passage
+        supports; never add a trigger, condition, sequence, or cap interaction the source does not state.
 
         DRAFT DEAL MEMO:
         {pre_draft}

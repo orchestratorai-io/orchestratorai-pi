@@ -63,6 +63,38 @@ test("Deal Memo reviews the synthesis before finalization and guards the origina
   assert.equal(exportStep.as, "report");
 });
 
+test("Deal Memo audits recommendations, not only facts, and the verifier applies those corrections", () => {
+  // The audit ends with its own RECOMMENDATIONS section after the factual review.
+  const recommendations = audit.task.indexOf("`RECOMMENDATIONS` heading");
+  assert.ok(recommendations > audit.task.indexOf("Track the same claim wherever it recurs."), "recommendation audit follows the factual audit");
+  assert.ok(recommendations < audit.task.indexOf("{pre_draft}"));
+  const checks = audit.task.slice(recommendations);
+  // Each recommendation is checked against the documented term it would change, the rest of
+  // the memo, express source instructions, and its own factual premise.
+  assert.match(checks, /Recommendation:`, `Proposed fallback\s+language:`, must-have, fallback, tradeable concession, and executive-summary action/);
+  assert.match(checks, /1\. Direction:[\s\S]+better or worse off than that term[\s\S]+gives up\s+a protection the documented term already provides/);
+  assert.match(checks, /2\. Consistency:[\s\S]+another recommendation, the\s+executive summary, or the negotiation strategy/);
+  assert.match(checks, /3\. Source instructions:[\s\S]+how, where, or when a term is to be settled/);
+  assert.match(checks, /4\. Premise:[\s\S]+which cap,\s+basket, carve-out, escrow, or condition applies and what triggers it/);
+  assert.match(checks, /corrected client-protective recommendation or recommend removal/);
+  assert.match(checks, /No recommendation corrections/);
+  // Room for the extra section without a forced retry; the audit stays an internal aid.
+  assert.equal(audit.json.maxLength, 12000);
+  assert.deepEqual(audit.tools, []);
+
+  // The verifier applies the flags and does not invent mechanics while correcting.
+  const apply = verifier.task.indexOf("Resolve each RECOMMENDATIONS flag");
+  assert.ok(apply > verifier.task.indexOf("{claim_audit}") && apply < verifier.task.indexOf("{pre_draft}"));
+  const applied = verifier.task.slice(apply);
+  assert.match(applied, /worse for\s+the represented party than the documented term it would replace/);
+  assert.match(applied, /reconcile a flagged\s+contradiction to the one source-supported position in every section/);
+  assert.match(applied, /never add a trigger, condition, sequence, or cap interaction the source does not state/);
+
+  // Workflow-local: the shared auditor used by Due Diligence and summaries is unchanged in scope.
+  const auditor = readFileSync(new URL("../../../agents/legal-claim-auditor.md", import.meta.url), "utf8");
+  assert.doesNotMatch(auditor, /RECOMMENDATIONS/);
+});
+
 test("Deal Memo synthesis checks every market assertion in a sentence", t => {
   const cwd = mkdtempSync(path.join(tmpdir(), "pi-memo-market-"));
   const db = new RunStore(cwd);
