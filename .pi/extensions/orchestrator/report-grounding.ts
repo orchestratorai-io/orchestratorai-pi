@@ -12,6 +12,10 @@ import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
 const RESULT_TOOL = "pi_agents_submit_result";
 const MAX_CORRECTION_ATTEMPTS = 2;
+// Prose turns routed into the result tool per stage. A model that keeps answering in
+// prose after rejections stops being adapted, so the runtime ends the node instead of
+// looping until the run times out.
+const MAX_ADAPTED_SUBMISSIONS = 6;
 const INLINE_QUOTE_MIN_WORDS = 2;
 
 const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages|Source-checked findings)\b/i;
@@ -766,9 +770,33 @@ function detectStage(prompt: string): StageInfo | undefined {
   }
 }
 
+/**
+ * A turn that prints the result tool's own arguments as text instead of calling the
+ * tool: one JSON object whose only member is a string `result`, optionally in a
+ * ```json fence. Returns that string. An `error` envelope or any other object is not
+ * a deliverable and is left alone.
+ */
+function printedResultEnvelope(text: string): string | undefined {
+  const fenced = /^```(?:json)?\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
+  const candidate = (fenced ? fenced[1] : text).trim();
+  if (!candidate.startsWith("{") || !candidate.endsWith("}")) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const keys = Object.keys(parsed);
+  const result = (parsed as { result?: unknown }).result;
+  return keys.length === 1 && keys[0] === "result" && typeof result === "string" ? result : undefined;
+}
+
 /** Extract a clean Markdown deliverable from an assistant stop-text turn, stripping any outer markdown fence or brief preamble before a required heading. */
 export function extractAdaptedMarkdown(raw: string, stage: StageInfo): string | undefined {
   let trimmed = raw.trim();
+  const printed = printedResultEnvelope(trimmed);
+  if (printed !== undefined) trimmed = printed.trim();
   const fenced = /^```(?:markdown|md)?\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
   if (fenced) trimmed = fenced[1].trim();
   if (trimmed.length < 200) return;
@@ -777,8 +805,13 @@ export function extractAdaptedMarkdown(raw: string, stage: StageInfo): string | 
     const idx = trimmed.indexOf(stage.requiredHeading);
     if (idx < 0 || idx > 400) return;
     body = trimmed.slice(idx).trim();
-  } else if (!/^#{1,2}\s+\S/m.test(body)) {
-    return;
+  } else {
+    // A stage without a fixed title accepts a Markdown deliverable at any heading level.
+    const heading = /^#{1,6}[ \t]+\S/m.exec(body);
+    if (!heading) return;
+    // Drop a single short introductory line ("Here is the synthesis:") before the first heading.
+    const lead = body.slice(0, heading.index).trim();
+    if (lead && lead.length <= 400 && !/\r?\n/.test(lead) && lead.endsWith(":")) body = body.slice(heading.index).trim();
   }
   if (body.length > stage.maxAdapted) return;
   return body;
@@ -950,8 +983,10 @@ export function registerReportGrounding(
   let rejections = 0;
   let groundingRejections = 0;
   let abstentionRejections = 0;
+  let adaptedSubmissions = 0;
 
   const resetCounters = () => {
+    adaptedSubmissions = 0;
     rejections = 0;
     groundingRejections = 0;
     abstentionRejections = 0;
@@ -1008,7 +1043,7 @@ export function registerReportGrounding(
       .map((part: { text?: string }) => part.text ?? "")
       .join("");
     const adapted = extractAdaptedMarkdown(raw, stage);
-    if (!adapted) return;
+    if (!adapted || ++adaptedSubmissions > MAX_ADAPTED_SUBMISSIONS) return;
     return {
       message: {
         ...message,

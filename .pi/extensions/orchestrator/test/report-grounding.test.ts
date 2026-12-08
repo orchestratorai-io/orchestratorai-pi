@@ -182,6 +182,91 @@ test("registerReportGrounding adapts thinking+text Markdown stop prose without i
   assert.equal(wrapped.message.content[0].arguments.result, body.trim());
 });
 
+test("registerReportGrounding routes a synthesis written as prose after a rejection through the result tool", (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-report-adapt-synthesis-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const db = new RunStore(cwd);
+  t.after(() => db.close());
+
+  const handlers = new Map<string, Function>();
+  registerReportGrounding(
+    {
+      on: (event: string, fn: Function) => handlers.set(event, fn),
+      getActiveTools: () => ["pi_agents_submit_result"],
+    } as any,
+    () => db,
+  );
+  const start = (prompt: string) => handlers.get("before_agent_start")!({ prompt });
+  const stopText = (text: string) => handlers.get("message_end")!({
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text }] },
+  });
+  const submitted = (outcome: any) => {
+    assert.equal(outcome?.message.stopReason, "toolUse");
+    assert.equal(outcome.message.content.length, 1);
+    assert.equal(outcome.message.content[0].type, "toolCall");
+    assert.equal(outcome.message.content[0].name, "pi_agents_submit_result");
+    return outcome.message.content[0].arguments.result;
+  };
+
+  // A headless synthesis that uses level-three section headings under a bold title.
+  const synthesis = [
+    "**Room synthesis: Synthetic acquisition**",
+    "**Transaction:** Proposed acquisition, buyer-side review.",
+    "",
+    "### Risk matrix",
+    "| ID | Severity | Category | Documents | Consequence |",
+    "| --- | --- | --- | --- | --- |",
+    "| R-1 | HIGH | legal | room/01-agreement.md | Liability is capped at three months of fees paid under the applicable order. |",
+    "",
+    "### Cross-document findings",
+    "Assessment: the cap interacts with the service-credit remedy in the same agreement.",
+    "",
+    "### Deal-breaker flags",
+    "Recommendation: request the full order schedule before signing.",
+  ].join("\n");
+  start("Diligence boundary: synthesis\nDiligence evidence: room\nSynthesize.");
+  assert.equal(submitted(stopText(synthesis)), synthesis);
+
+  // After the runtime's single recovery prompt the stage is unchanged, so later prose still routes.
+  start(RESULT_RECOVERY_PROMPT);
+  assert.equal(submitted(stopText(synthesis)), synthesis);
+
+  // The result tool's own arguments printed as text, bare or in a json fence.
+  const envelope = JSON.stringify({ result: "# Room synthesis\n" + synthesis }, null, 2);
+  assert.equal(submitted(stopText(envelope)), "# Room synthesis\n" + synthesis);
+  assert.equal(submitted(stopText("```json\n" + envelope + "\n```")), "# Room synthesis\n" + synthesis);
+
+  // A single short introductory line before the first heading is dropped; a multi-line lead is kept.
+  assert.equal(submitted(stopText("Here is the synthesis of the room:\n\n" + synthesis.slice(synthesis.indexOf("### ")))),
+    synthesis.slice(synthesis.indexOf("### ")));
+  assert.equal(submitted(stopText(synthesis)), synthesis);
+
+  // Not deliverables: an error envelope, an object with other members, invalid JSON, heading-free or short prose.
+  assert.equal(stopText(JSON.stringify({ error: { reason: "The room could not be read in full. ".repeat(10) } })), undefined);
+  assert.equal(stopText(JSON.stringify({ result: synthesis, note: "draft" })), undefined);
+  assert.equal(stopText("{\"result\": \"# Room synthesis\\n" + "unterminated ".repeat(30)), undefined);
+  assert.equal(stopText("I will now review the findings and prepare the synthesis. ".repeat(6)), undefined);
+  assert.equal(stopText("### Risk matrix\nShort."), undefined);
+  assert.equal(stopText("#hashtag-not-a-heading\n" + "Plain text. ".repeat(30)), undefined);
+
+  // The synthesis stage keeps its size bound.
+  assert.equal(stopText("### Risk matrix\n" + "x".repeat(20_001)), undefined);
+
+  // A stage with a required title still needs it, including inside a printed envelope.
+  start("Diligence boundary: report\nWrite report.");
+  assert.equal(stopText(JSON.stringify({ result: synthesis })), undefined);
+  const report = "# Due diligence - Synthetic\n\n## Executive summary\n" + "Verified summary text. ".repeat(15);
+  assert.equal(submitted(stopText(JSON.stringify({ result: report }))), report.trim());
+
+  // Prose adaptation is bounded per stage and resets when a new stage starts.
+  start("Diligence boundary: synthesis\nDiligence evidence: room\nSynthesize.");
+  for (let i = 0; i < 6; i++) assert.equal(submitted(stopText(synthesis)), synthesis);
+  start(RESULT_RECOVERY_PROMPT);
+  assert.equal(stopText(synthesis), undefined);
+  start("Diligence boundary: synthesis\nDiligence evidence: room\nSynthesize.");
+  assert.equal(submitted(stopText(synthesis)), synthesis);
+});
+
 test("validateReportGrounding flags unverified external statutes and sanitizeUnverifiedQuotes trims ellipsis checklist quotes", () => {
   const unverified = "# Contract review\n\n## Synthesis\nThis caps statutory GDPR and CCPA damages.\n";
   const verified = "# Contract review\n\n## Synthesis\nCheck GDPR notification timelines [VERIFY].\n";
