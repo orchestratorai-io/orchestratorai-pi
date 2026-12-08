@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { extractAnalystJson } from "../diligence-analyst.ts";
 import { resultProblem } from "../diligence-boundary.ts";
-import { buildVerifiedDiligenceQuotes, closestSourceLine, registerReportGrounding, sanitizeUnverifiedQuotes, validateReportGrounding } from "../report-grounding.ts";
+import { buildVerifiedDiligenceQuotes, closestSourceLine, EMPTY_TURN_PROMPT, registerReportGrounding, sanitizeUnverifiedQuotes, validateReportGrounding } from "../report-grounding.ts";
 import { createSourceManifest } from "../follow-up-sources.ts";
 import { RunStore } from "../store.ts";
 import { RESULT_RECOVERY_PROMPT } from "../submission-recovery.ts";
@@ -265,6 +265,64 @@ test("registerReportGrounding routes a synthesis written as prose after a reject
   assert.equal(stopText(synthesis), undefined);
   start("Diligence boundary: synthesis\nDiligence evidence: room\nSynthesize.");
   assert.equal(submitted(stopText(synthesis)), synthesis);
+});
+
+test("registerReportGrounding asks again, a bounded number of times, after an empty result-stage turn", (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-report-empty-turn-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const db = new RunStore(cwd);
+  t.after(() => db.close());
+
+  let activeTools = ["pi_agents_submit_result"];
+  const handlers = new Map<string, Function>();
+  registerReportGrounding(
+    { on: (event: string, fn: Function) => handlers.set(event, fn), getActiveTools: () => activeTools } as any,
+    () => db,
+  );
+  const start = (prompt: string) => handlers.get("before_agent_start")!({ prompt });
+  const prior = { type: "custom", customType: "earlier-proposal", data: {} };
+  const turnEnd = (message: Record<string, unknown>, extra: Record<string, unknown> = {}) => handlers.get("turn_end")!({
+    type: "turn_end", turnIndex: 0, message, toolResults: [], messageEntryId: "entry-1", toolResultEntryIds: [],
+    entries: [prior], continue: false, outcome: "completed", ...extra,
+  });
+  const empty = { role: "assistant", stopReason: "stop", content: [] as unknown[] };
+  const reprompted = (outcome: any) => {
+    assert.equal(outcome?.continue, true);
+    assert.deepEqual(outcome.entries, [
+      prior,
+      { type: "context_edit", targetId: "entry-1", replacement: null },
+      { type: "custom_message", customType: "orchestrator:empty-turn", content: EMPTY_TURN_PROMPT, display: false },
+    ]);
+  };
+
+  // No grounded stage: nothing to do.
+  assert.equal(turnEnd(empty), undefined);
+
+  start("Diligence boundary: synthesis\nDiligence evidence: room\nSynthesize.");
+  // An empty stop, a whitespace-only stop and a thinking-only stop each count as empty.
+  reprompted(turnEnd(empty));
+  // The runtime's own recovery prompt does not reset the bound.
+  start(RESULT_RECOVERY_PROMPT);
+  reprompted(turnEnd({ ...empty, content: [{ type: "thinking", thinking: "Drafting." }, { type: "text", text: "  \n" }] }));
+  assert.equal(turnEnd(empty), undefined, "bounded per stage");
+
+  // A new stage gets a fresh bound.
+  start("Diligence boundary: synthesis\nDiligence evidence: room\nSynthesize.");
+  reprompted(turnEnd(empty));
+
+  // Turns with something to package, a tool call, tool results, a failed outcome or other tools are left alone.
+  assert.equal(turnEnd({ ...empty, content: [{ type: "text", text: "### Risk matrix" }] }), undefined);
+  assert.equal(turnEnd({ ...empty, stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "pi_agents_submit_result", arguments: {} }] }), undefined);
+  assert.equal(turnEnd(empty, { toolResults: [{ role: "toolResult" }] }), undefined);
+  assert.equal(turnEnd({ ...empty, stopReason: "error" }, { outcome: "error" }), undefined);
+  assert.equal(turnEnd({ ...empty, stopReason: "length" }), undefined);
+  activeTools = ["read", "pi_agents_submit_result"];
+  assert.equal(turnEnd(empty), undefined);
+
+  // Audit stages are not re-prompted.
+  activeTools = ["pi_agents_submit_result"];
+  start("Claim audit: due-diligence\nAudit.");
+  assert.equal(turnEnd(empty), undefined);
 });
 
 test("validateReportGrounding flags unverified external statutes and sanitizeUnverifiedQuotes trims ellipsis checklist quotes", () => {

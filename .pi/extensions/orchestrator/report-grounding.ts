@@ -16,6 +16,13 @@ const MAX_CORRECTION_ATTEMPTS = 2;
 // prose after rejections stops being adapted, so the runtime ends the node instead of
 // looping until the run times out.
 const MAX_ADAPTED_SUBMISSIONS = 6;
+// A turn that ends normally with no visible text and no tool call leaves nothing to
+// adapt, and the runtime's own recovery prompt is only sent when there is text to
+// package. Such a turn is dropped from context and the model is asked again, at most
+// this many times per stage.
+const MAX_EMPTY_TURN_REPROMPTS = 2;
+export const EMPTY_TURN_PROMPT =
+  "Your previous reply was empty: it had no visible text and no tool call. Call pi_agents_submit_result now with your complete deliverable as `result`. Do not reply with a message.";
 const INLINE_QUOTE_MIN_WORDS = 2;
 
 const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages|Source-checked findings)\b/i;
@@ -984,9 +991,11 @@ export function registerReportGrounding(
   let groundingRejections = 0;
   let abstentionRejections = 0;
   let adaptedSubmissions = 0;
+  let emptyTurnReprompts = 0;
 
   const resetCounters = () => {
     adaptedSubmissions = 0;
+    emptyTurnReprompts = 0;
     rejections = 0;
     groundingRejections = 0;
     abstentionRejections = 0;
@@ -1029,6 +1038,11 @@ export function registerReportGrounding(
     }
   });
 
+  // Contract review keeps its read tools; the other grounded stages expose only the result tool.
+  const resultToolOnly = () => stage?.workflow === "contract-review"
+    ? pi.getActiveTools().includes(RESULT_TOOL)
+    : pi.getActiveTools().join() === RESULT_TOOL;
+
   // When a Markdown stage stops with pure deliverable prose instead of wrapping large
   // Markdown inside a JSON tool call, route it through pi_agents_submit_result directly so
   // native schema validation, grounding checks, and excerpt attachment all run cleanly.
@@ -1036,8 +1050,7 @@ export function registerReportGrounding(
     if (!stage || stage.step === "audit" || message.role !== "assistant" || message.stopReason !== "stop") return;
     const parts = Array.isArray(message.content) ? message.content : [];
     if (!parts.length || parts.some((part: { type: string }) => part.type !== "text" && part.type !== "thinking")) return;
-    if (stage.workflow !== "contract-review" && pi.getActiveTools().join() !== RESULT_TOOL) return;
-    if (stage.workflow === "contract-review" && !pi.getActiveTools().includes(RESULT_TOOL)) return;
+    if (!resultToolOnly()) return;
     const raw = parts
       .filter((part: { type: string }) => part.type === "text")
       .map((part: { text?: string }) => part.text ?? "")
@@ -1050,6 +1063,23 @@ export function registerReportGrounding(
         stopReason: "toolUse",
         content: [{ type: "toolCall", id: `call_${randomUUID()}`, name: RESULT_TOOL, arguments: { result: adapted } }],
       },
+    };
+  });
+
+  pi.on("turn_end", (event) => {
+    if (!stage || stage.step === "audit" || event.outcome !== "completed" || event.toolResults.length) return;
+    const message = event.message as { role?: string; stopReason?: string; content?: unknown };
+    if (message.role !== "assistant" || message.stopReason !== "stop" || !resultToolOnly()) return;
+    const parts = Array.isArray(message.content) ? message.content as { type: string; text?: string }[] : [];
+    if (parts.some((part) => part.type !== "thinking" && (part.type !== "text" || (part.text ?? "").trim()))) return;
+    if (++emptyTurnReprompts > MAX_EMPTY_TURN_REPROMPTS) return;
+    return {
+      entries: [
+        ...event.entries,
+        { type: "context_edit", targetId: event.messageEntryId, replacement: null },
+        { type: "custom_message", customType: "orchestrator:empty-turn", content: EMPTY_TURN_PROMPT, display: false },
+      ],
+      continue: true,
     };
   });
 

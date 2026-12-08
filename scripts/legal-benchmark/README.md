@@ -78,7 +78,8 @@ synthesis, report, and RPC resume using synthetic material. It checks that cover
 an omitted readable file from a folder README exclusion and an unsupported file type, that an
 unassociated inventory entry or undelivered quotation stops the run, and that resume reuses the
 verified inventory. It also checks that inventory rejects ambiguous filenames before native read
-and that verified excerpts replace the draft appendix. Structured results, coverage, rejection
+and that verified excerpts replace the draft appendix. The synthesis turn first ends with an
+empty reply; the run must drop it, ask once more for the result, and continue. Structured results, coverage, rejection
 reasons, and checkpoint states stay in a private output directory.
 
 ```sh

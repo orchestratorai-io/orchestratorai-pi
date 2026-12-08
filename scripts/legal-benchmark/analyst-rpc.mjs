@@ -370,10 +370,20 @@ const server = createServer(async (req, res) => {
         summary: 'Review the supplied handoff.',
       });
     } else if (prompt.includes('Diligence boundary: synthesis')) {
-      scenario.synthesisTurns++;
+      const turn = ++scenario.synthesisTurns;
       assertHandoff(messages);
       assert.match(prompt, /DECISION: approved/);
-      delta = sendTool(submission, { result: 'Synthetic matrix received the complete handoff.' });
+      if (turn === 1) {
+        // An empty stop: no text and no tool call. The grounding extension must drop
+        // it and ask again instead of letting the node end without a result.
+        delta = { content: '' };
+      } else {
+        assert.equal(turn, 2);
+        assert.equal(last.role, 'user');
+        assert.match(toText(last.content), /^Your previous reply was empty: .*pi_agents_submit_result/u);
+        assert.equal(messages.some(m => m.role === 'assistant' && !toText(m.content).trim() && !m.tool_calls?.length), false);
+        delta = sendTool(submission, { result: 'Synthetic matrix received the complete handoff.' });
+      }
     } else if (prompt.includes(gate2Title)) {
       scenario.gate2Turns++;
       if (last.role === 'tool') delta = sendTool(submission, { result: toText(last.content) });
@@ -526,7 +536,7 @@ try {
     if (completed) {
       assert.deepEqual(steps.map(step => JSON.parse(step.value_json)), expectedFindings());
       assert.equal(scenario.gateTurns, 2);
-      assert.equal(scenario.synthesisTurns, 1);
+      assert.equal(scenario.synthesisTurns, 2);
       assert.equal(scenario.gate2Turns, 2);
       assert.equal(scenario.draftReportTurns, 1);
       assert.equal(scenario.auditTurns, 1);
