@@ -12,6 +12,17 @@ import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
 const RESULT_TOOL = "pi_agents_submit_result";
 const MAX_CORRECTION_ATTEMPTS = 2;
+// Prose turns routed into the result tool per stage. A model that keeps answering in
+// prose after rejections stops being adapted, so the runtime ends the node instead of
+// looping until the run times out.
+const MAX_ADAPTED_SUBMISSIONS = 6;
+// A turn that ends normally with no visible text and no tool call leaves nothing to
+// adapt, and the runtime's own recovery prompt is only sent when there is text to
+// package. Such a turn is dropped from context and the model is asked again, at most
+// this many times per stage.
+const MAX_EMPTY_TURN_REPROMPTS = 2;
+export const EMPTY_TURN_PROMPT =
+  "Your previous reply was empty: it had no visible text and no tool call. Call pi_agents_submit_result now with your complete deliverable as `result`. Do not reply with a message.";
 const INLINE_QUOTE_MIN_WORDS = 2;
 
 const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages|Source-checked findings)\b/i;
@@ -766,21 +777,60 @@ function detectStage(prompt: string): StageInfo | undefined {
   }
 }
 
+/**
+ * A turn that prints the result tool's own arguments as text instead of calling the
+ * tool: one JSON object whose only member is a string `result`, optionally in a
+ * ```json fence. Returns that string. An `error` envelope or any other object is not
+ * a deliverable and is left alone.
+ */
+function printedResultEnvelope(text: string): string | undefined {
+  const fenced = /^```(?:json)?\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
+  const candidate = (fenced ? fenced[1] : text).trim();
+  if (!candidate.startsWith("{") || !candidate.endsWith("}")) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const keys = Object.keys(parsed);
+  const result = (parsed as { result?: unknown }).result;
+  return keys.length === 1 && keys[0] === "result" && typeof result === "string" ? result : undefined;
+}
+
+/** A turn that opens as a JSON object, bare or inside a ```json or generic code fence. */
+function looksLikeJson(text: string): boolean {
+  if (text.startsWith("{")) return true;
+  if (/^```json\b/i.test(text)) return true;
+  const generic = /^```[ \t]*\r?\n/.exec(text);
+  return !!generic && text.slice(generic[0].length).trimStart().startsWith("{");
+}
+
 /** Extract a clean Markdown deliverable from an assistant stop-text turn, stripping any outer markdown fence or brief preamble before a required heading. */
 export function extractAdaptedMarkdown(raw: string, stage: StageInfo): string | undefined {
   let trimmed = raw.trim();
+  const printed = printedResultEnvelope(trimmed);
+  if (printed !== undefined) trimmed = printed.trim();
+  // JSON that is not a clean result envelope (malformed, truncated, extra keys, an error
+  // envelope) is never a deliverable: fail closed instead of mining headings out of it.
+  else if (looksLikeJson(trimmed)) return;
   const fenced = /^```(?:markdown|md)?\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
   if (fenced) trimmed = fenced[1].trim();
-  if (trimmed.length < 200) return;
   let body = trimmed;
   if (stage.requiredHeading) {
     const idx = trimmed.indexOf(stage.requiredHeading);
     if (idx < 0 || idx > 400) return;
     body = trimmed.slice(idx).trim();
-  } else if (!/^#{1,2}\s+\S/m.test(body)) {
-    return;
+  } else {
+    // A stage without a fixed title accepts a Markdown deliverable at any heading level.
+    const heading = /^#{1,6}[ \t]+\S/m.exec(body);
+    if (!heading) return;
+    // Drop a single short introductory line ("Here is the synthesis:") before the first heading.
+    const lead = body.slice(0, heading.index).trim();
+    if (lead && lead.length <= 400 && !/\r?\n/.test(lead) && lead.endsWith(":")) body = body.slice(heading.index).trim();
   }
-  if (body.length > stage.maxAdapted) return;
+  if (body.length < 200 || body.length > stage.maxAdapted) return;
   return body;
 }
 
@@ -950,8 +1000,12 @@ export function registerReportGrounding(
   let rejections = 0;
   let groundingRejections = 0;
   let abstentionRejections = 0;
+  let adaptedSubmissions = 0;
+  let emptyTurnReprompts = 0;
 
   const resetCounters = () => {
+    adaptedSubmissions = 0;
+    emptyTurnReprompts = 0;
     rejections = 0;
     groundingRejections = 0;
     abstentionRejections = 0;
@@ -994,6 +1048,11 @@ export function registerReportGrounding(
     }
   });
 
+  // Contract review keeps its read tools; the other grounded stages expose only the result tool.
+  const resultToolOnly = () => stage?.workflow === "contract-review"
+    ? pi.getActiveTools().includes(RESULT_TOOL)
+    : pi.getActiveTools().join() === RESULT_TOOL;
+
   // When a Markdown stage stops with pure deliverable prose instead of wrapping large
   // Markdown inside a JSON tool call, route it through pi_agents_submit_result directly so
   // native schema validation, grounding checks, and excerpt attachment all run cleanly.
@@ -1001,20 +1060,36 @@ export function registerReportGrounding(
     if (!stage || stage.step === "audit" || message.role !== "assistant" || message.stopReason !== "stop") return;
     const parts = Array.isArray(message.content) ? message.content : [];
     if (!parts.length || parts.some((part: { type: string }) => part.type !== "text" && part.type !== "thinking")) return;
-    if (stage.workflow !== "contract-review" && pi.getActiveTools().join() !== RESULT_TOOL) return;
-    if (stage.workflow === "contract-review" && !pi.getActiveTools().includes(RESULT_TOOL)) return;
+    if (!resultToolOnly()) return;
     const raw = parts
       .filter((part: { type: string }) => part.type === "text")
       .map((part: { text?: string }) => part.text ?? "")
       .join("");
     const adapted = extractAdaptedMarkdown(raw, stage);
-    if (!adapted) return;
+    if (!adapted || ++adaptedSubmissions > MAX_ADAPTED_SUBMISSIONS) return;
     return {
       message: {
         ...message,
         stopReason: "toolUse",
         content: [{ type: "toolCall", id: `call_${randomUUID()}`, name: RESULT_TOOL, arguments: { result: adapted } }],
       },
+    };
+  });
+
+  pi.on("turn_end", (event) => {
+    if (!stage || stage.step === "audit" || event.outcome !== "completed" || event.toolResults.length) return;
+    const message = event.message as { role?: string; stopReason?: string; content?: unknown };
+    if (message.role !== "assistant" || message.stopReason !== "stop" || !resultToolOnly()) return;
+    const parts = Array.isArray(message.content) ? message.content as { type: string; text?: string }[] : [];
+    if (parts.some((part) => part.type !== "thinking" && (part.type !== "text" || (part.text ?? "").trim()))) return;
+    if (++emptyTurnReprompts > MAX_EMPTY_TURN_REPROMPTS) return;
+    return {
+      entries: [
+        ...event.entries,
+        { type: "context_edit", targetId: event.messageEntryId, replacement: null },
+        { type: "custom_message", customType: "orchestrator:empty-turn", content: EMPTY_TURN_PROMPT, display: false },
+      ],
+      continue: true,
     };
   });
 

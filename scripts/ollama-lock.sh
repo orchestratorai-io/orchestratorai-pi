@@ -133,13 +133,16 @@ try_create() {
   # `-n`: a symlink to a folder at the lock name is not followed. `ln` would
   # still put the link inside a real folder that appeared since the check, so
   # the lock is ours only when the name itself is now our file.
+  # `mine` is set before the link appears, so a signal right after `ln` still
+  # releases it. cleanup removes the lock only when it is this inode, which no
+  # other run can hold while our temp file exists.
+  mine=$want
   if ln -n -- "$temp" "$lock" 2>/dev/null; then
     if [ ! -L "$lock" ] && [ -f "$lock" ] && st=$(stat_of "$lock" 2>/dev/null); then
       set -- $st
       got=$3
     fi
     if [ "$got" = "$want" ]; then
-      mine=$want
       rm -f -- "$temp"; temp=
       return 0
     fi
@@ -148,6 +151,7 @@ try_create() {
       st=$(stat_of "$stray" 2>/dev/null) && set -- $st && [ "$3" = "$want" ] && rm -f -- "$stray"
     fi
   fi
+  mine=
   rm -f -- "$temp"; temp=
   return 1
 }
