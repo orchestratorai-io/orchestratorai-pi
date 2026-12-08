@@ -33,5 +33,5 @@
   - `npm run guards --prefix .pi/extensions/orchestrator -- --dry`
   - `swift test`
   - `./scripts/build-app.sh` (for macOS app bundle changes)
-  - When running live Ollama benchmarks on a shared Mac, coordinate GPU access politely via `/tmp/orchestratorai-ollama.lock` and release immediately on exit.
+  - When running live Ollama benchmarks on a shared Mac, coordinate GPU access politely through the private per-user lane lock: wrap the run in `./scripts/ollama-lock.sh [--wait <seconds>] <command>` (the shell side of `scripts/legal-benchmark/lane-lock.mjs`, same `ollama.lock` in the owner-only `0700` folder `$ORCHESTRATORAI_LEGAL_LOCK_DIR` or `/tmp/orchestratorai-legal-<uid>`), which releases it immediately on exit. Never use a fixed shared `/tmp` lock name.
 - **Decisions & asks for Matt:** Follow the queue workflow in [`CLAUDE.md`](CLAUDE.md) and [`docs/matt-queue.md`](docs/matt-queue.md).

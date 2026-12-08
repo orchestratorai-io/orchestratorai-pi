@@ -14,8 +14,10 @@
 // Inside it, `ollama.lock` is a 0600 regular file holding `<pid>\n`. It is
 // written to a private temporary name (O_CREAT | O_EXCL | O_NOFOLLOW) and
 // hard-linked into place, which fails if the name exists, so the lock never
-// exists half-written. A held lock is read with O_NOFOLLOW and checked with
-// fstat: a symlink, non-regular file, foreign owner, wrong mode, or anything
+// exists half-written; the temporary file is removed whatever happens, also
+// when the chmod, write or sync fails. A held lock is opened with O_NOFOLLOW
+// and O_NONBLOCK (so a FIFO planted at the lock name cannot hang the open
+// waiting for a writer) and checked with fstat: a symlink, non-regular file, foreign owner, wrong mode, or anything
 // but a positive integer PID is refused and left alone. A lock whose PID is
 // alive (or not ours to signal) holds the lane; one whose PID is gone is moved
 // aside by rename, checked to be the same file that was read, and removed.
@@ -27,7 +29,7 @@ import path from 'node:path';
 
 export const lockDirEnv = 'ORCHESTRATORAI_LEGAL_LOCK_DIR';
 export const lockName = 'ollama.lock';
-const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW;
+const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const createFlags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
 const uid = () => process.getuid();
 
@@ -113,25 +115,31 @@ async function readLock(file) {
   }
 }
 
-/** Write `<pid>\n` to a fresh private file and link it in as the lock. */
-async function tryCreate(dir, file, pid) {
+/**
+ * Write `<pid>\n` to a fresh private file and link it in as the lock. The
+ * temporary file is unlinked on every path, including a failed chmod, write,
+ * sync, stat or close. `openFile` is fs/promises `open`; tests pass a wrapper.
+ */
+async function tryCreate(dir, file, pid, openFile) {
   const temp = path.join(dir, `.${lockName}.${pid}.${randomBytes(6).toString('hex')}`);
-  const handle = await open(temp, createFlags, 0o600);
-  let info;
+  const handle = await openFile(temp, createFlags, 0o600);
   try {
-    await handle.chmod(0o600);
-    await handle.writeFile(`${pid}\n`);
-    await handle.sync();
-    info = await handle.stat();
-  } finally {
-    await handle.close();
-  }
-  try {
-    await link(temp, file);
-    return { dev: info.dev, ino: info.ino };
-  } catch (error) {
-    if (error.code === 'EEXIST') return null;
-    throw error;
+    let info;
+    try {
+      await handle.chmod(0o600);
+      await handle.writeFile(`${pid}\n`);
+      await handle.sync();
+      info = await handle.stat();
+    } finally {
+      await handle.close();
+    }
+    try {
+      await link(temp, file);
+      return { dev: info.dev, ino: info.ino };
+    } catch (error) {
+      if (error.code === 'EEXIST') return null;
+      throw error;
+    }
   } finally {
     await unlink(temp).catch(() => {});
   }
@@ -161,11 +169,11 @@ async function breakStale(dir, file, held) {
  * Take the lane or throw. Never waits: a live holder fails at once.
  * Returns { file, release } where release() is safe to call more than once.
  */
-export async function acquireLaneLock({ env = process.env, base = '/tmp', pid = process.pid, attempts = 3 } = {}) {
+export async function acquireLaneLock({ env = process.env, base = '/tmp', pid = process.pid, attempts = 3, openFile = open } = {}) {
   const dir = await privateLockDir(env, base);
   const file = path.join(dir, lockName);
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const mine = await tryCreate(dir, file, pid);
+    const mine = await tryCreate(dir, file, pid, openFile);
     if (mine) {
       let released = false;
       const release = async () => {
