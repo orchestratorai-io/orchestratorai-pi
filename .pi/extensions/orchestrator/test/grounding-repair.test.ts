@@ -181,3 +181,15 @@ test("an analyst finding with an unverifiable optional locator is accepted witho
   const fabricated = submit({ quote: "The retention metric is agreed.", locator: "Section 2.3; Earn-out note" });
   assert.match(fabricated.decision?.reason ?? "", /findings\[0\]\.quote/u);
 });
+
+test("a diagnosed quote is not followed by a closest-line hint from a different document", () => {
+  // The first source shares many words with the quote, so a token-overlap "closest line" picks it,
+  // while the quote's verbatim passage is in the second source. Pointing at the first source
+  // contradicts the diagnosis and sends the model to the wrong document.
+  const notes = { name: "room/notes.md", text: "Licensing revenue notes: platform licensing revenue and recurring annual licensing revenue recognition policy for each annual period.\n" };
+  const plan = { name: "room/plan.md", text: "Platform licensing: Recurring annual revenue of $10 million modeled on a pipeline of new transactions.\n" };
+  const message = validateReportGrounding('The plan assumes ("Platform licensing: Recurring annual revenue...").', [notes, plan])
+    .find(({ kind }) => kind === "quote")?.message ?? "";
+  assert.match(message, /"Platform licensing: Recurring annual revenue" is verbatim in `room\/plan\.md`/u);
+  assert.doesNotMatch(message, /closest exact line in `room\/notes\.md`/u);
+});

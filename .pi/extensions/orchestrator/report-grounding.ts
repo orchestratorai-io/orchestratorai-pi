@@ -544,7 +544,10 @@ export function validateReportGrounding(
       const diagnosis = diagnoseQuote(q, sources)?.replace(/\.$/u, "");
       const hint = diagnosis ? `${preview} ${diagnosis}` : preview;
       if (idx >= 4) return hint;
-      const best = sources.map((s) => ({ name: s.name, line: closestSourceLine(s.text, q) })).find((x) => x.line);
+      // A diagnosis already names the document holding the verbatim passage; a closest line from
+      // another document would contradict it, so only that document is searched then.
+      const candidates = diagnosis ? sources.filter((s) => diagnosis.includes(`\`${s.name}\``)) : sources;
+      const best = candidates.map((s) => ({ name: s.name, line: closestSourceLine(s.text, q) })).find((x) => x.line);
       return best && !hint.includes(`"${best.line!}"`) ? `${hint} (closest exact line in \`${best.name}\`: "${best.line!}")` : hint;
     }).join("; ");
     issues.push({
