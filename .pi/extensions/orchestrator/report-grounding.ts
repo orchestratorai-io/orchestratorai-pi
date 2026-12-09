@@ -7,6 +7,7 @@ import { readPinnedSources, type Source } from "./follow-up-sources.ts";
 import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, RECORD_BREAK, splitSentences, type Doc } from "./guards.ts";
 import { ollamaThinkingPayload } from "./ollama-thinking.ts";
 import { termMismatch } from "./quantities.ts";
+import { diagnoseQuote, displayQuote } from "./quote-repair.ts";
 import type { RunStore } from "./store.ts";
 import { CORRUPT_FINDINGS, parseStoredJson } from "./stored-json.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
@@ -35,6 +36,7 @@ const MAX_EMPTY_TURN_REPROMPTS = 2;
 export const EMPTY_TURN_PROMPT =
   "Your previous reply was empty: it had no visible text and no tool call. Call pi_agents_submit_result now with your complete deliverable as `result`. Do not reply with a message.";
 const INLINE_QUOTE_MIN_WORDS = 2;
+const MAX_DIAGNOSED_QUOTES = 8;
 
 const SKIP_HEADING = /^(?:Limitations|Change log|Reviewer decisions|Quality guards|Source excerpts \(mechanically attached\)|Verified source passages|Source-checked findings)\b/i;
 const PROPOSED_LINE = /\b(?:proposed\s+fallback(?:\s+(?:language|redline|clause|wording|revision|text|term|provision))?|proposed\s+(?:language|redline|clause|wording|revision|text|term|provision|condition|covenant|carve-?out|definition|indemnity)|fallback\s+(?:language|clause|wording|redline|provision|term)|suggested\s+(?:redline|language|wording|clause|revision|provision|term)|recommended\s+(?:fallback\s+)?(?:language|wording|clause|redline|revision|provision|condition|definition|term)|draft(?:ed|ing)?\s+(?:clause|language|redline|wording|text|provision)|sample\s+(?:clause|language|redline|wording|text)|redline(?:\s+(?:language|clause|wording|text|revision))?\s*:|replace(?:\s+[^"\n;]{1,80})?\s+with|(?:revise|amend|modify|reword)(?:\s+[^"\n;]{1,60})?\s+to(?:\s+(?:read|state|provide|say|add|include))?)/i;
@@ -533,11 +535,17 @@ export function validateReportGrounding(
   if (badQuotes.length) {
     // List all unverified quotes (up to 20) so a single retry can fix every one, and
     // attach complete, never-truncated verbatim line suggestions to the first 4.
+    // Show each rejected quote whole (or by its opening words, said so) and, for the first
+    // few, exactly where it departs from the source: a quote cut off mid-word here hides the
+    // real defect, such as an appended ellipsis, from the model.
     const hints = badQuotes.slice(0, 20).map((q, idx) => {
-      const preview = `"${q.slice(0, 75)}"`;
-      if (idx >= 4) return preview;
+      const preview = displayQuote(q);
+      if (idx >= MAX_DIAGNOSED_QUOTES) return preview;
+      const diagnosis = diagnoseQuote(q, sources)?.replace(/\.$/u, "");
+      const hint = diagnosis ? `${preview} ${diagnosis}` : preview;
+      if (idx >= 4) return hint;
       const best = sources.map((s) => ({ name: s.name, line: closestSourceLine(s.text, q) })).find((x) => x.line);
-      return best ? `${preview} (closest exact line in \`${best.name}\`: "${best.line!}")` : preview;
+      return best && !hint.includes(`"${best.line!}"`) ? `${hint} (closest exact line in \`${best.name}\`: "${best.line!}")` : hint;
     }).join("; ");
     issues.push({
       kind: "quote",

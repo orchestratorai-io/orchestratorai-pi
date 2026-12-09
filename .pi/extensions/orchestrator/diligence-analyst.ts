@@ -6,7 +6,7 @@ import type { RunStore } from "./store.ts";
 import { CORRUPT_FINDINGS, parseStoredJson } from "./stored-json.ts";
 import {
   allowsShortQuoteIds, bindInventory, completeHandoff, deliveredQuoteSpans, deliveredRead, deliveredWholeWords, hasPinnedInventory, InventoryCoverageError, inventorySourcePath,
-  PIN_ERROR, projectDiligenceReferenceChoices, rememberDelivery, resolvePinnedSourcePath, resultProblem, selectExactText, shortQuoteId, validReadRange,
+  PIN_ERROR, projectDiligenceReferenceChoices, rememberDelivery, resolvePinnedSourcePath, resultProblem, selectExactText, shortQuoteId, validReadRange, withoutUnverifiedMetadata,
   type AnalystResult, type ExactSelection,
 } from "./diligence-boundary.ts";
 
@@ -47,6 +47,38 @@ export function extractAnalystJson(raw: string): Record<string, unknown> | undef
       // Try earlier block.
     }
   }
+}
+
+/** A complete AnalystResult object that the model sent as a JSON string instead of an object. */
+export function parseStringifiedResult(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "string" ? extractAnalystJson(value) : undefined;
+}
+
+/** Pi's native schema error for a `result` sent as a string. */
+const STRING_RESULT_ERROR = /\bresult: expected object, got string\b/u;
+
+/** Concrete repair for a `result` sent as a string that is not a complete analyst object. */
+export function stringResultRepair(submitted: unknown): string {
+  let detail = "";
+  if (typeof submitted === "string") {
+    detail = " The text inside it parses as JSON but is not one complete analyst object with source, status, parties, findings, missingMaterials and unsupported.";
+    try {
+      JSON.parse(submitted);
+    } catch (error) {
+      const reason = (error as Error).message;
+      const at = /position (\d+)/u.exec(reason);
+      const from = at ? Math.max(0, Number(at[1]) - 60) : 0;
+      // Start the excerpt on a word boundary so it never opens mid-word.
+      const window = at ? submitted.slice(from, Number(at[1])) : "";
+      const before = from > 0 ? window.replace(/^\S*\s+/u, "") : window;
+      detail = ` The text inside it is also not valid JSON (${reason})` +
+        (before ? `; the error comes right after ${JSON.stringify(before)}` : "") +
+        ". Close each finding's braces only after all of its fields.";
+    }
+  }
+  return "\nRepair: `result` was sent as a quoted string of JSON text. Send the object itself, not a quoted string: " +
+    "{\"result\": {\"source\": ..., \"status\": ..., \"parties\": [...], \"findings\": [...], \"missingMaterials\": [...], \"unsupported\": [...]}}." +
+    detail + " Keep every finding, quotation and selection ID you already chose.";
 }
 
 function runContext(ctx: ExtensionContext, db: RunStore) {
@@ -223,7 +255,17 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
       const args = explicit[0].arguments;
       if (args && Object.hasOwn(args, "error") && !Object.hasOwn(args, "result")) return;
       if (exhausted()) return terminalError(budgetError);
-      return;
+      // A complete analyst object sent as a JSON string would fail native validation and spend
+      // an attempt on the envelope alone. Pass the parsed object on instead; native schema
+      // validation and every grounding check still run on it unchanged.
+      const parsed = args && Object.keys(args).length === 1 ? parseStringifiedResult(args.result) : undefined;
+      if (!parsed) return;
+      return {
+        message: {
+          ...message,
+          content: parts.map(part => part === explicit[0] ? { ...part, arguments: { result: parsed } } : part),
+        },
+      };
     }
     if (message.stopReason !== "stop" || parts.some(part => part.type !== "text" && part.type !== "thinking")) return;
     const raw = parts
@@ -247,7 +289,18 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
     const shortIds = new Map([...quoteAliases].map(([alias, canonical]) => [canonical, alias]));
     const issued: Record<SelectionKind, string[]> = { party: [], quote: [] };
     for (const [id, { kind }] of selections) issued[kind].push(shortIds.get(id) ?? id);
+    const submittedResults = new Map<string, unknown>();
+    for (const message of messages) {
+      if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if (part.type === "toolCall" && part.name === RESULT_TOOL) submittedResults.set(part.id, part.arguments?.result);
+      }
+    }
     return { messages: messages.map(message => {
+      if (message.role === "toolResult" && message.toolName === RESULT_TOOL && message.isError && Array.isArray(message.content) &&
+          message.content.some(part => part.type === "text" && STRING_RESULT_ERROR.test(part.text ?? ""))) {
+        return { ...message, content: [...message.content, { type: "text", text: stringResultRepair(submittedResults.get(message.toolCallId)) }] };
+      }
       if (message.role !== "system" || !message.toolsAdded?.some(tool => tool.name === RESULT_TOOL)) return message;
       return { ...message, toolsAdded: message.toolsAdded.map(tool => tool.name === RESULT_TOOL
         ? { ...tool, parameters: projectDiligenceReferenceChoices(tool.parameters, issued) }
@@ -346,13 +399,15 @@ export function registerDiligenceAnalyst(pi: ExtensionAPI, openStore: (cwd: stri
           }
           return selection.text;
         };
-        const result: AnalystResult = {
+        const resolved: AnalystResult = {
           ...submitted,
           parties: submitted.parties.map((party, i) => ({ ...party, name: resolve("party", party.name, `parties[${i}].name`) })),
           findings: submitted.findings.map((finding, i) => ({ ...finding, quote: resolve("quote", finding.quote, `findings[${i}].quote`) })),
           missingMaterials: submitted.missingMaterials.map((material, i) => ({ ...material, quote: resolve("quote", material.quote, `missingMaterials[${i}].quote`) })),
         };
-        const problem = resultProblem(result, source, budget, value => deliveredWholeWords(source.text, pages, value));
+        const witnessed = (value: string) => deliveredWholeWords(source.text, pages, value);
+        const result = withoutUnverifiedMetadata(resolved, source, witnessed);
+        const problem = resultProblem(result, source, budget, witnessed);
         if (problem) throw new Error(problem);
         if (source.sha256) result.sourceSha256 = source.sha256;
         event.input.result = result;

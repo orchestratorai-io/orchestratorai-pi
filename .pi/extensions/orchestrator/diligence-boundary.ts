@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import type { Source } from "./follow-up-sources.ts";
 import { locateVerbatimQuote } from "./guards.ts";
+import { diagnoseQuote, foldQuoteMarks } from "./quote-repair.ts";
 import { CORRUPT_FLOW, parseStoredObject } from "./stored-json.ts";
 
 const HANDOFF_BYTES = 160 * 1024;
@@ -244,13 +245,6 @@ export function bindInventory(value: unknown, cwd: string, project: string, pins
 }
 
 /**
- * Quotation marks folded to one character, one UTF-16 unit for one, so an index in the folded
- * text is the same index in the original: a straight ' or " in a rejected quote still finds the
- * source's own marks, and the fragment offered is always sliced from the source itself.
- */
-const foldQuoteMarks = (text: string) => text.replace(/['"\u2018\u2019\u201A\u201B\u201C\u201D\u201E\u201F\u2032\u2033]/gu, "\"");
-
-/**
  * Find a contiguous, delivered fragment of a rejected quote to offer for reconsideration. The
  * fragment is always exact source text. With `names`, only a fragment naming it verbatim counts.
  */
@@ -284,6 +278,25 @@ function namedMaterialFragment(material: string, quote: string): string | undefi
       if (/[\p{L}\p{N}]{3}/u.test(run) && locateVerbatimQuote(quote, run)) return run;
     }
   }
+}
+
+/**
+ * The result without optional title, date and locator values that are not verbatim, delivered
+ * source text. The analyst is told to omit such metadata; dropping it here removes unverified
+ * text instead of spending a whole resubmission on an optional field. Required fields and every
+ * quotation are left for `resultProblem` to verify as before.
+ */
+export function withoutUnverifiedMetadata(result: AnalystResult, source: Source, witnessed: (value: string) => boolean): AnalystResult {
+  if (source.state !== "searched") return result;
+  const verified = (value: string) => locateVerbatimQuote(source.text, value) !== undefined && witnessed(value);
+  const { title, date, ...rest } = result;
+  return {
+    ...rest,
+    ...(title !== undefined && verified(title) ? { title } : {}),
+    ...(date !== undefined && verified(date) ? { date } : {}),
+    findings: result.findings.map(({ locator, ...finding }) =>
+      locator !== undefined && verified(locator) ? { ...finding, locator } : finding),
+  };
 }
 
 export function resultProblem(result: AnalystResult, source: Source, budget: number, witnessed: (value: string) => boolean): string | undefined {
@@ -335,9 +348,17 @@ export function resultProblem(result: AnalystResult, source: Source, budget: num
         : "";
       return [`${field}: ${JSON.stringify(excerpt)}${note}`];
     });
-    const guidance = excerpts.length
-      ? `\nExact delivered fragments. Use a fragment only if it supports the finding after any needed narrowing:\n${excerpts.join("\n")}`
-      : "";
+    // Say where each rejected value departs from the delivered source and what the source says
+    // there, so the next attempt fixes that spot instead of resubmitting the same text.
+    const repairSources = [{ name: source.document, text: source.text }];
+    const departures = fields.flatMap(([field, value]) => {
+      const diagnosis = diagnoseQuote(value, repairSources, witnessed);
+      return diagnosis ? [`${field} ${diagnosis}`] : [];
+    });
+    const guidance = (departures.length ? `\nWhere each rejected value departs from the pinned source:\n${departures.join("\n")}` : "") +
+      (excerpts.length
+        ? `\nExact delivered fragments. Use a fragment only if it supports the finding after any needed narrowing:\n${excerpts.join("\n")}`
+        : "");
     const suffix = ` Fix field(s): ${fieldNames}. Omit invalid optional title/date/locator fields. Replace rejected quotes with exact contiguous text or an offered selectionId. If no exact evidence supports a finding, record the unresolved question in unsupported. Call pi_agents_submit_result with the corrected object.${guidance}`;
     return badLiterals.some(([, value]) => value.trim() && source.text.includes(value))
       ? "Copy source fields and quotation text verbatim on whole words; a submitted value appears only inside longer words of the pinned original." + suffix
