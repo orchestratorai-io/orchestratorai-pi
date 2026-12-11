@@ -1183,7 +1183,12 @@ export function registerReportGrounding(
             ...abstentionIssues.slice(0, Math.max(2, 6 - Math.min(groundingIssues.length, 4))),
           ].slice(0, 6)
         : issues.slice(0, 6);
-      const summary = displayed.map((issue, i) => `${i + 1}. ${issue.message}`).join("\n");
+      const formatHint = stage.workflow === "due-diligence" &&
+        groundingIssues.some(({ kind }) => kind === "quote") &&
+        looksLikeJson(event.input.result.trim())
+        ? "The result is formatted as JSON. In the result tool, submit the synthesis as Markdown headings and prose inside the result string, without a JSON object. In Markdown, quote only exact source excerpts and label recommendations separately.\n"
+        : "";
+      const summary = formatHint + displayed.map((issue, i) => `${i + 1}. ${issue.message}`).join("\n");
       const activeBucket = groundingIssues.length ? "grounding" : "abstention";
       const attempts = activeBucket === "grounding" ? ++groundingRejections : ++abstentionRejections;
       const bucketLabel = activeBucket === "grounding" ? "grounding" : "semantic abstention";
