@@ -635,6 +635,42 @@ test("validateReportGrounding distinguishes explicitly framed proposed/redline q
   assert.match(fabIssues[0].message, /Seller shall pay Buyer ten million dollars/);
 });
 
+test("diligence synthesis gives format-specific feedback for a rejected JSON result", (t) => {
+  const cwd = mkdtempSync(path.join(tmpdir(), "pi-synthesis-format-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(path.join(cwd, "room"));
+  writeFileSync(path.join(cwd, sampleDoc.name), sampleDoc.text);
+  const db = new RunStore(cwd);
+  t.after(() => db.close());
+  db.createRun({ id: "synthesis", workflow: "due-diligence", title: "Synthesis", params: { target: "room" } });
+  db.appendEvent({ runId: "synthesis", type: "node_session", summary: "Synthesis", detail: "session" });
+
+  const handlers = new Map<string, Function>();
+  registerReportGrounding({ on: (event: string, fn: Function) => handlers.set(event, fn) } as any, () => db);
+  const ctx = { cwd, sessionManager: { getSessionFile: () => "session", getSessionDir: () => cwd } };
+  const submit = (result: string) => handlers.get("tool_call")!({ toolName: "pi_agents_submit_result", input: { result } }, ctx);
+  handlers.get("before_agent_start")!({ prompt: "Diligence boundary: synthesis\nSynthesize." }, ctx);
+
+  const unsupported = "Unlimited service credits are payable starting July 9, 2031.";
+  const wrongFormat = JSON.stringify({ "risk summary": unsupported }, null, 2);
+  const first = submit(wrongFormat);
+  assert.equal(first.block, true);
+  assert.match(first.reason, /grounding attempt 1\/2/);
+  assert.match(first.reason, /do not appear verbatim in the pinned source\(s\)/);
+  assert.match(first.reason, /Unlimited service credits/);
+  assert.match(first.reason, /2031-07-09/);
+  assert.match(first.reason, /submit the synthesis as Markdown headings and prose inside the result string/);
+
+  const wrongQuote = submit(`## Risk matrix\nThe agreement states "${unsupported}"`);
+  assert.equal(wrongQuote.block, true);
+  assert.match(wrongQuote.reason, /grounding attempt 2\/2/);
+  assert.match(wrongQuote.reason, /Unlimited service credits/);
+  assert.doesNotMatch(wrongQuote.reason, /formatted as JSON/);
+
+  const accepted = "## Risk matrix\nThe agreement states \"Service credits are the sole and exclusive remedy for availability failures.\"";
+  assert.equal(submit(accepted), undefined);
+});
+
 test("registerReportGrounding isolates grounding and abstention retry budgets at intermediate synthesis stages while staying fail-closed", (t) => {
   const cwd = mkdtempSync(path.join(tmpdir(), "pi-synthesis-isolation-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
