@@ -274,9 +274,9 @@ test('offline replay binds the fixture receipt, prompt and saved judge, and writ
 
   await writeJson(path.join(caseDir, 'input-proof.json'), { ...proof, documents: [] });
   rejectReplay(/Reviewed prompt or generation record changed/);
-  const outbound = spawnSync(process.execPath, [cli, 'judge', ...args], { encoding: 'utf8' });
-  assert.equal(outbound.status, 1);
-  assert.match(outbound.stderr, /Usage: run.mjs check\|generate\|prepare\|replay/);
+  const unapproved = spawnSync(process.execPath, [cli, 'judge', ...args], { encoding: 'utf8' });
+  assert.equal(unapproved.status, 1);
+  assert.match(unapproved.stderr, /Usage: run.mjs check\|generate\|prepare\|judge\|replay/);
 });
 
 test('offline replay uses the saved report projection without changing saved evidence', async (context) => {

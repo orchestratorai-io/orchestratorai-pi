@@ -487,6 +487,14 @@ export function unsupportedTerms(claim: string, evidence: string): boolean {
  */
 export type TermMismatch = "quote" | "claim" | "missing";
 export function termMismatch(claim: string, evidence: string): TermMismatch | undefined {
+  return termMismatchDetails(claim, evidence)?.kind;
+}
+
+export type QuantityMismatch = { kind: "quote" | "claim" }
+  | { kind: "missing"; terms: Array<{ value: number; unit?: string }> };
+
+/** The same comparison as termMismatch, with the unmatched values for repair messages. */
+export function termMismatchDetails(claim: string, evidence: string): QuantityMismatch | undefined {
   return mismatch(claim, evidence, false);
 }
 
@@ -500,15 +508,15 @@ function unsupported(claim: string, evidence: string, bare: boolean): boolean {
   return mismatch(claim, evidence, bare) !== undefined;
 }
 
-function mismatch(claim: string, evidence: string, bare: boolean): TermMismatch | undefined {
+function mismatch(claim: string, evidence: string, bare: boolean): QuantityMismatch | undefined {
   const stated = readQuantities(claim);
   const quoted = readQuantities(evidence);
-  if (inconsistent(quoted)) return "quote";
-  if (inconsistent(stated)) return "claim";
+  if (inconsistent(quoted)) return { kind: "quote" };
+  if (inconsistent(stated)) return { kind: "claim" };
   // Periods compare once converted, so "one year" is supported by "twelve (12) months",
   // and amounts once scaled, so "$1.5 million" is "$1,500,000" and never "$1.5 billion".
   const withUnit = new Set(quoted.quantities.filter(({ unit }) => unit).map(q => key(scaled(q), q.unit!)));
   const anywhere = new Set(quoted.quantities.map(scaled));
-  return stated.quantities.some(q => q.unit ? !withUnit.has(key(scaled(q), q.unit)) : bare && !anywhere.has(scaled(q)))
-    ? "missing" : undefined;
+  const missing = stated.quantities.filter(q => q.unit ? !withUnit.has(key(scaled(q), q.unit)) : bare && !anywhere.has(scaled(q)));
+  if (missing.length) return { kind: "missing", terms: missing.map(q => ({ value: scaled(q), unit: q.unit })) };
 }

@@ -196,15 +196,19 @@ It checks saved YAML against the installed reviewed recipe before launch. If the
 installed recipe changes, its saved copies stay on disk and require a matching
 reviewed recipe to launch.
 
-All fourteen Legal workflows are Ready: each has a `.pi/workflows/{id}.yaml` carrying both its flow and its
-launch UI. Every one below has completed at least one full run on `qwen3.6` through Ollama.
+All fourteen Legal workflows have a `.pi/workflows/{id}.yaml` carrying both the workflow and its
+launch UI. Each has completed at least one full run on `qwen3.6` through Ollama.
+
+Deal Memo is a preview and has no official quality grade. A synthetic Due Diligence run on
+December 30, 2026 at 16:27 UTC, using Pi revision `59f9650`, earned Tier 1 (Junior) with 100/100
+under the pinned legal benchmark. That score applies to the measured run.
 
 | Workflow | Input | Composition | Attorney gates |
 |---|---|---|---|
 | `document-onboarding` | document | classifier ∥ completeness → summary | final review |
 | `contract-review` | contract | red ∥ blue → arbitrator → **gate** → summary | mid-flow + final |
 | `due-diligence` | folder | inventory → map(analyst) → **gate 1** → synthesis → **gate 2** → report | 2 + final |
-| `deal-memo` | diligence record | intake → 5 section drafters ∥ → assembly → **gate** → finalize | 1 + final |
+| `deal-memo` (Preview) | diligence record | intake → 5 section drafters ∥ → assembly → **gate** → finalize | 1 + final |
 | `adversarial-brief` | brief | analyst → round 1 {blue ×3 ∥ → red ×3 ∥ → judge} → switch(converged? skip : round 2) → synthesis → **gate** → fortify → report | 1 + final |
 | `discovery-review` | folder | inventory → map(coder) → batcher → **privilege** → **relevance** → **hot docs** → **QA sample** → production set + privilege log | 4 + final |
 | `deposition-prep` | typed | case analyst → switch(mode) { outline: questions → research \| cross-exam: opposing counsel → predicted cross } → report | final review |

@@ -1,13 +1,25 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Doc } from "./guards.ts";
 import { attachPassages, sourcePassages } from "./source-passages.ts";
-import type { RunStore } from "./store.ts";
+import type { RunRow, RunStore } from "./store.ts";
 import { RESULT_RECOVERY_PROMPT } from "./submission-recovery.ts";
 
 type Stage = "intake" | "section" | "synthesis" | "review" | "draft" | "audit" | "report" | "guards";
 const RESULT_TOOL = "pi_agents_submit_result";
 const MAX_INTAKE_EVIDENCE_BYTES = 32 * 1024;
+
+/** Bind report guards to the same pinned originals as submission grounding. */
+export function dealMemoGuardRecords(db: RunStore, run: RunRow): { citationRecord: Doc[]; checklistRecord: Doc[] } {
+  const { source, parent } = db.verifyDealMemoHandoff(run);
+  const checklistRecord = parent ? db.diligenceSourceContext(parent)
+    .filter(({ state, sha256 }) => state === "searched" && sha256)
+    .map(({ document, text, sha256 }) => ({ name: document, text, sha256 })) : [];
+  // A linked export is secondary material. Missing originals leave the check in review.
+  const citationRecord = parent ? checklistRecord : [{ name: source.document, text: source.text }];
+  return { citationRecord, checklistRecord };
+}
 
 export function registerDealMemoHandoff(pi: ExtensionAPI, openStore: (cwd: string) => RunStore): void {
   let task: { stage: Stage; runId: string } | undefined;

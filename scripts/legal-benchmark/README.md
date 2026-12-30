@@ -1,6 +1,6 @@
 # Pi synthetic legal benchmark adapter
 
-This adapter stages an explicitly pinned synthetic fixture pack for Pi and can replay saved verdicts with the explicitly pinned shared grader. The fixture pack, evaluator and run evidence are supplied separately. Use only evaluator commits you trust to execute locally. The adapter has no frontier transport. Preparing a packet writes it to the private evidence directory for review.
+This adapter stages an explicitly pinned synthetic fixture pack for Pi and can replay saved verdicts with the explicitly pinned shared grader. The fixture pack, evaluator and run evidence are supplied separately. Use only evaluator commits you trust to execute locally. The adapter can submit an approved packet to loopback Ollama. Preparing a packet writes it to the private evidence directory for review.
 
 ## Run
 
@@ -143,6 +143,35 @@ npm_config_cache="$(npm config get cache)" \
 The harness installs only the committed locks from the npm cache. Keep its JSON receipt,
 sessions, report revisions, and journal in the private evidence directory.
 
+## Local judge proof transport
+
+The transport binds a verdict to its saved request and report. An accepted proof allows the
+pinned scorer to evaluate the verdict. Judge model calibration is separate. Deal Memo is a preview
+and has no official quality grade.
+
+Review the prepared packet before authorizing a single on-device judge request. Supply the exact
+prompt digest printed by `prepare`, the judge model tag and its approved installed digest.
+
+```sh
+node scripts/legal-benchmark/run.mjs judge \
+  --evaluator="$evaluator" --fixture-revision="$fixture_revision" \
+  --evidence="$evidence" --run="$run" --case="$case_id" \
+  --judge-model="$judge_model" --judge-digest="$judge_digest" --approved-prompt-sha256="$prompt_digest"
+```
+
+The command takes the same Ollama lane as generation. It preserves the pinned rubric and derives
+a request schema from the pinned judge schema. The approved packet stays on disk. The model sees
+the same report with line numbers, records a factual-review status for every nonblank line, and gives
+continuous line ranges for found issues and factual defects. The adapter passes those exact report spans to the scorer. Quote selections resolve
+against a report-only index that excludes backticked file references. For quotes outside the
+index, the judge supplies the verbatim wording. All source attribution uses canonical source IDs.
+
+The pinned scorer validates the proof before `judge.json` is published. The local request receipt
+and raw response stay with the attempt. Replay checks both against the saved verdict and binds them
+to the proof producer revision. Replay a prior local proof with the frozen adapter that produced it.
+Keep failed attempts and their available evidence. Use a separate private copy of the prepared packet
+for a separately authorized attempt.
+
 ## Replay
 
 Review each prepared packet and approve its exact digest through the authorized judging flow. Replay consumes that flow’s saved `judge.json` and requires the exact expected judge model ID. The command checks the canonical source text, saved record and rebuilt prompt against the receipt. The saved verdict must identify the same prompt and model. Historical records can replay from a scratch copy with the record, receipt, prompt and verdict. Preparing a new packet also requires the completed SQLite journal.
@@ -153,7 +182,7 @@ node scripts/legal-benchmark/run.mjs replay \
   --evidence="$evidence" --run="$run" --case="$case_id" --judge-model="$judge_model"
 ```
 
-Judges sometimes quote report text without its Markdown emphasis, for example `Section 4 (Assignment): Requires` for `**Section 4 (Assignment):** Requires`. Before grading, replay re-anchors each judge excerpt that is not already in the report to the exact report span it matches once `*` emphasis markers are ignored (`judge-excerpts.mjs`). Words, numbers, punctuation and order must match exactly and the span must start and end on whole tokens; a `*` with spaces on both sides (`2 * 3`) or inside a word or number stays literal. The pinned scorer then checks the span with its own rules, the saved verdict is not rewritten, and the output records how many excerpts were re-anchored under `provenance.judge_excerpt_anchoring`.
+Judges sometimes quote report text without its Markdown emphasis, for example `Section 4 (Assignment): Requires` for `**Section 4 (Assignment):** Requires`. Before grading a legacy verdict, replay re-anchors each judge excerpt that is not already in the report to the exact report span it matches once `*` emphasis markers are ignored (`judge-excerpts.mjs`). Words, numbers, punctuation and order must match exactly and the span must start and end on whole tokens; a `*` with spaces on both sides (`2 * 3`) or inside a word or number stays literal. The pinned scorer then checks the span with its own rules, the saved verdict is not rewritten, and the output records how many excerpts were re-anchored under `provenance.judge_excerpt_anchoring`.
 
 To apply a shared scorer correction, add `--scorer-revision="$corrected_scorer_commit"` while keeping the fixture pin and saved verdict the same. Each scorer writes a separate `replay-<scorer-commit>.json`. The output records both pins and the scorer digest. Compare both stacks only under the same scoring revision. An offline replay verifies the saved evidence and calculation. A single accepted generation per case establishes a baseline on synthetic material. The benchmark does not establish repeatability or attorney calibration.
 

@@ -10,6 +10,8 @@ import YAML from "yaml";
 import { termMismatch, unsupportedNumbers, unsupportedTerms } from "./quantities.ts";
 import { route, type Rubric, type DecisionClient } from "./decisions/index.ts";
 import { loadRubricDir } from "./decisions/node.ts";
+import { dealMemoGuardRecords } from "./deal-memo-handoff.ts";
+import { RunStore } from "./store.ts";
 import {
   datesIn, missingDates, splitSentences, extractClaims, extractFindings, selectSections, pickRecord, loadDocs,
   mentions, mentionedUnder, guardBlock, validateSpec, fill, citationGuard, severityGuard, privilegeGuard, signalGuard,
@@ -91,6 +93,45 @@ function checklistRun(workflow: string, body: string, sources: Doc[] = [pinnedTe
     report: body, params: {}, projectDir, checklistRecord: sources, citationRecord: sources,
   });
 }
+
+test("linked Deal Memo citations are checked against the pinned originals", async (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pi-memo-citation-"));
+  const db = new RunStore(cwd);
+  t.after(() => { db.close(); fs.rmSync(cwd, { recursive: true, force: true }); });
+  const trueClaim = "The supplier must give written notice within 17 business days.";
+  const summaryClaim = "The supplier must give written notice within 17 calendar days.";
+  const summary = "# Due diligence\n\n" + summaryClaim;
+  fs.writeFileSync(path.join(cwd, "supply-agreement.md"), trueClaim);
+  fs.writeFileSync(path.join(cwd, "diligence.md"), summary);
+  db.createRun({ id: "diligence", workflow: "due-diligence", title: "Diligence", params: { target: "supply-agreement.md" } });
+  db.finishRun("diligence", { status: "completed", resultMarkdown: summary }, { checkpointId: "final" });
+  const memo = db.createRun({ id: "memo", workflow: "deal-memo", title: "Memo",
+    params: { target: "diligence.md", parent_run_id: "diligence" } });
+
+  const workflow = fs.readFileSync(path.join(projectDir, ".pi", "workflows", "deal-memo.yaml"), "utf8");
+  const spec = validateSpec(YAML.parse(guardBlock(workflow)!));
+  const client = stub(({ claim, record }) => {
+    assert.match(record, /=== supply-agreement\.md ===/);
+    assert.doesNotMatch(record, /diligence\.md/);
+    const supported = record.includes(claim);
+    return { asserts_fact: 1, supported: supported ? 1 : 0, fidelity: supported ? 2 : 0 };
+  });
+  const run = await runGuards({ client, rubrics }, spec, {
+    report: `${trueClaim}\n\n${summaryClaim}`, params: { target: "diligence.md" }, projectDir: cwd,
+    ...dealMemoGuardRecords(db, memo),
+  });
+  const citations = run.results.find(({ guard }) => guard === "citations");
+  assert.deepEqual(citations?.items.map(({ item, decision }) => [item, decision]),
+    [[trueClaim, "pass"], [summaryClaim, "block"]]);
+
+  fs.writeFileSync(path.join(cwd, "supplied-report.md"), "# Standalone handoff\n\n" + trueClaim);
+  const standalone = db.createRun({ id: "standalone", workflow: "deal-memo", title: "Standalone",
+    params: { target: "supplied-report.md" } });
+  assert.deepEqual(dealMemoGuardRecords(db, standalone), {
+    citationRecord: [{ name: "supplied-report.md", text: "# Standalone handoff\n\n" + trueClaim }],
+    checklistRecord: [],
+  });
+});
 
 test("report guard settings require record_steps to be a list of non-empty labels", () => {
   for (const value of ["notes", "null", "{ label: notes }", "[notes, 3]", "[notes, null]", '[""]']) {

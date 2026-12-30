@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { buildClausePrecisionIndex } from "./clause-precision.ts";
+import { buildCollateralStatusCheck } from "./collateral-status.ts";
 import { markdownLines } from "./attorney-checklist.ts";
 import { locateVerbatimQuote, RECORD_BREAK, splitSentences, type Doc } from "./guards.ts";
 import { readQuantities } from "./quantities.ts";
@@ -672,6 +673,381 @@ function dollarMatchesText(dollar: string, text: string): boolean {
 
 const foldWhitespace = (text: string) => text.replace(/\s+/gu, " ").trim();
 
+const SELLER_REP_CAP = new RegExp(
+  String.raw`\bsellers?(?:['’]s?|[- ]side)?\s+(?:contractual\s+)?(?:indemnity|indemnification(?:\s+(?:exposure|liability))?|liability|exposure)` +
+  String.raw`\s+for\s+general\s+(?:reps?|representations?|warrant(?:y|ies))(?:\s+and\s+warrant(?:y|ies))?(?:\s+(?:breaches?|claims?))?(?<qualification>\s+\([^()]{1,100}\))?` +
+  String.raw`\s+(?:is|are|will be|shall be|remains?)\s+(?:(?:also|still)\s+)?(?:capped|limited)\s+(?:at|to)\s+` +
+  String.raw`(?:(?<retention>(?:the\s+)?(?:(?:insurance|policy|rwi)\s+)?retention(?:\s+amount)?)\s*\(?)?(?<amount>${CURRENCY_ATOM})(?![\p{L}\p{N}_]|[.,]\d)`,
+  "iu",
+);
+const COVERAGE_LIMIT = /^\s*\)?\s*,?\s*(?:but\s+)?(?:(?:(?:only\s+)?to the extent|only (?:if|when))\s+(?:(?:the\s+)?(?:claim|breach)\s+is\s+)?covered(?:\s+(?:by|under)\s+(?:the\s+)?(?:rwi(?:\s+policy)?|insurance(?:\s+policy)?|policy))?|(?:only\s+)?for covered claims?)\b[.!]?\s*$/i;
+const EXCLUSION_CONDITION = /\b(?:if|when|where)\s+(?:(?:the\s+)?(?:rwi|insurer|insurance|policy)\s+(?:(?:denies|rejects)\s+(?:the|a|this)\s+claim(?:\s+within\s+the\s+retention(?:\s+band)?)?\s+or\s+)?(?:expressly\s+)?excludes?\s+(?:it|them|(?:the|a|this|such)\s+claims?)(?:\s+entirely)?|(?:the|a|this|such)\s+claim\s+is\s+(?:not covered by|excluded from)\s+(?:the\s+)?(?:rwi|insurance|policy))\s*,/i;
+const LOSS_CAUSE = /^(?:[\p{L}\p{N}'’-]+\s+){1,6}(?:bears?|absorbs?|retains?|assumes?)\s+(?:the\s+)?(?:(?:full|entire|uncovered|remaining)\s+)?(?:loss(?:es)?|risk|exposure)\s+(?:because|since)$/iu;
+const CAP_INQUIRY = /\b(?:whether|verify|confirm|clarify|determine|check|propos(?:al|e[sd]?)|recommend(?:ation|s|ed)?|unclear)\b/i;
+const CAP_NEGATION = /\b(?:not|no|neither|nor|never|cannot|unless|except|outside|other than|save)\b/i;
+const INSURANCE_CONTEXT = /\b(?:rwi|insurance|insurer|policy)\b/i;
+const SELLER_LIMIT = /\bsellers?\b[^.!?;]{0,140}\b(?:cap(?:ped)?|limit(?:ed)?|shall not exceed|maximum|ceiling)\b/i;
+const SOURCE_CAP_BREAK = /;|,?\s+(?:but|and|whereas|while)\s+(?=(?:the\s+)?sellers?\b)/i;
+const CAP_CURRENCY = new RegExp(String.raw`${CURRENCY_ATOM}(?![\p{L}\p{N}_]|[.,]\d)`, "giu");
+
+function buildInsuranceCapCheck(sources: readonly Doc[]) {
+  let recorded: Array<{ doc: Doc; amount: number; coverageOnly: boolean }> | undefined;
+  return (prose: string, cited: readonly Doc[]) => splitSentences(prose.replace(/[*_`]/g, ""), true).flatMap(sentence => {
+    const condition = EXCLUSION_CONDITION.exec(sentence);
+    if (!condition) return [];
+    const before = sentence.slice(0, condition.index);
+    if (CAP_INQUIRY.test(before) || CAP_NEGATION.test(before)) return [];
+    const consequent = sentence.slice(condition.index + condition[0].length);
+    const cap = SELLER_REP_CAP.exec(consequent);
+    if (!cap || cap.groups!.qualification) return [];
+    const lead = consequent.slice(0, cap.index).trim();
+    // Only a direct cap or cap expressly offered as the reason for the loss shares the exclusion condition.
+    if (lead && (!LOSS_CAUSE.test(lead) || CAP_INQUIRY.test(lead) || CAP_NEGATION.test(lead))) return [];
+    const tail = consequent.slice(cap.index + cap[0].length);
+    if (!/^\s*[.!]?\s*$/.test(tail)) return [];
+    const amount = parseScaledAmount(cap.groups!.amount);
+    if (!amount) return [];
+
+    recorded ??= sources.flatMap(doc => markdownLines(doc.text)
+      .filter(({ level, fenced, inContext }) => level === undefined && !fenced && !inContext)
+      .flatMap(({ line }) => splitSentences(line.replace(/[*_`]/g, ""), true))
+      .flatMap(sentence => sentence.split(SOURCE_CAP_BREAK)).flatMap(source => {
+        const limit = SELLER_LIMIT.exec(source);
+        if (!limit || source.trimEnd().endsWith("?") || CAP_INQUIRY.test(source.slice(0, limit.index + limit[0].length))) return [];
+        const match = SELLER_REP_CAP.exec(source);
+        if (match && COVERAGE_LIMIT.test(source.slice(match.index + match[0].length))) {
+          // Repeating a covered-only cap without naming the policy does not establish a separate cap.
+          const { retention, amount } = match.groups!;
+          if (!retention || !INSURANCE_CONTEXT.test(source)) return [];
+          const value = parseScaledAmount(amount);
+          return value ? [{ doc, amount: value.value, coverageOnly: true }] : [];
+        }
+        // A different Seller limit may govern excluded claims even if phrased differently.
+        return [...source.slice(limit.index).matchAll(CAP_CURRENCY)].flatMap(m => {
+          const value = parseScaledAmount(m[0]);
+          return value ? [{ doc, amount: value.value, coverageOnly: false }] : [];
+        });
+      }));
+    const sameAmount = recorded.filter(entry => entry.amount === amount.value);
+    // A separately stated limit at the same amount can govern excluded claims.
+    if (sameAmount.some(entry => !entry.coverageOnly)) return [];
+    const supported = sameAmount.find(({ doc }) => !cited.length || cited.includes(doc));
+    return supported ? [
+      `Insurance retention cap reaches only covered claims under the pinned wording in \`${supported.doc.name}\`. The draft applies ${amount.raw} to a claim excluded from coverage. State the coverage limit and cite a separate pinned provision before asserting the same cap for excluded claims.`,
+    ] : [];
+  });
+}
+
+const EARNOUT = /\b(?:earn[- ]?out|contingent consideration)\b/i;
+const EARNOUT_METHOD = /\b(?:(?:earn[- ]?out|contingent consideration)\s+(?:(?:calculation\s+)?(?:formula|methodology|metric|definition)|(?:is|shall be|will be)\s+calculated)|(?:formula|methodology|metric|definition)\s+for\s+(?:the\s+)?(?:earn[- ]?out|contingent consideration))\b/i;
+const EARNOUT_ATTACHMENT_LINK = /^\s*(?:(?:is|shall be|will be)\s+)?(?:(?:set out|set forth|specified|defined|stated)\s+)?(?:in|under|pursuant to)\s+$/i;
+const REQUIRED_BEFORE_SIGNING = /^\s*(?:\([^()]+\)\s*)?(?:,?\s*which\s+(?:[^,.;]{0,60}\s+)?)?(?:shall|must)\s+[^.!?;]{0,90}\b(?:agree(?:d)?|attach(?:ed)?|complete[ds]?|finali[sz]e[ds]?)\b[^.!?;]{0,90}\b(?:before|prior to)\s+(?:the\s+)?(?:signing|execution)\b/i;
+const EARNOUT_LOSS = /\b(?:forfeit\w*|waiv\w*|lapse[ds]?|extinguish\w*|void|loss|zero|deemed|condition precedent|no\s+(?:payment|amount|earn[- ]?out)|(?:not|never)\s+(?:be\s+)?(?:paid|payable|due|owed|entitled|earned)|(?:earn[- ]?out|contingent consideration)\s+(?:(?:will|shall|automatically|be)\s+)*(?:terminat\w*|expir\w*|cancel\w*)|(?:termination|expiration|cancellation)\s+of\s+(?:the\s+)?(?:earn[- ]?out|contingent consideration))\b/i;
+const ATTACHMENT_ACTION = String.raw`(?:agree(?:\s+on)?|attach|complete|finali[sz]e)`;
+const FAILED_ATTACHMENT = new RegExp(String.raw`^failure\s+to\s+${ATTACHMENT_ACTION}\s+(?:the\s+)?$`, "i");
+const AUTOMATIC_EARNOUT_LOSS = /^\s+(?:will|shall)\s+(?:(?:cause|trigger|result\s+in|lead\s+to)\s+automatic\s+forfeiture\s+of|automatically\s+forfeit)\s+(?:(?:the|any)\s+)?(?:base\s+)?(?:earn[- ]?out|contingent consideration)\s*(?:\[[^\]\n]+\]\s*)*[.!]?$/i;
+const CONDITIONAL_EARNOUT_PROSE = /\b(?:if|unless|whether|provided|absent|subject to|assum\w*|propos\w*|hypothetical)\b/i;
+const EARNOUT_QUALIFIER = /;(?!\s*(?:only\s+if|if|unless|provided|absent|subject|except|however|but|yet)\b)/i;
+const SOURCE_ATTACHMENT_FAILURE = new RegExp(
+  String.raw`\b(?:failure|fail(?:s|ed)?)\s+to\s+${ATTACHMENT_ACTION}\s+(?:the\s+)?$`,
+  "i",
+);
+const INCOMPLETE_SOURCE_ATTACHMENT = /^\s+(?:is|remains)\s+(?:incomplete|unagreed|unfinali[sz]ed|unattached|not\s+(?:agreed|attached|completed|finali[sz]ed))\b/i;
+const SOURCE_ATTACHMENT_COMPLETION = /\b(?:completion|finali[sz]ation|execution|adoption|approval|delivery)\s+of\s+(?:the\s+)?$/i;
+const UNLESS_ATTACHMENT = /\bunless\s+(?:the\s+)?$/i;
+const COMPLETED_SOURCE_ATTACHMENT = /^\s+is\s+(?:agreed|attached|completed|finali[sz]ed)\b/i;
+const PAYMENT_RIGHTS = /\b(?:payment rights?|rights? to (?:receive )?(?:(?:the|such) )?payment|condition precedent to payment|seller['’]s payments?|(?:the|such) payment)\b/i;
+const NO_EARNOUT_FORFEITURE = /\b(?:no\s+forfeiture|not\s+a\s+condition precedent|(?:does|do|will|shall|would|must|may|can)\s+not\s+(?:automatically\s+)?(?:cause|trigger|result in|lead to|forfeit|waive))\b/i;
+const AMENDS_AGREEMENT = /^\s*this\s+(?:amendment|addendum|rider|supplement)\s+(?:amends|supplements|forms part of)\s+/i;
+
+function preSigningEarnoutAttachment(sentence: string): StructuralRef | undefined {
+  const refs = extractStructuralRefs(sentence).filter(ref => ref.kind === "attachment");
+  if (refs.length !== 1) return;
+  const [ref] = refs;
+  const after = sentence.slice(ref.end);
+  if (!REQUIRED_BEFORE_SIGNING.test(after)) return;
+  const title = /^\s*\(([^()]+)\)/.exec(after)?.[1] ?? "";
+  if (EARNOUT_METHOD.test(title)) return ref;
+  const before = sentence.slice(0, ref.index);
+  const method = EARNOUT_METHOD.exec(before);
+  if (method && EARNOUT_ATTACHMENT_LINK.test(before.slice(method.index + method[0].length))) return ref;
+}
+
+function sourceForfeitureAttachment(clause: string): StructuralRef | undefined {
+  if (!EARNOUT_LOSS.test(clause) || NO_EARNOUT_FORFEITURE.test(clause)) return;
+  const refs = extractStructuralRefs(clause).filter(ref => ref.kind === "attachment");
+  if (refs.length !== 1) return;
+  const [ref] = refs;
+  const before = clause.slice(0, ref.index);
+  const after = clause.slice(ref.end);
+  if (SOURCE_ATTACHMENT_FAILURE.test(before) || INCOMPLETE_SOURCE_ATTACHMENT.test(after) ||
+      UNLESS_ATTACHMENT.test(before) && COMPLETED_SOURCE_ATTACHMENT.test(after) ||
+      SOURCE_ATTACHMENT_COMPLETION.test(before) && /\bcondition precedent\b/i.test(after)) return ref;
+}
+
+function earnoutSourceClauses(doc: Doc) {
+  let earnoutLevel: number | undefined;
+  return markdownLines(doc.text).flatMap(({ level, title, fenced, inContext, line }) => {
+    if (level !== undefined) {
+      if (earnoutLevel !== undefined && level <= earnoutLevel) earnoutLevel = undefined;
+      if (!inContext && EARNOUT.test(title)) earnoutLevel = level;
+      return [];
+    }
+    if (fenced || inContext) return [];
+    return splitSentences(line, true)
+      .flatMap(sentence => sentence.split(EARNOUT_QUALIFIER))
+      .map(raw => ({ doc, raw, clause: raw.replace(/[*_`]/g, ""), earnoutSection: earnoutLevel !== undefined }));
+  });
+}
+
+function buildEarnoutForfeitureCheck(sources: readonly Doc[], aliases: readonly DocAliasIndex[]) {
+  let record: {
+    requirements: Array<{ doc: Doc; token: string }>;
+    remedies: Array<{ doc: Doc; token: string; earnout: boolean; earnoutSection: boolean; paymentRights: boolean }>;
+    amendedAgreements: Map<Doc, Set<Doc>>;
+  } | undefined;
+  return (prose: string, cited: readonly Doc[]) => {
+    const attachments = splitSentences(prose.replace(/[*_`]/g, ""), true)
+      .flatMap(sentence => {
+        const clauses = sentence.split(EARNOUT_QUALIFIER);
+        // Only separate an introductory earnout statement. Keep any retraction
+        // or condition attached to the forfeiture assertion itself.
+        if (clauses.length === 2 && EARNOUT.test(clauses[0]) &&
+            !EARNOUT_LOSS.test(clauses[0]) && !CONDITIONAL_EARNOUT_PROSE.test(clauses[0])) return [clauses[1]];
+        return [sentence];
+      })
+      .flatMap(clause => extractStructuralRefs(clause).filter(ref => ref.kind === "attachment" &&
+        FAILED_ATTACHMENT.test(clause.slice(0, ref.index).trimStart()) &&
+        AUTOMATIC_EARNOUT_LOSS.test(clause.slice(ref.end))));
+    if (!attachments.length) return [];
+
+    if (!record) {
+      const clauses = sources.flatMap(earnoutSourceClauses);
+      const amendedAgreements = new Map<Doc, Set<Doc>>();
+      for (const { doc, raw, clause } of clauses) {
+        if (!AMENDS_AGREEMENT.test(clause)) continue;
+        const explicit = findExplicitlyCitedDocs(raw, aliases);
+        const agreements = (explicit.length ? explicit : findProseMentionedDocs(raw, aliases))
+          .filter(agreement => agreement !== doc);
+        if (agreements.length !== 1) continue;
+        const amended = amendedAgreements.get(doc) ?? new Set<Doc>();
+        amended.add(agreements[0]);
+        amendedAgreements.set(doc, amended);
+      }
+      record = {
+        requirements: clauses.flatMap(({ doc, clause }) => {
+          const ref = preSigningEarnoutAttachment(clause);
+          return ref ? [{ doc, token: ref.token }] : [];
+        }),
+        remedies: clauses.flatMap(({ doc, clause, earnoutSection }) => {
+          const ref = sourceForfeitureAttachment(clause);
+          return ref ? [{
+            doc, token: ref.token, earnout: EARNOUT.test(clause), earnoutSection, paymentRights: PAYMENT_RIGHTS.test(clause),
+          }] : [];
+        }),
+        amendedAgreements,
+      };
+    }
+
+    const { requirements, remedies, amendedAgreements } = record;
+    return attachments.flatMap(ref => {
+      const matches = new Set(requirements.filter(({ doc, token }) =>
+        token === ref.token && (!cited.length || cited.includes(doc))).map(({ doc }) => doc));
+      if (matches.size !== 1) return [];
+      const [doc] = matches;
+      if (remedies.some(remedy => {
+        if (remedy.token !== ref.token) return false;
+        if (remedy.doc === doc) return remedy.earnout || remedy.paymentRights;
+        // An attachment number can be reused. A separate remedy must be tied
+        // to the agreement whose calculation attachment the claim discusses.
+        return amendedAgreements.get(remedy.doc)?.has(doc) &&
+          (remedy.earnout || remedy.earnoutSection && remedy.paymentRights);
+      })) return [];
+      return [
+        `${ref.label} does not establish automatic forfeiture under the pinned terms in \`${doc.name}\`. Describe the pre-signing calculation requirement and the documented conditions for payment, or cite a pinned provision that imposes forfeiture.`,
+      ];
+    });
+  };
+}
+
+const RETENTION_METRIC = String.raw`(?:gross\s+revenue\s+retention|net\s+revenue\s+retention|logo\s+retention|customer\s+retention|(?:arr|annual\s+recurring\s+revenue)\s+retention|grr|nrr)`;
+const HISTORICAL_RETENTION = new RegExp(
+  String.raw`\b(?:trailing(?:[-\s]+\d+[-\s]+(?:days?|months?|quarters?|years?))?|historical|prior[-\s]+year|pre[-\s]+closing)\s+` +
+  String.raw`(?<metric>${RETENTION_METRIC})(?:\s+rate)?(?:\s*\((?:grr|nrr|arr)\))?\s+` +
+  String.raw`(?:was|is|stood\s+at|sits\s+at|averaged)\s+(?:(?:approximately|about|roughly)\s+|~\s*)?(?<rate>\d+(?:\.\d+)?\s*(?:%|percent\b))`,
+  "giu",
+);
+const CERTAIN_RETENTION_OUTCOME = new RegExp(
+  String.raw`^\s*,?\s*(?:meaning|which\s+means|so|therefore|thus)\s+(?:that\s+)?(?:(?:the|any)\s+)?(?:base\s+)?(?:earn[- ]?out|contingent consideration)\s+` +
+  String.raw`(?:will|shall)\s+(?:(?:automatically|necessarily|definitely)\s+)?(?:forfeit|be\s+(?:forfeited|lost|paid|earned|payable)|not\s+be\s+(?:paid|earned|payable)|pay\s+out|vest)\b` +
+  String.raw`(?:\s+if\s+(?:the\s+)?(?<choice>${RETENTION_METRIC})\s+(?:governs|applies|is\s+(?:selected|used|adopted|chosen)))?(?:\s*\[[^\]\n]+\])*\s*[.!]?$`,
+  "iu",
+);
+const QUALIFIED_RETENTION_OUTCOME = /\b(?:if|whether|unless|assuming|assume|hypothetical|scenario|sensitivity|propos\w*|verify|confirm|not|no)\b/i;
+const RETENTION_PAYMENT_CONDITION = /\b(?:earn[- ]?out|contingent consideration)\b[^.!?;]{0,120}\b(?:contingent\s+(?:on|upon)|condition(?:al|ed)\s+on|(?:payable|paid|earned)\s+(?:only\s+)?if|depends\s+on)\b/i;
+const POST_CLOSING_RETENTION = new RegExp(
+  String.raw`\bretention(?:\s+rate)?\s+(?:(?:(?:must|shall)\s+)?(?:equals?\s+or\s+exceeds?|meets?|reaches?|exceeds?|is\s+at\s+least)\s+\d+(?:\.\d+)?\s*(?:%|percent)\s+)?` +
+  String.raw`(?:(?:(?:is|shall\s+be)\s+)?(?:measured|tested|assessed)\s+)?` +
+  String.raw`(?:(?:on|at|as\s+of|as\s+at)\s+(?:(?:the\s+)?date\s+(?:(?:that\s+)?is\s+)?)?(?:\d+|[a-z-]+)\s+(?:days?|months?|quarters?|years?)\s+(?:after|following)\s+(?:the\s+)?closing|(?:during|over|in)\s+(?:the\s+)?post[- ]closing\s+(?:measurement\s+)?period)\b`,
+  "i",
+);
+const STIPULATED_RETENTION = /\b(?:deem\w*|stipulat\w*|guarantee\w*|waiv\w*|fixed|locked|regardless\s+of\s+(?:actual|post[- ]closing)|without\s+(?:a\s+)?(?:further|new)\s+measurement|(?:shall|will)\s+(?:equal|use|be\s+based\s+on)\s+(?:the\s+)?(?:trailing|historical|pre[- ]closing))\b/i;
+const RETENTION_ALIASES: Readonly<Record<string, string>> = {
+  "gross revenue retention": "grr",
+  "net revenue retention": "nrr",
+  "annual recurring revenue retention": "arr retention",
+};
+
+function retentionMetric(text: string): string {
+  const normalized = foldWhitespace(text.toLowerCase());
+  return RETENTION_ALIASES[normalized] ?? normalized;
+}
+
+function retentionReading(metric: string, rate: string): string | undefined {
+  const amount = parseScaledAmount(rate);
+  if (amount) return `${retentionMetric(metric)}:${amount.value}`;
+}
+
+function buildTrailingRetentionCheck(source: Doc) {
+  let readings: Set<string> | undefined;
+  return (prose: string, cited: readonly Doc[]) => {
+    if (cited.length && !cited.includes(source)) return [];
+    const claims = splitSentences(prose.replace(/[*_`]/g, ""), true).flatMap(sentence =>
+      [...sentence.matchAll(HISTORICAL_RETENTION)].flatMap(match => {
+        if (QUALIFIED_RETENTION_OUTCOME.test(sentence.slice(0, match.index))) return [];
+        const outcome = CERTAIN_RETENTION_OUTCOME.exec(sentence.slice(match.index + match[0].length));
+        if (!outcome) return [];
+        const { metric, rate } = match.groups!;
+        const choice = outcome.groups!.choice;
+        if (choice && retentionMetric(choice) !== retentionMetric(metric)) return [];
+        const key = retentionReading(metric, rate);
+        return key ? [{ key, rate }] : [];
+      }));
+    if (!claims.length) return [];
+
+    if (!readings) {
+      const sentences = markdownLines(source.text)
+        .filter(({ level, fenced, inContext }) => level === undefined && !fenced && !inContext)
+        .flatMap(({ line }) => splitSentences(line.replace(/[*_`]/g, ""), true));
+      const paymentClauses = sentences
+        .flatMap(sentence => sentence.split(/;|,\s*(?=(?:and|but|while|whereas)\b)/i))
+        .filter(clause => RETENTION_PAYMENT_CONDITION.test(clause));
+      const testsFutureRetention = paymentClauses.length > 0 &&
+        paymentClauses.every(clause => POST_CLOSING_RETENTION.test(clause));
+      const stipulatesOutcome = sentences.some(sentence => STIPULATED_RETENTION.test(sentence) &&
+        (EARNOUT.test(sentence) || [...sentence.matchAll(HISTORICAL_RETENTION)].length > 0));
+      readings = new Set(testsFutureRetention && !stipulatesOutcome ? sentences.flatMap(sentence =>
+        [...sentence.matchAll(HISTORICAL_RETENTION)].flatMap(({ groups }) => {
+          const key = retentionReading(groups!.metric, groups!.rate);
+          return key ? [key] : [];
+        }),
+      ) : []);
+    }
+
+    const recordedReadings = readings;
+    return claims.filter(({ key }) => recordedReadings.has(key)).map(({ rate }) =>
+      `The historical retention rate of ${rate} does not establish the post-closing earnout result under \`${source.name}\`. Describe the past rate as a sensitivity and condition payment or forfeiture on actual retention at the documented measurement date.`,
+    );
+  };
+}
+
+const ESCROW_THEN_SELLER = /\b(?:recoverable|recovered|recovery\s+is)\s+first\s+(?:from|against)\s+(?:the\s+)?escrow(?:\s+(?:account|funds?))?\s*,?\s*(?:and\s+)?then\s+directly\s+(?:from|against)\s+(?:the\s+)?sellers?\b/i;
+const ESCROW_FIRST = /\b(?:first\s+(?:(?:be\s+)?(?:paid|made|recovered|collected|satisfied|drawn|funded)\s+)?(?:from|against|on|to|out of)\s+(?:the\s+)?escrow|escrow(?:\s+(?:account|funds?))?\s+(?:is|shall be|serves as)\s+(?:the\s+)?first\s+(?:source|recourse))\b/i;
+const SELLER_SHORTFALL = /\bsellers?\s+(?:(?:shall|must|will|then|thereafter)\s+)*(?:pay(?:s)?|covers?|satisf(?:y|ies)|(?:remain(?:s)?|is|are|be)\s+(?:personally\s+)?liable\s+for)\s+(?:(?:the|any)\s+)?(?:(?:unpaid|outstanding|remaining)\s+)?(?:balance|shortfall|excess)\b/i;
+const DIRECT_SELLER_RECOURSE = /\b(?:direct(?:ly)?\s+(?:recourse\s+)?(?:from|against|to)\s+(?:the\s+)?sellers?|(?:from|against|by|pursue)\s+(?:the\s+)?sellers?\s+directly)\b/i;
+const AFTER_ESCROW = /\b(?:then|thereafter|subsequently|shortfall|excess|(?:remaining|unpaid|outstanding)\s+balance)\b/i;
+const SOURCE_RECOURSE_DENIAL = /\b(?:no\s+(?:(?:direct|further)\s+)*(?:recourse|recovery|liability|payments?)|(?:not|never)\s+(?:be\s+)?(?:directly\s+)?(?:pay|paid|cover|pursue|recover(?:ed)?|collect(?:ed)?|satisf(?:y|ied)|(?:held\s+)?(?:personally\s+)?liable))\b/i;
+const FUNDAMENTAL_BREACH = /\b(?:indemnification\s+)?claims?\s+(?:for|arising\s+from)\s+(?:a\s+)?breach(?:es)?\s+of\s+(?:the\s+)?fundamental\s+(?:reps?|representations?|warranties)\b/i;
+const FUNDAMENTAL_RECOVERY_LINK = /^\s*(?:(?:shall|will)\s+not\s+be\s+subject\s+to\s+(?:the\s+)?(?:general|aggregate)\s+cap\s+and\s+)?(?:are|shall be|will be)\s*$/i;
+const SHARED_RECOVERY_SUBJECT = /\b(?:and|or|nor|as well as|together with|along with|plus)\s+(?:(?:the|any|all)\s+)?$/i;
+const DISCLOSED_MATTER = /\b(?:matters?|litigation|claims?|proceedings?)\s+(?:disclosed|listed|identified|described)\s+(?:in|on|under)\s+$/i;
+const LITIGATION_OUTCOME = /\bjudg(?:e)?ment\b[^.!?;]{0,60}\bsettlement\b/i;
+const ALTERNATIVE_CLAIM_SCOPE = /\b(?:fundamental\s+(?:reps?|representations?|warranties)|general\s+(?:reps?|representations?|warranties|claims?)|(?:all|other)\s+(?:claims|matters|losses))\b/i;
+const RECOVERY_QUALIFICATION = /\b(?:whether|confirm|verify|determine|unlike|whereas|while|except|unless|subject to|only if|provided|assuming|propos\w*|would|might|may)\b/i;
+const RECOVERY_DISCLAIMER = /\b(?:no|not|neither|nor|never|nothing|nowhere|cannot|\w+n['’]t|unclear|unverified|unestablished)\b/i;
+const NEGATED_RECOVERY_SUBJECT = /^\s*(?:no|neither|nothing)\b/i;
+const NEGATED_RECOVERY_PREDICATE = /\b(?:not|never|cannot|\w+n['’]t)\s+(?:(?:be|otherwise|directly|generally)\s+)*$/i;
+const CAP_EXCEPTION = /\bnot\s+subject\s+to\s+(?:the\s+)?(?:general|aggregate)\s+(?:indemnification\s+)?cap\b/i;
+const RECOVERY_SUBJECT_BREAK = /;|,\s*(?:but|whereas|while|yet|by contrast|in contrast|conversely)\b/i;
+const RECOVERY_SOURCE_BREAK = /;|,\s*(?=(?:whereas|while|yet|by contrast|in contrast|conversely|however|instead)\b)/i;
+const SEPARATE_RECOURSE_SCOPE = /^\s*(?:(?:by contrast|in contrast|conversely|instead|however)\b|(?:(?:for|as to|with respect to)\s+)?(?:fraud|tax claims?|covenant claims?|general representation claims?|fundamental representation claims?)\b)/i;
+const ASSERTED_RECOVERY_END = /^(?:\s*\[[^\]\n]+\])*\s*[.!]?$/;
+
+function disclosedSchedule(sentence: string): StructuralRef | undefined {
+  const refs = extractStructuralRefs(sentence).filter(ref => ref.kind === "attachment" &&
+    ref.label.startsWith("Schedule ") && DISCLOSED_MATTER.test(sentence.slice(0, ref.index)));
+  return refs.length === 1 ? refs[0] : undefined;
+}
+
+function litigationRecoverySchedules(source: Doc): Set<string> {
+  const schedules = new Set<string>();
+  let fundamentalOrder = false;
+  let priorEscrowFirst = false;
+  for (const { level, fenced, inContext, line } of markdownLines(source.text)) {
+    if (level !== undefined || fenced || inContext || !line.trim()) {
+      priorEscrowFirst = false;
+      continue;
+    }
+    for (const sentence of splitSentences(line.replace(/[*_`]/g, ""), true)) {
+      const schedule = disclosedSchedule(sentence);
+      if (schedule && /\bindemnif\w*\b/i.test(sentence.slice(0, schedule.index)) &&
+          LITIGATION_OUTCOME.test(sentence.slice(schedule.end))) schedules.add(schedule.token);
+
+      for (const clause of sentence.split(RECOVERY_SOURCE_BREAK)) {
+        const order = ESCROW_THEN_SELLER.exec(clause);
+        if (order) {
+          const scope = clause.slice(0, order.index);
+          const claimSchedule = disclosedSchedule(scope);
+          if (SOURCE_RECOURSE_DENIAL.test(clause) || NEGATED_RECOVERY_SUBJECT.test(scope) ||
+              NEGATED_RECOVERY_PREDICATE.test(scope) ||
+              claimSchedule && RECOVERY_DISCLAIMER.test(scope.slice(0, claimSchedule.index))) {
+            priorEscrowFirst = false;
+            continue;
+          }
+          const breach = FUNDAMENTAL_BREACH.exec(scope);
+          if (!breach || !FUNDAMENTAL_RECOVERY_LINK.test(scope.slice(breach.index + breach[0].length))) return new Set();
+          const lead = scope.slice(0, breach.index);
+          if (disclosedSchedule(lead) || SHARED_RECOVERY_SUBJECT.test(lead)) return new Set();
+          fundamentalOrder = true;
+          priorEscrowFirst = false;
+          continue;
+        }
+
+        // Join consecutive terms within the original only when direct Seller
+        // recourse carries a priority or remaining-balance marker.
+        const sellerRecourse = SELLER_SHORTFALL.test(clause) || DIRECT_SELLER_RECOURSE.test(clause);
+        if (sellerRecourse && !SOURCE_RECOURSE_DENIAL.test(clause) && (/\bescrow\b/i.test(clause) ||
+            priorEscrowFirst && AFTER_ESCROW.test(clause) && !SEPARATE_RECOURSE_SCOPE.test(clause))) return new Set();
+        priorEscrowFirst = ESCROW_FIRST.test(clause) && !SOURCE_RECOURSE_DENIAL.test(clause);
+      }
+    }
+  }
+  return fundamentalOrder ? schedules : new Set();
+}
+
+function buildLitigationRecoveryCheck(source: Doc) {
+  let litigationSchedules: Set<string> | undefined;
+  return (prose: string, cited: readonly Doc[]) => {
+    if (cited.length && !cited.includes(source)) return [];
+    const claims = splitSentences(prose.replace(/[*_`]/g, ""), true).flatMap(sentence => {
+      const order = ESCROW_THEN_SELLER.exec(sentence);
+      if (!order || !ASSERTED_RECOVERY_END.test(sentence.slice(order.index + order[0].length))) return [];
+      const subject = sentence.slice(0, order.index).split(RECOVERY_SUBJECT_BREAK).at(-1)!;
+      if (RECOVERY_QUALIFICATION.test(subject.replace(CAP_EXCEPTION, "")) || ALTERNATIVE_CLAIM_SCOPE.test(subject) ||
+          !/\b(?:are|is|remains?|shall be|will be)\s*$/i.test(subject)) return [];
+      const schedule = disclosedSchedule(subject);
+      return schedule && !RECOVERY_DISCLAIMER.test(subject.slice(0, schedule.index)) ? [schedule] : [];
+    });
+    if (!claims.length) return [];
+
+    litigationSchedules ??= litigationRecoverySchedules(source);
+
+    return claims.filter(ref => litigationSchedules.has(ref.token)).map(ref =>
+      `${ref.label} does not establish the asserted recovery order. The escrow-first sequence followed by direct Seller recovery is stated for breaches of fundamental representations in \`${source.name}\`. Preserve the documented litigation indemnity trigger and cite an express provision for any claimed order of recovery.`,
+    );
+  };
+}
+
 /** Strip double-quoted spans and blockquotes verified verbatim in a pinned source so quoted source prose is never flagged, while keeping standalone quoted numeric/amount endpoints intact for prose arithmetic and direction checks. */
 function stripVerifiedVerbatimQuotes(line: string, foldedSources: readonly string[]): string {
   const bq = /^\s*>\s+(.+)$/.exec(line);
@@ -886,13 +1262,31 @@ function checkSemanticAbstentionLine(
 export function verifyDraftClaims(
   draft: string,
   sources: readonly Doc[],
-  options: { extraRecordText?: string } = {},
+  options: {
+    extraRecordText?: string;
+    collateralSource?: "originals" | "summary";
+    checkInsuranceCoverage?: boolean;
+    checkEarnoutForfeiture?: boolean;
+    checkLitigationRecovery?: boolean;
+    checkTrailingRetention?: boolean;
+  } = {},
 ): ClaimIssue[] {
   if (!sources.length || !draft.trim()) return [];
 
   const issues: ClaimIssue[] = [];
   const recordDocs = parseRecordDocuments(sources);
+  const checkCollateral = options.collateralSource
+    ? buildCollateralStatusCheck(options.collateralSource === "originals" ? recordDocs : [])
+    : undefined;
+  const checkInsurance = options.checkInsuranceCoverage ? buildInsuranceCapCheck(recordDocs) : undefined;
   const docAliasIndex = buildDocAliasIndex(recordDocs);
+  const checkEarnout = options.checkEarnoutForfeiture ? buildEarnoutForfeitureCheck(recordDocs, docAliasIndex) : undefined;
+  const checkTrailingRetention = options.checkTrailingRetention && recordDocs.length === 1
+    ? buildTrailingRetentionCheck(recordDocs[0])
+    : undefined;
+  const checkLitigationRecovery = options.checkLitigationRecovery && recordDocs.length === 1
+    ? buildLitigationRecoveryCheck(recordDocs[0])
+    : undefined;
   const findCitedDocs = (text: string) => {
     const explicit = findExplicitlyCitedDocs(text, docAliasIndex);
     return explicit.length ? explicit : findProseMentionedDocs(text, docAliasIndex);
@@ -921,6 +1315,20 @@ export function verifyDraftClaims(
   const seenCrossDoc = new Set<string>();
   const seenAbstention = new Set<string>();
 
+  const checkCollateralLine = (line: string, prose: string) => {
+    if (!checkCollateral) return;
+    const cited = options.collateralSource === "originals" ? findExplicitlyCitedDocs(line, docAliasIndex) : [];
+    for (const unsupported of checkCollateral(prose, cited)) {
+      const key = `collateral:${unsupported.text.toLowerCase()}`;
+      if (seenAbstention.has(key)) continue;
+      seenAbstention.add(key);
+      issues.push({
+        kind: "abstention",
+        message: `Unsupported collateral status: "${unsupported.text}". Cite pinned original wording that expressly establishes collateral status for this obligation, including any limits, or describe the status as unverified.`,
+      });
+    }
+  };
+
   for (const { line, level, title, fenced, inContext } of lines) {
     if (level !== undefined) {
       if (skipLevel !== undefined && level <= skipLevel) skipLevel = undefined;
@@ -931,6 +1339,9 @@ export function verifyDraftClaims(
       const cleanTitle = title.replace(/[*_`]/g, "").trim();
       if (skipLevel === undefined && SKIP_HEADING.test(cleanTitle)) skipLevel = level;
       if (missingSectionLevel === undefined && MISSING_MATERIALS_HEADING.test(cleanTitle)) missingSectionLevel = level;
+      if (checkCollateral && level > 1 && !inContext && skipLevel === undefined && missingSectionLevel === undefined) {
+        checkCollateralLine(title, stripVerifiedVerbatimQuotes(title, foldedSources));
+      }
       inProposedBlock = false;
       continue;
     }
@@ -1049,9 +1460,40 @@ export function verifyDraftClaims(
         }
       }
 
+      const proseUnit = unit === line ? proseLine : stripVerifiedVerbatimQuotes(unit, foldedSources);
+      if (!isProposed && missingSectionLevel === undefined) checkCollateralLine(unit, proseUnit);
+      if (checkInsurance && !isProposed && !hasVerify && missingSectionLevel === undefined && INSURANCE_CONTEXT.test(proseUnit)) {
+        for (const message of checkInsurance(proseUnit, findCitedDocs(unit))) {
+          if (seenAbstention.has(message)) continue;
+          seenAbstention.add(message);
+          issues.push({ kind: "abstention", message });
+        }
+      }
+      if (checkEarnout && !isProposed && !hasVerify && missingSectionLevel === undefined && EARNOUT.test(proseUnit)) {
+        for (const message of checkEarnout(proseUnit, findCitedDocs(unit))) {
+          if (seenAbstention.has(message)) continue;
+          seenAbstention.add(message);
+          issues.push({ kind: "abstention", message });
+        }
+      }
+      if (checkTrailingRetention && !isProposed && !hasVerify && missingSectionLevel === undefined && EARNOUT.test(proseUnit)) {
+        for (const message of checkTrailingRetention(proseUnit, findCitedDocs(unit))) {
+          if (seenAbstention.has(message)) continue;
+          seenAbstention.add(message);
+          issues.push({ kind: "abstention", message });
+        }
+      }
+      if (checkLitigationRecovery && !isProposed && !hasVerify && missingSectionLevel === undefined &&
+          ESCROW_THEN_SELLER.test(proseUnit)) {
+        for (const message of checkLitigationRecovery(proseUnit, findCitedDocs(unit))) {
+          if (seenAbstention.has(message)) continue;
+          seenAbstention.add(message);
+          issues.push({ kind: "abstention", message });
+        }
+      }
       // 4. General semantic abstention (unstated market-standard/motive claims & false silence claims).
       checkSemanticAbstentionLine(
-        unit === line ? proseLine : stripVerifiedVerbatimQuotes(unit, foldedSources),
+        proseUnit,
         proseMentionedLine,
         recordDocs,
         (plain) => clausePrecision.silenceScope(plain, findCitedDocs(plain), structuralHeadings.at(-1)?.ref),

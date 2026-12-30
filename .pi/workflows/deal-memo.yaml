@@ -1,5 +1,5 @@
 name: deal-memo
-description: Turn a completed diligence record into a partner-ready M&A deal memo. Five specialist drafters write the core sections against the diligence findings, the memo is assembled with a references appendix, and the partner approves or sends back one revision.
+description: Preview workflow for drafting an M&A deal memo from a completed diligence record. Five specialist drafters write the core sections before partner review. This workflow has no official quality grade.
 trigger: when the user asks to draft a deal memo from diligence findings
 params:
   - { name: target, required: true, description: "Path to the completed diligence report or record" }
@@ -18,7 +18,7 @@ doc: |-
   All five sections must submit before synthesis and partner review.
 
   ```orchestrator-launch
-  title: Deal Memo
+  title: Deal Memo (Preview)
   icon: doc.richtext
   group: transactional
   file: { label: diligence report, param: target }

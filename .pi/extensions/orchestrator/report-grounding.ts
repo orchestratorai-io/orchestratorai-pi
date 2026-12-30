@@ -6,7 +6,7 @@ import { formatClaimVerificationBrief, parseRecordDocuments, verifyDraftClaims }
 import { readPinnedSources, type Source } from "./follow-up-sources.ts";
 import { hasVerbatimQuoteBoundaries, loadDocs, locateVerbatimQuote, MIN_QUOTE_WORDS, missingDates, quoteWords, RECORD_BREAK, splitSentences, type Doc } from "./guards.ts";
 import { ollamaThinkingPayload } from "./ollama-thinking.ts";
-import { termMismatch } from "./quantities.ts";
+import { termMismatch, termMismatchDetails } from "./quantities.ts";
 import { diagnoseQuote, displayQuote } from "./quote-repair.ts";
 import type { RunStore } from "./store.ts";
 import { CORRUPT_FINDINGS, parseStoredJson } from "./stored-json.ts";
@@ -46,6 +46,9 @@ const SOURCE_QUOTE_LEAD_IN = /(?:(?:(?:agreement|contract|clause|section|article
 /** Trailing source attribution right after a closing double quote (e.g. `"..." (Source: doc.md)` or `"..." — Section 4.2`). */
 const ATTRIBUTION_DOCUMENT = String.raw`[\w./-]+\.(?:md|markdown|pdf|txt|docx?)\b`;
 const ATTRIBUTION_LOCATOR = String.raw`(?:(?:Section|Sec\.?|Clause|Article|Note)\s+(?:\d|[IVXLCDM]+\b)|§\s*\d+|(?:Exhibit|Schedule|Annex|Appendix)\s+[A-Z0-9]+\b)`;
+const SOURCE_PATH = "(?:`([^`\"“”]+)`|(" + ATTRIBUTION_DOCUMENT + "))";
+const NAMED_QUOTE_LEAD_IN = new RegExp(String.raw`\bSource(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*${SOURCE_PATH}\s*[—–:-]\s*(?=["“])`, "gi");
+const NAMED_QUOTE_TRAILING = new RegExp(String.raw`\s*\(\s*Source\s*:\s*${SOURCE_PATH}\s*\)`, "iy");
 const SOURCE_QUOTE_TRAILING = new RegExp(
   String.raw`^\s*[,.;:]?\s*(?:[—–-]\s*)?(?:[(\[]\s*)?(?:` +
     String.raw`(?:Source|Sources|Evidence|Quote|Excerpt|Ref|Citation)\s*:|${ATTRIBUTION_LOCATOR}|${ATTRIBUTION_DOCUMENT}|` +
@@ -342,25 +345,29 @@ export interface GroundingIssue {
  * accepting `pi_agents_submit_result`:
  * 1. Checklist `Evidence:` lines must quote an exact whole-word line of the named source
  *    (at least MIN_QUOTE_WORDS words) with matching periods/rates, or say `unavailable`.
- * 2. Inline double-quoted passages of 6+ words (outside proposed fallback/redline text
- *    and meta/context sections) must appear verbatim on whole words in a pinned source.
+ * 2. Inline double-quoted passages (outside proposed fallback/redline text and meta/context
+ *    sections) must appear verbatim on whole words in a pinned source.
+ *    A direct `Source:` attribution must match its named original.
  * 3. Calendar dates in substantive sections must appear in the pinned sources or context.
  */
 export function validateReportGrounding(
   draft: string,
   sources: readonly Doc[],
-  options: { checkChecklist?: boolean; extraRecordText?: string; allowQuotedProposals?: boolean } = {},
+  options: { checkChecklist?: boolean; extraRecordText?: string; allowQuotedProposals?: boolean; summaryOnly?: boolean } = {},
 ): GroundingIssue[] {
   if (!sources.length || !draft.trim()) return [];
   const issues: GroundingIssue[] = [];
   const lines = markdownLines(draft);
   const foldedSources = sources.map(({ name, text }) => ({ name, folded: foldWhitespace(text) }));
   const foldedSourcesWithQuotes = foldedSources.map(({ folded }) => folded).filter((folded) => folded.includes("\""));
+  const originalSources = parseRecordDocuments(sources);
+  const foldedOriginals = new Map(sources.map((source, index) => [source, foldedSources[index].folded] as const));
 
   // 1. Checklist Evidence lines & severity contract
   const checklist = options.checkChecklist ? attorneyChecklist(lines) : [];
   const evidenceLineIndices = new Set<number>();
   let verifiedEvidenceQuotes = 0;
+  const missingEvidence: number[] = [];
   const unavailableItems: Array<{ idx: number; text: string }> = [];
   for (const [idx, item] of checklist.entries()) {
     for (const ev of item.evidence) evidenceLineIndices.add(ev.line);
@@ -370,7 +377,10 @@ export function validateReportGrounding(
         message: `Checklist item ${idx + 1} must begin with \`- [ ] HIGH —\`, \`- [ ] MEDIUM —\`, or \`- [ ] LOW —\` (map CRITICAL risks to HIGH).`,
       });
     }
-    if (!item.evidence.length) continue;
+    if (!item.evidence.length) {
+      missingEvidence.push(idx + 1);
+      continue;
+    }
     if (item.evidence.length > 1) {
       issues.push({
         kind: "checklist",
@@ -424,15 +434,35 @@ export function validateReportGrounding(
       });
       continue;
     }
-    const mismatch = termMismatch(item.text, quote);
+    const mismatch = termMismatchDetails(item.text, quote);
     if (mismatch) {
+      let reason: string;
+      if (mismatch.kind === "missing") {
+        const terms = [...new Set(mismatch.terms.map(({ value, unit }) => {
+          if (!unit) return String(value);
+          return unit === "percent" ? `${value}%` : `${value} ${unit}${Math.abs(value) === 1 ? "" : "s"}`;
+        }))];
+        const suffix = terms.length > 4 ? ` and ${terms.length - 4} more` : "";
+        reason = `Evidence quote does not state: ${terms.slice(0, 4).join(", ")}${suffix}. Keep only supported terms, choose one exact contiguous quote that supports every stated term, or split independently supported terms into separate checklist items with one Evidence line each.`;
+      } else if (mismatch.kind === "quote") {
+        reason = "Evidence quote contains inconsistent or malformed quantities. Replace it with a different exact excerpt that supports the item without inconsistent quantities. If no such excerpt exists, remove this checklist item and flag the source inconsistency in prose.";
+      } else {
+        reason = "Item text contains inconsistent or malformed quantities. Align the stated terms with the pinned source.";
+      }
       issues.push({
         kind: "checklist",
-        message: `Checklist item ${idx + 1} states a period or rate that does not match its Evidence quote "${quote.slice(0, 80)}"; quote the exact clause stating that term or align the item's wording.`,
+        message: `Checklist item ${idx + 1}: ${reason}`,
       });
       continue;
     }
     verifiedEvidenceQuotes++;
+  }
+
+  if (missingEvidence.length) {
+    issues.push({
+      kind: "checklist",
+      message: `Checklist items missing evidence (${missingEvidence.join(", ")}): put one indented Evidence line immediately below each item. Use \`  Evidence: \\\`source-path\\\` — "exact quote"\` or \`  Evidence: unavailable\`. Move any inline Evidence declaration to that separate line.`,
+    });
   }
 
   if (options.checkChecklist && checklist.length >= 2 && unavailableItems.length > checklist.length / 2) {
@@ -469,6 +499,7 @@ export function validateReportGrounding(
   const badProposedQuotes: string[] = [];
   const seenBadQuotes = new Set<string>();
   const seenBadProposedQuotes = new Set<string>();
+  const misattributedQuotes = new Set<string>();
   let verifiedInlineQuotes = 0;
 
   for (let i = 0; i < lines.length; i++) {
@@ -492,16 +523,37 @@ export function validateReportGrounding(
       inProposedBlock = false;
     }
 
+    const leadPaths = new Map([...line.matchAll(NAMED_QUOTE_LEAD_IN)].map(match =>
+      [match.index + match[0].length, match[1] ?? match[2]] as const));
     for (const { raw: rawQuote, index: matchIndex, end: matchEnd, found } of extractInlineQuotes(line, foldedSources, foldedSourcesWithQuotes)) {
       if (!rawQuote) continue;
       const words = quoteWords(rawQuote);
-      const hasDigit = /\d/.test(rawQuote);
-      if (!hasDigit && words.length < INLINE_QUOTE_MIN_WORDS) continue;
-      if (!hasDigit && words.length <= 2 && SHORT_DEFINED_TERM.test(rawQuote)) continue;
       const folded = foldWhitespace(rawQuote);
       if (found) {
-        if (words.length >= MIN_QUOTE_WORDS) verifiedInlineQuotes++;
+        NAMED_QUOTE_TRAILING.lastIndex = matchEnd + 1;
+        const trail = NAMED_QUOTE_TRAILING.exec(line);
+        const namedPaths = new Set([leadPaths.get(matchIndex), trail?.[1] ?? trail?.[2]]);
+        let hasAttributionError = false;
+        for (const name of namedPaths) {
+          if (name === undefined) continue;
+          const exact = originalSources.filter(source => source.name === name);
+          const matches = exact.length || name.includes("/") ? exact
+            : originalSources.filter(source => path.basename(source.name) === name);
+          if (matches.length === 1) {
+            const [source] = matches;
+            const text = foldedOriginals.get(source) ?? foldWhitespace(source.text);
+            foldedOriginals.set(source, text);
+            if (locateVerbatimQuote(text, folded)) continue;
+          }
+          hasAttributionError = true;
+          const reason = matches.length === 1 ? "does not contain" : "does not identify a unique pinned original for";
+          misattributedQuotes.add(`\`${name}\` ${reason} ${displayQuote(rawQuote)}`);
+        }
+        if (!hasAttributionError && words.length >= MIN_QUOTE_WORDS) verifiedInlineQuotes++;
       } else {
+        const hasDigit = /\d/.test(rawQuote);
+        if (!hasDigit && words.length < INLINE_QUOTE_MIN_WORDS) continue;
+        if (!hasDigit && words.length <= 2 && SHORT_DEFINED_TERM.test(rawQuote)) continue;
         const explicitlyProposed = isExplicitlyProposedQuote(line, matchIndex, matchEnd, inProposedBlock);
         if (explicitlyProposed) {
           if (!options.allowQuotedProposals && !seenBadProposedQuotes.has(folded)) {
@@ -515,6 +567,14 @@ export function validateReportGrounding(
       }
     }
     if (lineOpensProposed) inProposedBlock = true;
+  }
+
+  if (misattributedQuotes.size) {
+    const details = [...misattributedQuotes].slice(0, MAX_DIAGNOSED_QUOTES).join("; ");
+    issues.push({
+      kind: "attribution",
+      message: `${misattributedQuotes.size} inline source attribution(s) could not be verified: ${details}. Cite the pinned original containing the exact wording, or quote verbatim from the named source.`,
+    });
   }
 
   if (options.checkChecklist && checklist.length >= 2 && verifiedEvidenceQuotes === 0 && verifiedInlineQuotes === 0) {
@@ -646,7 +706,15 @@ export function validateReportGrounding(
   }
 
   // 5. Post-draft deterministic surgical claim verification (arithmetic, direction-of-change, attribution).
-  for (const claimIssue of verifyDraftClaims(draft, sources, { extraRecordText: options.extraRecordText })) {
+  const collateralSource = options.checkChecklist ? (options.summaryOnly ? "summary" : "originals") : undefined;
+  for (const claimIssue of verifyDraftClaims(draft, sources, {
+    extraRecordText: options.extraRecordText,
+    collateralSource,
+    checkInsuranceCoverage: options.checkChecklist && !options.summaryOnly,
+    checkEarnoutForfeiture: options.checkChecklist && !options.summaryOnly,
+    checkTrailingRetention: options.checkChecklist && !options.summaryOnly,
+    checkLitigationRecovery: options.checkChecklist && !options.summaryOnly,
+  })) {
     issues.push(claimIssue);
   }
 
@@ -1168,6 +1236,7 @@ export function registerReportGrounding(
       checkChecklist: stage.checkChecklist,
       extraRecordText: resolved.extraRecordText,
       allowQuotedProposals: isIntermediateSynthesis,
+      summaryOnly: resolved.summaryOnly,
     });
     if (!issues.length) return;
 

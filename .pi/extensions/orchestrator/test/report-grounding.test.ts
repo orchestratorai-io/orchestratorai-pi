@@ -21,6 +21,544 @@ const sampleDoc = {
   ].join("\n"),
 };
 
+const financeRecord = {
+  name: "room/financing.md",
+  text: [
+    "The seller note is payable in installments.",
+    "The bridge loan is unsecured.",
+    "The inventory loan is secured by warehouse stock.",
+    "The equipment loan is secured if the pledge takes effect.",
+    "The working capital loan has no collateral.",
+    "The parties may issue an unsecured seller note instead.",
+    "Facility A is secured by equipment.",
+    "Facility B is unsecured.",
+    "The asset loan is not secured by inventory.",
+    "The unsecured refinancing loan matures upon closing.",
+  ].join("\n"),
+};
+
+test("DD checklist headings and prose require express collateral status for the same instrument", () => {
+  const draft = [
+    "# Due diligence - Synthetic",
+    "## Attorney review focus",
+    "- [ ] HIGH — **Unsecured Counterparty Exposure**: The seller note is payable in installments.",
+    '  Evidence: `room/financing.md` — "The seller note is payable in installments."',
+    "## Negotiation strategy",
+    "The primary liability is an unsecured seller note.",
+    "The equipment loan is secured.",
+    "The inventory loan remains unsecured.",
+    "The asset loan is unsecured.",
+    "Because the deferred note is unsecured, Buyer should require a lien.",
+    "The seller note has no collateral, per the agreement.",
+  ].join("\n");
+  const issues = validateReportGrounding(draft, [financeRecord], {
+    checkChecklist: true,
+    extraRecordText: "The seller note is unsecured.",
+  });
+  assert.deepEqual(issues.map(({ kind }) => kind), Array(7).fill("abstention"));
+  assert.match(issues[0].message, /Unsecured Counterparty Exposure/);
+  assert.match(issues[1].message, /unsecured seller note/);
+  assert.match(issues[2].message, /equipment loan is secured/);
+  assert.match(issues[3].message, /inventory loan remains unsecured/);
+  assert.match(issues[4].message, /asset loan is unsecured/);
+  assert.match(issues[5].message, /deferred note is unsecured/);
+  assert.match(issues[6].message, /seller note has no collateral/);
+});
+
+test("Deal Memo preserves documented collateral status and non-assertive discussion", () => {
+  const draft = [
+    "# Deal memo - Synthetic",
+    "## Attorney review focus",
+    "- [ ] HIGH — **Unsecured exposure**: The bridge loan is payable before closing.",
+    '  Evidence: `room/financing.md` — "The bridge loan is unsecured."',
+    "## Indemnification",
+    "The unsecured bridge loan must be repaid.",
+    "The inventory loan is secured.",
+    "Facility A is secured.",
+    "Facility B is unsecured.",
+    "The refinancing loan is unsecured.",
+    "The asset loan is not secured by inventory.",
+    "There is no unsecured term loan.",
+    "The company does not have an unsecured loan.",
+    "No evidence of an unsecured note was supplied.",
+    "No document confirms that the seller note is unsecured.",
+    "Confirm whether any document states that the seller note is unsecured.",
+    "No debt is secured.",
+    "If Facility A is secured, confirm the effective filing date.",
+    "Confirm whether Facility A is secured.",
+    "Because Facility B is unsecured, review cash needs.",
+    "The secured party filed financing statements.",
+    "The seller note is secured; provided that the pledge takes effect.",
+    "## Unsecured credit exposure",
+    "## Unsecured data exposure",
+    "## Unsecured debt risk",
+    "The working capital loan is uncollateralised.",
+    "The seller note's collateral status is not stated in the record.",
+    "Confirm whether the seller note is unsecured.",
+    "The seller note is unsecured if the pledge lapses.",
+    "Recommendation: Consider an unsecured seller note as a fallback.",
+    "The buyer secured financing before signing.",
+    "Is the seller note unsecured?",
+    "The seller note is unsecured [VERIFY].",
+    'The draft cites "The bridge loan is unsecured."',
+    "```text",
+    "The seller note is unsecured.",
+    "```",
+  ].join("\n");
+  assert.deepEqual(validateReportGrounding(draft, [financeRecord], { checkChecklist: true }), []);
+});
+
+test("collateral proof cannot come from another instrument or a secondary Deal Memo summary", () => {
+  const contrary = { name: "room/amendment.md", text: "The bridge loan is secured by inventory." };
+  const draft = "# Deal memo - Synthetic\n\nThe bridge loan is unsecured.";
+  const findCollateral = (docs: typeof financeRecord[], summaryOnly = false) =>
+    validateReportGrounding(draft, docs, { checkChecklist: true, summaryOnly })
+      .filter(({ kind }) => kind === "abstention");
+  assert.equal(findCollateral([financeRecord, contrary]).length, 1);
+  const cited = draft.slice(0, -1) + ", per `room/financing.md`.";
+  assert.equal(validateReportGrounding(cited, [financeRecord, contrary], { checkChecklist: true })
+    .filter(({ kind }) => kind === "abstention").length, 1);
+  assert.equal(findCollateral([financeRecord], true).length, 1);
+  assert.deepEqual(findCollateral([financeRecord]), []);
+  assert.deepEqual(validateReportGrounding(draft, [contrary]), []);
+});
+
+test("DD and Deal Memo ground factual collateral prose after bold labels", () => {
+  const cases = [
+    ["The seller note is unsecured and unverified.", /seller note is unsecured/],
+    ["- **Issue:** The seller note is unsecured and unverified.", /seller note is unsecured/],
+    ["* [x] **Issue:** The seller note is unsecured.", /seller note is unsecured/],
+    ["* [ ] HIGH — **Issue:** The seller note is unsecured.", /seller note is unsecured/],
+    ["- [ ] **HIGH** — **Issue:** The seller note is unsecured.", /seller note is unsecured/],
+    ["1. __Finding__: The equipment loan is secured.", /equipment loan is secured/],
+    ["**Collateral status:** The bridge loan is unsecured."],
+    ["**Observation:** The inventory loan is secured."],
+    ["**Issue:** Confirm whether the seller note is unsecured."],
+    ["**Issue:** Is the seller note unsecured?"],
+    ["**Issue:** The seller note is secured if the pledge takes effect."],
+    ["**Issue:** No document confirms that the seller note is unsecured."],
+    ["**Issue:** The status of the seller note is unverified."],
+    ["**Issue:**"],
+    ["**Issue:** Secured financing may be a fallback."],
+    ["**Proposal:** The seller note is unsecured."],
+    ["**Assumption:** The seller note is unsecured."],
+    ["**Recommendation:** Consider an unsecured seller note as a fallback."],
+    ["**Quote:** \"The bridge loan is unsecured.\""],
+    ["**Issue:** The buyer secured financing before signing."],
+  ] as const;
+
+  for (const workflow of ["Due diligence", "Deal memo"]) {
+    for (const [line, expected] of cases) {
+      const draft = `# ${workflow} - Synthetic\n\n## Financial analysis\n\n${line}`;
+      const issues = validateReportGrounding(draft, [financeRecord], { checkChecklist: true });
+      if (expected) {
+        assert.deepEqual(issues.map(({ kind }) => kind), ["abstention"], line);
+        assert.match(issues[0].message, expected, line);
+      } else {
+        assert.deepEqual(issues, [], line);
+      }
+    }
+  }
+
+  const fromSummary = "# Deal memo - Synthetic\n\n**Issue:** The bridge loan is unsecured.";
+  assert.match(validateReportGrounding(fromSummary, [financeRecord], { checkChecklist: true, summaryOnly: true })[0]?.message ?? "", /Unsupported collateral status/);
+});
+
+test("Deal Memo keeps a Seller retention cap conditional on insurance coverage", () => {
+  const policy = {
+    name: "room/coverage.md",
+    text: [
+      "The Buyer bears the retention under the policy.",
+      "Seller-side indemnification exposure for general warranty breaches is capped at the insurance retention ($72,000) to the extent covered by the policy.",
+      "Seller's indemnity for general warranties is capped at $4 million under the general indemnity limit.",
+    ].join("\n"),
+  };
+  const heading = "# Deal memo - Synthetic\n\n## Indemnification\n\n";
+  const overreach = "If the insurer denies a claim or excludes it entirely, Buyer bears the entire risk because Seller's contractual indemnity for general warranties is capped at $72K.";
+  const check = (body: string, sources = [policy], summaryOnly = false) =>
+    validateReportGrounding(heading + body, sources, { checkChecklist: true, summaryOnly });
+
+  const issues = check(overreach);
+  assert.deepEqual(issues.map(({ kind }) => kind), ["abstention"]);
+  assert.match(issues[0].message, /retention cap.*only.*covered/i);
+
+  for (const supported of [
+    "The Seller's indemnity for general warranties is capped at $72K to the extent covered by the policy.",
+    "If the insurer excludes the claim, Seller's indemnity for general warranties is capped at $4 million.",
+    "If the insurer excludes the claim, Seller's indemnity for general warranties is still capped at $72K only when covered by the policy.",
+    "If the insurer excludes the claim, Seller's indemnity for general warranties is capped at $72K only for covered claims.",
+    "If the insurer excludes the claim, Seller's indemnity for general warranties is capped at $72K or $4 million depending on coverage.",
+    "If the insurer excludes the claim, Seller's indemnity for general warranties is capped at $72K to $4 million depending on claim type.",
+    "If the insurer excludes the claim, Seller's indemnity for general warranties is unresolved, but its tax exposure is capped at $72K.",
+    "If the insurer excludes the claim, Seller's exposure is uncapped; if covered by the policy, Seller's indemnity for general warranties is capped at $72K.",
+    "If the insurer excludes the claim, Buyer bears uncovered loss, while Seller's indemnity for general warranties (for covered claims) is capped at $72K.",
+    "If the insurer denies a claim, Seller's indemnity for general warranties is capped at $72K if coverage is established.",
+    "If the insurer denies a claim and the escrow agreement limits or excludes it, Seller's indemnity for general warranties is capped at $72K.",
+    "Except when the insurer excludes the claim, Seller's indemnity for general warranties is capped at $72K.",
+    "If the policy never excludes the claim, Seller's indemnity for general warranties is capped at $72K.",
+    "If the claim is not excluded from the policy, Seller's indemnity for general warranties is capped at $72K.",
+    "If no claim is excluded from the policy, Seller's indemnity for general warranties is capped at $72K.",
+    "If neither the insurer nor any other policy excludes the claim, Seller's indemnity for general warranties is capped at $72K.",
+    "If a claim is covered unless the insurer excludes it, Seller's indemnity for general warranties is capped at $72K.",
+    "If the escrow agreement excludes the claim and insurance covers it, Seller's indemnity for general warranties is capped at $72K.",
+    "If the insurer excludes the claim, verify whether Seller's indemnity for general warranties is capped at $72K.",
+    "If the insurer excludes the claim, do not assume Seller's indemnity for general warranties is capped at $72K.",
+    "If the insurer excludes the claim, we should not assume Seller's indemnity for general warranties is capped at $72K.",
+    "If the insurer excludes the claim, neither Buyer's nor Seller's liability for general warranties is capped at $72K.",
+    "If the insurer excludes the claim, Seller's indemnity for general warranties is not capped at $72K.",
+    "If the insurer excludes the claim, Buyer's own contractual liability is capped at $72K.",
+  ]) {
+    assert.deepEqual(check(supported), [], supported);
+  }
+
+  const independentCap = {
+    name: "room/indemnity.md",
+    text: "Seller's indemnity for general warranties is capped at $72K even for claims excluded from the policy.",
+  };
+  assert.deepEqual(check(overreach, [policy, independentCap]), []);
+  const alternativeLimit = "Seller's aggregate liability under the indemnity provision shall not exceed $72,000 even for excluded claims.";
+  assert.deepEqual(check(overreach, [policy, { ...independentCap, text: alternativeLimit }]), []);
+  const conditional = policy.text.split("\n")[1];
+  assert.deepEqual(check(overreach, [{ ...policy, text: `${conditional.slice(0, -1)}; ${alternativeLimit}` }]), []);
+  assert.deepEqual(check(overreach, [policy, { ...independentCap, text: `Seller's proposal: ${alternativeLimit}` }]).map(({ kind }) => kind), ["abstention"]);
+  const alternateCoverage = policy.text.replace("to the extent covered by", "only to the extent covered under");
+  assert.deepEqual(check(overreach, [{ ...policy, text: alternateCoverage }]).map(({ kind }) => kind), ["abstention"]);
+  const restatedCoverage = "Seller's indemnity for general warranties is capped at $72K only for covered claims.";
+  assert.deepEqual(check(overreach, [{ ...policy, text: `${policy.text}\n${restatedCoverage}` }]).map(({ kind }) => kind), ["abstention"]);
+  assert.deepEqual(check(overreach, [{ ...policy, text: "The Buyer bears the $72,000 insurance retention." }]), []);
+  const unrelatedRetention = "Seller-side indemnification exposure for general warranty breaches is capped at the retention ($72,000) only for covered claims.";
+  assert.deepEqual(check(overreach, [{ ...policy, text: unrelatedRetention }]), []);
+  assert.deepEqual(check(overreach, [policy], true), []);
+});
+
+test("Deal Memo grounds automatic earnout forfeiture in an express pinned provision", () => {
+  const threshold = "The earn-out is payable only if customer retention reaches 84% at the measurement date nine months after closing.";
+  const formula = "Customer retention is calculated using the earn-out formula in Schedule 7, which the parties must agree and attach before signing.";
+  const doc = { name: "room/purchase-terms.md", text: threshold + "\n" + formula };
+  const assertion = "Failure to complete Schedule 7 will cause automatic forfeiture of the earn-out.";
+  const heading = "# Deal memo - Synthetic\n\n";
+  const checklist = "## Attorney review focus\n\n" +
+    "- [ ] HIGH — The earn-out requires 84% customer retention; " +
+    assertion[0].toLowerCase() + assertion.slice(1) + "\n" +
+    `  Evidence: \`${doc.name}\` — "${threshold}"`;
+  const check = (body: string, sources = [doc], summaryOnly = false) =>
+    validateReportGrounding(heading + body, sources, { checkChecklist: true, summaryOnly });
+
+  for (const draft of [assertion, checklist]) {
+    const issues = check(draft);
+    assert.deepEqual(issues.map(({ kind }) => kind), ["abstention"], draft);
+    assert.match(issues[0].message, /Schedule 7.*forfeiture.*purchase-terms\.md/);
+  }
+
+  for (const body of [
+    "The parties must agree the earn-out formula in Schedule 7 before signing.",
+    "If customer retention is below 84% at the measurement date, the earn-out is not payable.",
+    "Failure to complete Schedule 7 may cause loss of the earn-out.",
+    "Failure to complete Schedule 7 will cause automatic forfeiture of the earn-out only if separately agreed.",
+    "Failure to complete Schedule 7 will cause automatic forfeiture of the earn-out [VERIFY].",
+    "Confirm whether failure to complete Schedule 7 will cause automatic forfeiture of the earn-out.",
+    "Recommendation: Failure to complete Schedule 7 will cause automatic forfeiture of the earn-out.",
+    "The buyer disputes the seller's assertion that failure to complete Schedule 7 will cause automatic forfeiture of the earn-out.",
+    "If the parties adopt the buyer's proposal, the earn-out terms will change; failure to complete Schedule 7 will cause automatic forfeiture of the earn-out.",
+    "Failure to complete Schedule 7 will cause automatic forfeiture of the earn-out; subject to separate agreement.",
+  ]) {
+    assert.deepEqual(check(body), [], body);
+  }
+
+  const amendment = `This amendment supplements \`${doc.name}\`.`;
+  const additionalTerm = {
+    name: "room/earnout-amendment.md",
+    text: amendment + "\nThe seller waives its right to the earn-out if the parties fail to complete Schedule 7 before signing.",
+  };
+  assert.deepEqual(check(assertion, [doc, additionalTerm]), []);
+  assert.deepEqual(check(assertion, [doc, { ...additionalTerm, text: amendment + "\nThe earn-out will terminate if Schedule 7 is incomplete at signing." }]), []);
+  assert.deepEqual(check(assertion, [{ ...doc, text: "Schedule 7 concerns unrelated equipment." }]), []);
+  assert.deepEqual(check(assertion, [{ ...doc, text: "The parties are discussing the earn-out formula, and the equipment list in Schedule 7 must be attached before signing." }]), []);
+  assert.deepEqual(check(assertion, [{ ...doc, text: "The earn-out formula is in Schedule 7, and the buyer must complete its diligence before signing." }]), []);
+  assert.deepEqual(check(assertion, [doc, { ...doc, name: "room/separate-agreement.md" }]), []);
+  assert.deepEqual(check(assertion, [doc], true), []);
+});
+
+const earnoutTerms = {
+  name: "room/acquisition.md",
+  text: "The earn-out formula is specified in Appendix 4, which the parties must finalise before execution.",
+};
+const earnoutForfeiture = "Failure to finalise Appendix 4 will trigger automatic forfeiture of the earn-out";
+const afterSemicolon = earnoutForfeiture[0].toLowerCase() + earnoutForfeiture.slice(1) + ".";
+const linkedEarnoutRider = `This rider supplements \`${earnoutTerms.name}\`.\n\n`;
+const checkEarnoutForfeiture = (body: string, sources = [earnoutTerms]) =>
+  validateReportGrounding("# Deal memo - Synthetic\n\n" + body, sources, { checkChecklist: true });
+
+test("earnout forfeiture may be documented by the same attachment without repeating the payment label", () => {
+  const clear = "Failure to finalise Appendix 4 before execution causes automatic forfeiture of the seller's payment rights.";
+  for (const clause of [
+    clear,
+    "Completion of Appendix 4 is a condition precedent to payment.",
+    "Unless Appendix 4 is finalised before execution, the seller's right to payment lapses.",
+  ]) {
+    assert.deepEqual(checkEarnoutForfeiture(earnoutForfeiture + ".", [
+      { ...earnoutTerms, text: earnoutTerms.text + "\n" + clause },
+    ]), [], clause);
+  }
+  assert.deepEqual(checkEarnoutForfeiture(earnoutForfeiture + ".", [
+    earnoutTerms,
+    { name: "room/rider.md", text: linkedEarnoutRider + "## Earnout rider\n\n" + clear },
+  ]), []);
+});
+
+test("unrelated forfeiture clauses do not ground an earnout claim", () => {
+  const proposed = earnoutForfeiture + ".";
+  const linkedCases = [
+    "Failure to complete Schedule 3 will cause forfeiture of the earn-out.",
+    "Failure to finalise Appendix 4 before execution causes automatic forfeiture of the equipment deposit.",
+    "The earn-out is forfeited if the seller breaches the non-compete. Appendix 4 lists the metric.",
+    "The earn-out will be forfeited if the seller breaches the non-compete; the parties must also finalise Appendix 4.",
+    "## Earnout rider\n\nFailure to finalise Appendix 4 does not cause forfeiture of the seller's payment rights.",
+    "## Earnout rider\n\n### Retention formula\n\nPayment terms are open.\n\n## Equipment rider\n\nFailure to finalise Appendix 4 causes forfeiture of the equipment deposit.",
+  ];
+  const unlinked = "## Earnout terms for separate acquisition\n\n" +
+    "Failure to finalise Appendix 4 before execution causes automatic forfeiture of the earn-out.";
+  for (const text of [...linkedCases.map(clause => linkedEarnoutRider + clause), unlinked]) {
+    assert.deepEqual(checkEarnoutForfeiture(proposed, [
+      earnoutTerms, { name: "room/other-terms.md", text },
+    ]).map(({ kind }) => kind), ["abstention"], text);
+  }
+});
+
+test("earnout forfeiture checks preserve semicolon retractions and conditions", () => {
+  const qualified = [
+    earnoutForfeiture + "; however, the agreement does not state that consequence.",
+    earnoutForfeiture + "; only if the rider is executed.",
+    earnoutForfeiture + "; absent a joint election to defer.",
+    earnoutForfeiture + "; provided the parties execute the separate rider.",
+    "Provided the earn-out rider is adopted; " + afterSemicolon,
+    "Absent an agreement on the earn-out rider; " + afterSemicolon,
+  ];
+  for (const body of qualified) assert.deepEqual(checkEarnoutForfeiture(body), [], body);
+  for (const body of [
+    earnoutForfeiture + ".",
+    "The earn-out is assessed following closing; " + afterSemicolon,
+  ]) {
+    assert.deepEqual(checkEarnoutForfeiture(body).map(({ kind }) => kind), ["abstention"], body);
+  }
+});
+
+test("scheduled litigation cannot inherit an escrow waterfall stated for fundamental representations", () => {
+  const grant = "Sellers shall indemnify the buyer for losses on matters disclosed in Schedule 8 (Litigation) after an adverse judgment or settlement.";
+  const fundamental = "Claims for breach of fundamental representations are recoverable first from escrow and then directly from the sellers.";
+  const original = { name: "room/acquisition-terms.md", text: grant + "\n" + fundamental };
+  const claim = "Matters disclosed in Schedule 8 resulting in a judgment or settlement are recoverable first from escrow, then directly against sellers.";
+  const check = (body: string, sources = [original], summaryOnly = false) =>
+    validateReportGrounding("# Deal memo - Synthetic\n\n" + body, sources, { checkChecklist: true, summaryOnly });
+  const checklist = "## Attorney review focus\n\n- [ ] HIGH — " + claim +
+    `\n  Evidence: \`${original.name}\` — "${grant}"`;
+
+  for (const body of [claim, checklist]) {
+    const issues = check(body);
+    assert.deepEqual(issues.map(({ kind }) => kind), ["abstention"], body);
+    assert.match(issues[0].message, /Schedule 8.*fundamental representations.*acquisition-terms\.md/i);
+  }
+  for (const body of [
+    fundamental,
+    "Matters disclosed in Schedule 8 may trigger several indemnity after an adverse judgment or settlement.",
+    "Confirm whether matters disclosed in Schedule 8 are recoverable first from escrow, then directly against sellers.",
+    "Unlike matters disclosed in Schedule 8, claims for breach of fundamental representations are recoverable first from escrow and then directly from the sellers.",
+    "Matters disclosed in Schedule 8 are excluded, while fundamental representations are recoverable first from escrow and then directly from the sellers.",
+    "Under a proposed fallback, matters disclosed in Schedule 8 would be recoverable first from escrow, then directly against sellers.",
+    claim.replace(".", " only if the parties add a separate recovery clause."),
+    claim.replace(".", "; however, the agreement does not establish that recovery sequence."),
+    claim.replace(".", " [VERIFY]."),
+  ]) {
+    assert.deepEqual(check(body), [], body);
+  }
+
+  const expresslyApplies = "For matters disclosed in Schedule 8, indemnity payments come first from the escrow account; the seller pays any unpaid balance directly.";
+  const generalOrder = "All indemnified claims are recoverable first from escrow and then directly from the sellers.";
+  const sharedOrder = "Claims for breach of fundamental representations and scheduled litigation claims are recoverable first from escrow and then directly from the sellers.";
+  const generalEscrow = "The escrow account is a primary source of recourse for indemnification claims.";
+  assert.deepEqual(check(claim, [{ ...original, text: original.text + "\n" + expresslyApplies }]), []);
+  assert.deepEqual(check(claim, [{ ...original, text: original.text + "\n" + generalOrder }]), []);
+  assert.deepEqual(check(claim, [{ ...original, text: grant + "\n" + sharedOrder }]), []);
+  assert.deepEqual(check(claim, [{ ...original, text: original.text + "\n" + generalEscrow }])
+    .map(({ kind }) => kind), ["abstention"]);
+  assert.deepEqual(check(claim, [{ ...original, text: grant }]), []);
+  assert.deepEqual(check(claim, [original, { name: "room/amendment.md", text: expresslyApplies }]), []);
+  assert.deepEqual(check(claim, [original], true), []);
+});
+
+const litigationTrigger = "The sellers shall indemnify buyer for matters disclosed in Schedule 12 (Litigation) after an adverse judgment or settlement.";
+const fundamentalOrder = "Indemnification claims for breach of fundamental representations shall be recoverable first from escrow, then directly against sellers.";
+const litigationClaim = "Matters disclosed in Schedule 12 are recoverable first from escrow, then directly against sellers.";
+const litigationClaimLower = litigationClaim[0].toLowerCase() + litigationClaim.slice(1);
+const litigationSource = { name: "room/transfer-agreement.md", text: litigationTrigger + "\n" + fundamentalOrder };
+const checkLitigation = (body: string, sources = [litigationSource]) =>
+  validateReportGrounding("# Deal memo - Synthetic\n\n" + body, sources, { checkChecklist: true });
+const litigationAbstentions = (body: string, sources = [litigationSource]) =>
+  checkLitigation(body, sources).filter(({ kind }) => kind === "abstention");
+
+test("scheduled litigation recovery distinguishes disclaimers and actual assertions", () => {
+  for (const draft of [
+    "The agreement does not establish that " + litigationClaimLower,
+    "Do not assume, however, that " + litigationClaimLower,
+    "No " + litigationClaimLower,
+    "Neither tax claims nor " + litigationClaimLower,
+    "There is no basis to conclude that " + litigationClaimLower,
+  ]) {
+    assert.deepEqual(litigationAbstentions(draft), [], draft);
+  }
+  for (const draft of [
+    litigationClaim,
+    "Matters disclosed in Schedule 12 are not subject to the general cap and are recoverable first from escrow, then directly against sellers.",
+    "The agreement does not specify fraud recovery, but " + litigationClaimLower,
+  ]) {
+    assert.equal(litigationAbstentions(draft).length, 1, draft);
+  }
+});
+
+test("scheduled litigation recognizes a shared recovery order when litigation is the first subject", () => {
+  const order = "Matters disclosed in Schedule 12 and claims for breach of fundamental representations are recoverable first from escrow, then directly against sellers.";
+  assert.deepEqual(litigationAbstentions(litigationClaim, [
+    { ...litigationSource, text: litigationTrigger + "\n" + order },
+  ]), []);
+});
+
+test("scheduled litigation recognizes alternative recovery terms in the same original", () => {
+  for (const term of [
+    "Amounts on matters disclosed in Schedule 12 are paid first from the escrow account and thereafter by the sellers directly.",
+    "For matters disclosed in Schedule 12 the buyer shall draw first on the escrow account and may pursue the sellers directly for any excess.",
+    "Payment is first from escrow; the sellers remain personally liable for any shortfall.",
+    "Payment shall first be made from the escrow account. The sellers shall then pay any unpaid balance.",
+    "Payment is first from escrow.\nThe sellers remain personally liable for the shortfall.",
+  ]) {
+    assert.deepEqual(litigationAbstentions(litigationClaim, [
+      { ...litigationSource, text: litigationSource.text + "\n" + term },
+    ]), [], term);
+  }
+  for (const term of [
+    "Litigation indemnity is payable first from escrow. By contrast, the sellers remain personally liable for the shortfall on fraud claims.",
+    "Litigation indemnity is payable first from escrow. The sellers do not pay any shortfall.",
+    "Matters disclosed in Schedule 12 are not recoverable first from escrow, then directly against sellers.",
+    "Neither the scheduled matters nor fraud claims are recoverable first from escrow, then directly against sellers.",
+    "Payment shall not be paid first from escrow. The sellers remain personally liable for any shortfall.",
+    "Litigation indemnity is payable first from escrow.\n## Fraud\nThe sellers remain personally liable for any shortfall.",
+  ]) {
+    assert.equal(litigationAbstentions(litigationClaim, [
+      { ...litigationSource, text: litigationSource.text + "\n" + term },
+    ]).length, 1, term);
+  }
+  const separate = { name: "room/separate-terms.md", text: "Sellers remain personally liable for any shortfall." };
+  assert.deepEqual(litigationAbstentions(litigationClaim, [
+    { ...litigationSource, text: litigationSource.text + "\nPayments are first from escrow." }, separate,
+  ]), []);
+});
+
+test("scheduled litigation does not borrow the subject of a contrastive clause", () => {
+  for (const draft of [
+    "Matters disclosed in Schedule 12 have an adverse-judgment trigger; by contrast, fraud claims are recoverable first from escrow and then directly from the sellers.",
+    "Matters disclosed in Schedule 12 are indemnified after settlement, but fraud claims are recoverable first from escrow and then directly from sellers.",
+    "Matters disclosed in Schedule 12 are indemnified after settlement; fraud claims are recoverable first from escrow and then directly from sellers.",
+  ]) {
+    assert.deepEqual(litigationAbstentions(draft), [], draft);
+  }
+  assert.equal(litigationAbstentions("Fraud has separate terms; " + litigationClaimLower).length, 1);
+});
+
+test("trailing retention does not determine a post-closing earnout", () => {
+  const future = "The earn-out is payable only if the customer retention rate reaches 92% on the date that is fifteen months after closing.";
+  const gross = "Trailing gross revenue retention (GRR) was approximately 86.5%.";
+  const net = "Historical net revenue retention (NRR) was 106%.";
+  const doc = { name: "room/payment-terms.md", text: [future, gross, net].join("\n") };
+  const heading = "# Deal memo - Synthetic\n\n";
+  const loss = "Historical GRR was 86.5%, so the earn-out will be forfeited if gross revenue retention is selected.";
+  const gain = "Trailing NRR is 106%, meaning the earn-out will be paid if NRR governs.";
+  const checklist = "## Attorney review focus\n\n- [ ] HIGH — " + loss + `\n  Evidence: \`${doc.name}\` — "${gross}"`;
+  const check = (body: string, sources = [doc], summaryOnly = false) =>
+    validateReportGrounding(heading + body, sources, { checkChecklist: true, summaryOnly });
+  const findings = (body: string, sources = [doc], summaryOnly = false) =>
+    check(body, sources, summaryOnly).filter(issue => issue.kind === "abstention");
+
+  for (const body of [loss, gain, checklist]) {
+    const issues = findings(body);
+    assert.equal(issues.length, 1, body);
+    assert.match(issues[0].message, /historical.*post-closing.*payment-terms\.md/i);
+  }
+  for (const body of [
+    "Trailing gross revenue retention (GRR) was approximately 86.5%.",
+    "Historical NRR was 106%, above the stated 92% threshold.",
+    "Historical GRR was 86.5%, so the earn-out may be forfeited if GRR governs.",
+    "Historical GRR was 86.5%, so the earn-out will be forfeited if the same rate is measured after closing.",
+    "Historical GRR was 86.5%, so the earn-out will be forfeited if GRR governs and retention stays at that level.",
+    "Historical GRR was 86.5%, so the earn-out would be forfeited if gross revenue retention is selected.",
+    "Historical GRR was 86.5%, so the earn-out will be forfeited if NRR governs.",
+    "Historical GRR was 86%, so the earn-out will be forfeited if GRR governs.",
+    loss.slice(0, -1) + " [VERIFY].",
+    "Do not assume that historical GRR was 86.5%, so the earn-out will be forfeited if GRR governs.",
+    "If the actual retention is below 92% on the measurement date, the earn-out will be forfeited.",
+    "Historical GRR was 86.5%; actual post-closing retention determines payment.",
+  ]) {
+    assert.deepEqual(findings(body), [], body);
+  }
+
+  const usesPastRate = "The earn-out is payable only if historical customer retention exceeds 92%. Closing payment is made fifteen months after the signing date.";
+  const separateReporting = "The earn-out is payable only if customer retention reaches 92% before signing, and management reports customer retention on the date that is fifteen months after closing.";
+  const stipulation = "For the earn-out, the historical GRR is deemed the measurement-date retention rate.";
+  assert.deepEqual(findings(loss, [{ ...doc, text: [usesPastRate, gross].join("\n") }]), []);
+  assert.deepEqual(findings(loss, [{ ...doc, text: [usesPastRate, future, gross].join("\n") }]), []);
+  assert.deepEqual(findings(loss, [{ ...doc, text: [separateReporting, gross].join("\n") }]), []);
+  assert.deepEqual(findings(loss, [{ ...doc, text: doc.text + "\n" + stipulation }]), []);
+  assert.deepEqual(findings(loss, [{ ...doc, text: gross }, { name: "room/later-terms.md", text: future }]), []);
+  assert.deepEqual(findings(loss, [doc], true), []);
+});
+
+test("a checklist term rejection identifies the rates missing from its selected quote", () => {
+  const threshold = "The retention payment requires at least 94% eligible volume.";
+  const observation = "Historical eligible volume was 87% for renewals and 103% for expansions.";
+  const sources = [{ name: "room/payment.md", text: `${threshold}\n${observation}` }];
+  const heading = "# Deal memo - Synthetic\n\n## Attorney review focus\n\n";
+  const item = "- [ ] HIGH — The threshold is 94%, compared with 87% for renewals and 103% for expansions.";
+  const evidence = (quote: string) => `  Evidence: \`room/payment.md\` — "${quote}"`;
+  const check = (body: string) => validateReportGrounding(heading + body, sources, { checkChecklist: true });
+
+  const historical = check(`${item}\n${evidence(observation)}`);
+  assert.deepEqual(historical.map(({ kind }) => kind), ["checklist"]);
+  assert.match(historical[0].message, /quote does not state: 94%\./);
+  assert.match(historical[0].message, /split independently supported terms into separate checklist items/);
+
+  const contractual = check(`${item}\n${evidence(threshold)}`);
+  assert.deepEqual(contractual.map(({ kind }) => kind), ["checklist"]);
+  assert.match(contractual[0].message, /quote does not state: 87%, 103%\./);
+
+  const split = [
+    "- [ ] HIGH — The retention payment requires 94% eligible volume.",
+    evidence(threshold),
+    "- [ ] MEDIUM — Historical eligible volume was 87% for renewals and 103% for expansions.",
+    evidence(observation),
+  ].join("\n");
+  assert.deepEqual(check(split), []);
+});
+
+test("a checklist term rejection distinguishes conflicting claim and quote wording", () => {
+  const consistent = "The service guarantee lasts two (2) years after delivery.";
+  const inconsistent = "The warranty lasts two (3) years after delivery.";
+  const replacement = "The warranty remains in force for twenty-four months after delivery.";
+  const sources = [{ name: "room/service.md", text: [consistent, inconsistent, replacement].join("\n") }];
+  const check = (claim: string, quote: string) => validateReportGrounding([
+    "# Due diligence - Synthetic", "", "## Attorney review focus", "",
+    `- [ ] HIGH — ${claim}`, `  Evidence: \`room/service.md\` — "${quote}"`,
+  ].join("\n"), sources, { checkChecklist: true }).find(({ kind }) => kind === "checklist")?.message ?? "";
+
+  assert.match(check("The guarantee lasts twenty (22) months.", consistent), /item text contains inconsistent or malformed/i);
+  const quoteProblem = check("The warranty lasts two years.", inconsistent);
+  assert.match(quoteProblem, /Evidence quote contains inconsistent or malformed/i);
+  assert.match(quoteProblem, /Replace it with a different exact excerpt/);
+  assert.equal(check("The warranty lasts two years.", replacement), "");
+  assert.match(check("The warranty lasts two (4) years.", inconsistent), /Evidence quote contains inconsistent or malformed/i);
+  assert.match(check("The guarantee lasts one business day.", consistent), /quote does not state: 1 business day\./);
+  const repeated = "Notice takes two business days. The grace period is three months. Cure takes five days. Escalation takes seven hours. Review takes nine weeks. Notice takes two business days.";
+  assert.match(check(repeated, consistent), /quote does not state: 2 business days, 3 months, 5 days, 7 hours and 1 more\./);
+  assert.equal(check("The guarantee lasts twenty-four months.", consistent), "");
+});
+
 test("validateReportGrounding accepts verbatim checklist evidence and inline quotes", () => {
   const draft = [
     "# Due diligence - Synthetic",
@@ -37,6 +575,54 @@ test("validateReportGrounding accepts verbatim checklist evidence and inline quo
     "```",
   ].join("\n");
   assert.deepEqual(validateReportGrounding(draft, [sampleDoc], { checkChecklist: true }), []);
+});
+
+test("checklist items need their own indented Evidence line even when the report quotes the source", () => {
+  const evidence = 'Evidence: `room/01-agreement.md` — "Service credits are the sole and exclusive remedy for availability failures."';
+  const draft = [
+    "# Deal memo - Synthetic",
+    "## Attorney review focus",
+    "- [ ] HIGH — Review the limits on remedies.",
+    `  ${evidence}`,
+    `- [ ] MEDIUM — Confirm the availability remedy. ${evidence}`,
+    "- [ ] LOW — Verify the availability schedule.",
+    evidence,
+  ].join("\n");
+  const check = (report: string) => validateReportGrounding(report, [sampleDoc], { checkChecklist: true });
+  const issues = check(draft);
+  assert.deepEqual(issues.map(({ kind }) => kind), ["checklist"]);
+  assert.match(issues[0].message, /2, 3.*indented Evidence line/);
+
+  const corrected = draft.replace(`remedy. ${evidence}`, `remedy.\n  ${evidence}`)
+    .replace(`schedule.\n${evidence}`, "schedule.\n  Evidence: unavailable");
+  assert.deepEqual(check(corrected), []);
+});
+
+test("explicit inline quote attribution binds to the named original", () => {
+  const originals = [
+    { name: "room/delivery notes.md", text: "The carrier keeps all signed handover receipts." },
+    { name: "room/storage.md", text: "The warehouse logs every incoming pallet." },
+  ];
+  const quote = `"${originals[0].text}"`;
+  const packet = { name: "packet.md", text: originals.map(({ name, text }) => `# Source document: ${name}\n\n${text}`).join("\n\n") };
+  for (const [title, sources] of [["Due diligence", originals], ["Deal memo", [packet]]] as const) {
+    const check = (line: string) => validateReportGrounding(`# ${title}\n## Findings\n${line}`, sources);
+    assert.deepEqual(check(`**Source:** \`room/delivery notes.md\` — ${quote}`), []);
+    assert.deepEqual(check(`${quote} (Source: \`room/delivery notes.md\`)`), []);
+    assert.deepEqual(check(`The record states ${quote}`), []);
+    assert.deepEqual(check(`Source: room/storage.md — "Invented wording about the loading dock."`).map(({ kind }) => kind), ["quote"]);
+    assert.deepEqual(check(`Source: \`room/delivery notes.md\` — ${quote}; Source: room/storage.md - “${originals[1].text}”`), []);
+    const mistakes = [
+      `**Source:** \`room/storage.md\` — ${quote}`,
+      `${quote} (Source: room/storage.md)`,
+    ];
+    for (const mistake of mistakes) {
+      const issues = check(mistake);
+      assert.deepEqual(issues.map(({ kind }) => kind), ["attribution"]);
+      assert.match(issues[0].message, /`room\/storage\.md`/);
+      assert.match(issues[0].message, /signed handover receipts/);
+    }
+  }
 });
 
 test("validateReportGrounding rejects double-quoted proposed clauses and short numeric misquotes", () => {

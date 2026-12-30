@@ -11,6 +11,7 @@ import { drive, model, modelInfo, setup, verifyJournalFiles } from './runtime.mj
 import { evidenceChild, openEvidence } from './evidence.mjs';
 import { withSafePath } from './safe-path.mjs';
 import { acquireLaneLock } from './lane-lock.mjs';
+import { judgeEnvelope, judgeRequest, localJudgeProofRevision, ollamaVersion, reportQuoteIndex, requestJudge, requireJudgeModel } from './local-judge.mjs';
 import { anchorVerdictExcerpts, excerptAnchoringRevision } from './judge-excerpts.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -20,6 +21,7 @@ const { values: options, positionals: [command, ...extra] } = parseArgs({
   allowPositionals: true,
   options: {
     evaluator: { type: 'string' }, 'fixture-revision': { type: 'string' },
+    'approved-prompt-sha256': { type: 'string' }, 'judge-digest': { type: 'string' },
     'scorer-revision': { type: 'string' }, 'judge-model': { type: 'string' },
     evidence: { type: 'string' }, run: { type: 'string' }, case: { type: 'string' },
     'inline-term-sheet': { type: 'boolean' }, 'memo-thinking-off': { type: 'boolean' },
@@ -31,12 +33,16 @@ const runPattern = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/u;
 const fixtureRevision = options['fixture-revision'] ?? '';
 const scorerRevision = options['scorer-revision'] ?? fixtureRevision;
 if (extra.length || !options.evaluator || !fullRevision.test(fixtureRevision) ||
-    !['check', 'generate', 'prepare', 'replay'].includes(command) ||
+    !['check', 'generate', 'prepare', 'judge', 'replay'].includes(command) ||
     (command !== 'check' && (!options.evidence || !runPattern.test(options.run ?? ''))) ||
-    (command === 'replay' ? !options['judge-model'] : options['scorer-revision'] || options['judge-model']) ||
+    (['judge', 'replay'].includes(command) ? !options['judge-model'] : options['judge-model']) ||
+    (command !== 'replay' && options['scorer-revision']) ||
+    (command === 'judge'
+      ? ![options['approved-prompt-sha256'], options['judge-digest']].every((hash) => /^[a-f0-9]{64}$/u.test(hash ?? ''))
+      : options['approved-prompt-sha256'] || options['judge-digest']) ||
     !Number.isSafeInteger(timeout) || timeout < 1) {
-  throw new Error('Usage: run.mjs check|generate|prepare|replay --evaluator=REPO --fixture-revision=SHA ' +
-    '[--evidence=PRIVATE_DIR --run=UTC-ID --case=WORKFLOW] [--judge-model=ID --scorer-revision=SHA]');
+  throw new Error('Usage: run.mjs check|generate|prepare|judge|replay --evaluator=REPO --fixture-revision=SHA ' +
+    '[--evidence=PRIVATE_DIR --run=UTC-ID --case=WORKFLOW] [--judge-model=ID --scorer-revision=SHA | --judge-model=ID --judge-digest=SHA --approved-prompt-sha256=SHA]');
 }
 // Keep SQLite sidecars and delegated outputs private as well as the files written here.
 process.umask(0o077);
@@ -65,6 +71,9 @@ const writeJson = (file, value) => evidence.write(file, JSON.stringify(value, nu
 const recordFile = path.join(work ?? '', 'record.json');
 const promptFile = path.join(work ?? '', 'judge-prompt.txt');
 const judgeFile = path.join(work ?? '', 'judge.json');
+const judgeAttempt = path.join(work ?? '', 'local-judge');
+const judgeRawFile = path.join(judgeAttempt, 'raw.json');
+const judgeRequestFile = path.join(judgeAttempt, 'request.json');
 const proofFile = path.join(work ?? '', 'input-proof.json');
 const scoreFile = path.join(work ?? '', `replay-${scorerRevision}.json`);
 
@@ -277,7 +286,7 @@ async function evaluate() {
   if (record.status !== 'completed' || record.workflow !== fixture.workflow || record.showcase_case !== fixture.showcase_case ||
       (record.fixture_revision ?? record.local_revision) !== fixtureRevision || record.run_id !== options.run) throw new Error('No verified completed parity record');
   const final = record.runs.at(-1);
-  if (command !== 'replay') await verifyJournal(record);
+  if (command === 'prepare') await verifyJournal(record);
   const report = shared.blindReport(deliverableForJudge(finalDraft(final), record.report_projection));
   const prompt = shared.buildPrompt({ fixture, sources, report });
   const documents = sourceReceipt();
@@ -301,6 +310,39 @@ async function evaluate() {
     throw new Error('Reviewed prompt or generation record changed. Prepare again.');
   }
   const expectedJudge = options['judge-model'];
+  const gradeInput = { report, issues: fixture.issues, sources };
+  const quotes = command === 'judge' ? reportQuoteIndex(report, sources) : undefined;
+  const localRequest = (index) => JSON.stringify(judgeRequest({ schema: shared.schema, issues: fixture.issues,
+    sources, model: expectedJudge, prompt, report, quotes: index }));
+  if (command === 'judge') {
+    if (options['approved-prompt-sha256'] !== proof.prompt_sha256) throw new Error('Judge prompt digest was not approved');
+    const lane = await acquireLaneLock();
+    try {
+      if (await evidence.file(judgeFile, true)) throw new Error('Run already has a saved verdict');
+      await evidence.createDirectory(judgeAttempt);
+      const digest = options['judge-digest'];
+      await requireJudgeModel(expectedJudge, digest, abort.signal);
+      const version = await ollamaVersion(abort.signal);
+      const body = localRequest(quotes);
+      const receipt = { ...proof, proof_revision: localJudgeProofRevision, model: expectedJudge, digest, version,
+        request_sha256: shared.sha256(body), schema_sha256: shared.sha256(shared.schema) };
+      await writeJson(judgeRequestFile, receipt);
+      const response = await requestJudge(body, abort.signal);
+      await writeJson(judgeRawFile, response);
+      await requireJudgeModel(expectedJudge, digest, abort.signal);
+      const { version: judgeVersion, envelope } = judgeEnvelope(response, {
+        model: expectedJudge, digest, version, issues: fixture.issues, report, quotes,
+      });
+      shared.grade(gradeInput, envelope.structured_output);
+      await writeJson(judgeFile, { prompt_sha256: proof.prompt_sha256, version: judgeVersion, envelope,
+        local_ollama: { request_sha256: shared.sha256(await evidence.read(judgeRequestFile)),
+          raw_sha256: shared.sha256(await evidence.read(judgeRawFile)) } });
+      console.log(judgeFile);
+      return;
+    } finally {
+      await lane.release();
+    }
+  }
   const judgeBytes = await evidence.read(judgeFile);
   const judge = JSON.parse(judgeBytes);
   if (judge.prompt_sha256 !== proof.prompt_sha256 || judge.envelope?.is_error ||
@@ -309,8 +351,38 @@ async function evaluate() {
       !judge.envelope.structured_output) {
     throw new Error('Saved verdict has a different judge model, prompt, or envelope');
   }
+  const localAttempt = await evidence.directory(judgeAttempt).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (Boolean(localAttempt) !== Boolean(judge.local_ollama)) {
+    throw new Error('Saved Ollama judge verdict and attempt evidence must be supplied together');
+  }
+  if (localAttempt) {
+    const requestBytes = await evidence.read(judgeRequestFile);
+    const responseBytes = await evidence.read(judgeRawFile);
+    const receipt = JSON.parse(requestBytes);
+    if (receipt.proof_revision !== localJudgeProofRevision) {
+      throw new Error('Replay this local proof with the judge adapter revision that produced it');
+    }
+    const quotes = reportQuoteIndex(report, sources);
+    if (judge.local_ollama.request_sha256 !== shared.sha256(requestBytes) ||
+        judge.local_ollama.raw_sha256 !== shared.sha256(responseBytes) ||
+        receipt.request_sha256 !== shared.sha256(localRequest(quotes)) || receipt.model !== expectedJudge ||
+        receipt.record_sha256 !== proof.record_sha256 || receipt.prompt_sha256 !== proof.prompt_sha256 ||
+        JSON.stringify(receipt.documents) !== JSON.stringify(documents) ||
+        receipt.schema_sha256 !== shared.sha256(shared.schema) || !/^[a-f0-9]{64}$/u.test(receipt.digest ?? '')) {
+      throw new Error('Saved Ollama judge evidence differs from its approved request or response');
+    }
+    const rebuilt = judgeEnvelope(JSON.parse(responseBytes), { ...receipt, issues: fixture.issues, report, quotes });
+    if (rebuilt.version !== judge.version || JSON.stringify(rebuilt.envelope) !== JSON.stringify(judge.envelope)) {
+      throw new Error('Saved Ollama judge verdict differs from the raw response');
+    }
+  }
   // Judge excerpts that only drop Markdown emphasis are re-anchored to the report's exact span.
-  const anchoring = anchorVerdictExcerpts(report, judge.envelope.structured_output);
+  const anchoring = localAttempt
+    ? { verdict: judge.envelope.structured_output, anchored: 0 }
+    : anchorVerdictExcerpts(report, judge.envelope.structured_output);
   const modeled = record.runs.flatMap(({ metrics }) => metrics.requests.map(({ model }) => model));
   const peak = Math.max(0, ...record.runs.map(({ metrics }) => metrics.peak_input_tokens ?? 0));
   const first = record.runs[0];
@@ -329,7 +401,8 @@ async function evaluate() {
       scoring_code_sha256: shared.scoringSha,
       judge_cli_version: judge.version, judge_model_usage: judge.envelope.modelUsage,
       judge_response_sha256: shared.sha256(judgeBytes), ...proof,
-      judge_excerpt_anchoring: { revision: excerptAnchoringRevision, reanchored: anchoring.anchored },
+      ...(judge.local_ollama && { local_ollama: judge.local_ollama }),
+      judge_excerpt_anchoring: { revision: localAttempt ? localJudgeProofRevision : excerptAnchoringRevision, reanchored: anchoring.anchored },
       adapter: record.input,
       ...(record.reused_parent && { reused_parent: record.reused_parent, wall_time_basis: 'sum_of_stage_wall_times' }),
       stages: record.runs.map(({ workflow, id, status, started_at, completed_at, wall_time_sec, checkpoints, guards, metrics }) => ({
@@ -340,7 +413,7 @@ async function evaluate() {
         journaled_sessions: metrics.journaledSessions, peak_input_tokens: metrics.peak_input_tokens,
       })),
     },
-    ...shared.grade({ report, issues: fixture.issues, sources }, anchoring.verdict),
+    ...shared.grade(gradeInput, anchoring.verdict),
   };
   await writeJson(scoreFile, scorecard);
   console.log(scoreFile);

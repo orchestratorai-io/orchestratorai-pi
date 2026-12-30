@@ -41,12 +41,12 @@ import type { RunStore, RunRow } from "./store";
 import { Journal } from "./journal.ts";
 import { ExtensionRuntime } from "./runtime.ts";
 import { DecisionClient, runRubric, type Rubric } from "./decisions/index.ts";
-import { guardBlock, validateSpec, runGuards, type GuardContext, type GuardSpec } from "./guards.ts";
+import { guardBlock, validateSpec, runGuards, type Doc, type GuardContext, type GuardSpec } from "./guards.ts";
 import { readWorkflowFile } from "./bounded-file.ts";
 import { attorneyGate, consoleAttached, gateRun, sleep, SKIPPED } from "./gate.ts";
 import { ollamaRequestPayload } from "./ollama-thinking.ts";
 import { registerSourcePassages } from "./source-passages.ts";
-import { registerDealMemoHandoff } from "./deal-memo-handoff.ts";
+import { dealMemoGuardRecords, registerDealMemoHandoff } from "./deal-memo-handoff.ts";
 import { registerDealMemoResult } from "./deal-memo-result.ts";
 import { registerRequiredSource } from "./require-source.ts";
 import { runFollowUp } from "./follow-up.ts";
@@ -481,27 +481,25 @@ export default function orchestrator(pi: any) {
         // Guards that read the record from a parameter would otherwise run without it.
         return fallback("The run's saved parameters are unreadable.");
       }
-      let memo;
-      try {
-        if (run.workflow === "deal-memo") memo = db.verifyDealMemoHandoff(run);
-      } catch {
-        return fallback("The pinned Deal Memo input could not be verified.");
-      }
-      const checklistParent = run.workflow === "due-diligence" ? run : memo?.parent;
-      let checklistRecord;
-      if (spec.checklist_version && checklistParent) {
+      let citationRecord: Doc[] | undefined;
+      let checklistRecord: Doc[] | undefined;
+      if (run.workflow === "deal-memo") {
         try {
-          checklistRecord = db.diligenceSourceContext(checklistParent)
+          ({ citationRecord, checklistRecord } = dealMemoGuardRecords(db, run));
+        } catch {
+          return fallback("The pinned Deal Memo evidence could not be verified.");
+        }
+      } else if (spec.checklist_version && run.workflow === "due-diligence") {
+        try {
+          checklistRecord = db.diligenceSourceContext(run)
             .filter(({ state, sha256 }) => state === "searched" && sha256)
             .map(({ document, text }) => ({ name: document, text }));
         } catch {
           // Missing or drifted originals leave the per-item source evidence in review.
         }
       }
-      const memoInput = memo?.source;
       const out = await runGuards(guardCtx, spec, {
-        report, params: runParams, projectDir, citationRecord: memoInput ? [{ name: memoInput.document, text: memoInput.text }] : undefined,
-        checklistRecord,
+        report, params: runParams, projectDir, citationRecord, checklistRecord,
         stepOutput: (label) => db.latestStepOutput(run.id, label),
       });
       return reply(out.decision, out.markdown);
